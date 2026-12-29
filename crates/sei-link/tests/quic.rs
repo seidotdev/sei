@@ -687,6 +687,58 @@ async fn a_public_address_is_asked_for_and_only_another_network_changes_it() {
     peer.close().await;
 }
 
+/// Who has just come in after a change of the network is not cut off once more. Who is gone without a
+/// word does not count.
+#[tokio::test]
+async fn a_space_is_opened_anew_only_when_nobody_there_answers_any_more() {
+    let one = async |vanishes: bool| {
+        let stun = Stun::new().await;
+        stun.say([203, 0, 113, 8], Some(61_000));
+        let (server, plain) = relay(false).await;
+        let mut asks = plain.clone();
+        asks.stun = Some(stun.at.clone());
+        let here = run(Some(&here()), Some(&asks), Limits::default()).await;
+        // In a runtime of its own it can be gone at once.
+        let gone = tokio::runtime::Builder::new_multi_thread();
+        let gone = { gone }.worker_threads(1).enable_all().build().unwrap();
+        let (to, at) = (here.key, here.at.clone());
+        let phone = (gone
+            .spawn(async move { device(None, Some(&plain)).await })
+            .await)
+            .unwrap();
+        here.space.set(phone.key(), Some(1));
+        let dial = async move { phone.dial(&to, &at, Protocol::Deck).await.unwrap() };
+        let over = gone.spawn(dial).await.unwrap();
+        echo(&over, b"hello").await.unwrap();
+        sleep(SETTLED).await;
+
+        let before = stun.count();
+        stun.say([203, 0, 113, 7], Some(63_000));
+        let mut gone = Some(gone);
+        if vanishes {
+            gone.take().unwrap().shutdown_background();
+        }
+        let _server = restarted(server, &here.peer).await;
+        stun.asked_after(before).await;
+        if !vanishes {
+            sleep(SOON * 4).await;
+            assert!(!here.peer.is_outdated(), "a device that answers is cut off");
+            echo(&over, b"still the same").await.unwrap();
+            let before = stun.count();
+            over.close();
+            stun.asked_after(before).await;
+        }
+        // A connection that says nothing ends by itself only after half a minute.
+        let anew = timeout(SOON * 6, here.peer.outdated()).await;
+        anew.expect("it is not opened anew");
+        here.stop().await;
+        if let Some(gone) = gone {
+            gone.shutdown_background();
+        }
+    };
+    tokio::join!(one(false), one(true));
+}
+
 /// Behind the router of a virtual machine only the lost direct way tells of another network: its own
 /// address stays, and the relay seems to be there for long.
 #[tokio::test]
@@ -1373,6 +1425,8 @@ struct Greeted {
     /// It answers the first one too.
     steady: bool,
     seen: Mutex<Vec<Connection>>,
+    /// What each connection that was let in was for.
+    came: Mutex<Vec<Protocol>>,
     /// Done before it answers.
     before: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -1380,7 +1434,8 @@ struct Greeted {
 impl Host for Greeted {
     type Access = ();
 
-    async fn access(&self, _: &Connection) -> Answer<()> {
+    async fn access(&self, who: &Connection) -> Answer<()> {
+        self.came.lock().unwrap().push(who.protocol());
         Answer::Paired(())
     }
 
@@ -1862,6 +1917,28 @@ async fn a_space_is_found_at_the_other_one_of_its_relays_and_there_first_from_th
         one("the relay is gone"),
         one("the relay is silent"),
     );
+}
+
+/// A second one there would take the place of the first, also if it arrives late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_relay_holds_nobody_up_and_one_connection_is_made_in_all() {
+    for silent in [true, false] {
+        let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+        let split = Split::new([&first.url, &other.url], &[&first, &other]).await;
+        first.silent.send_replace(silent);
+        let since = Instant::now();
+        let all = futures_util::future::join_all((0..4).map(|_| split.connect())).await;
+        let all: Vec<_> = all.into_iter().map(Result::unwrap).collect();
+        assert!(since.elapsed() < SOON * 3, "{:?}", since.elapsed());
+        first.silent.send_replace(false);
+        sleep(SOON * 3).await;
+        let came = |at: usize| {
+            let came = split.at[at].came.lock().unwrap();
+            came.iter().filter(|what| **what == Protocol::Deck).count()
+        };
+        assert_eq!([came(0), came(1)], [usize::from(!silent), silent.into()]);
+        drop(all);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

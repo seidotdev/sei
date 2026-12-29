@@ -24,6 +24,9 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 /// How long the way that was just tried stays open for whoever is to use it now.
 const HANDOVER: Duration = Duration::from_secs(30);
 
+/// How long before the others the relay is asked that led to the Space last.
+const AHEAD: Duration = Duration::from_secs(1);
+
 /// Through which relay each Space was reached last.
 // shortcut: only as long as the process runs. A command that starts while the first relay is gone
 // looks there first, for a few seconds.
@@ -47,46 +50,64 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    /// The connection that there is, or a new one through the first relay that leads to the Space.
-    /// They are tried one after the other: of two that arrive, the later one would count there. The
+    /// The connection that there is, or a new one through the first relay that leads to the Space. The
     /// direct addresses are tried with each, and alone if there is no relay.
     pub(crate) async fn take(self, protocol: Protocol) -> Result<Connection, LinkError> {
-        let standing = Peer::standing(&self.key, &self.relays, &self.host, protocol);
-        if let Some(over) = standing.await {
+        if let Some(over) = self.standing(protocol).await {
             return Ok(over);
         }
-        let mut order: Vec<_> = self.relays.iter().map(Some).collect();
-        let last = LAST.lock().unwrap().get(&self.host).cloned();
-        order.sort_by_key(|relay| relay.map(|relay| &relay.url) != last.as_ref());
-        if order.is_empty() {
-            order.push(None);
+        let peer = match &*self.relays {
+            [] => self.peer(None).await?,
+            [relay] => self.peer(Some(relay)).await?,
+            _ => self.first_to_lead().await?,
+        };
+        // Of two that arrive, the later one would count there. Others can have found another relay.
+        let to = data_encoding::HEXLOWER.encode(&self.host);
+        let _turn = peer::turn(&self.key, format!("connect {to}")).await;
+        if self.relays.len() > 1
+            && let Some(over) = self.standing(protocol).await
+        {
+            return Ok(over);
         }
+        let over = peer.connection(&self.host, &self.direct, protocol).await?;
+        let at = peer.wanted().map_or_else(String::new, |at| at.url.clone());
+        if !at.is_empty() {
+            LAST.lock().unwrap().insert(self.host, at.clone());
+        }
+        if protocol != Protocol::Pair {
+            let told = peer.endpoint().home_relay_status();
+            let (peer, over) = (Arc::downgrade(&peer), over.seen_from_afar());
+            tokio::spawn(self.stand_by(at, peer, told, over));
+        }
+        Ok(over)
+    }
+
+    async fn standing(&self, protocol: Protocol) -> Option<Connection> {
+        Peer::standing(&self.key, &self.relays, &self.host, protocol).await
+    }
+
+    /// See at all relays at once which one leads to the Space, or whether an address does. The one that
+    /// did so last is asked a little earlier: mostly it does, and then nobody asks the others.
+    async fn first_to_lead(&self) -> Result<Arc<Peer>, LinkError> {
+        let last = LAST.lock().unwrap().get(&self.host).cloned();
+        let mut order: Vec<_> = self.relays.iter().collect();
+        order.sort_by_key(|relay| Some(&relay.url) != last.as_ref());
+        let look = |relay| async move { (relay, self.leads(relay, &self.direct).await) };
+        let mut others = order.split_off(1);
+        let mut looks: FuturesUnordered<_> = order.into_iter().map(look).collect();
+        let mut ahead = pin!(sleep(AHEAD));
         let mut failed: Vec<(&str, String)> = Vec::new();
-        for (n, relay) in order.iter().enumerate() {
-            let peer = self.peer(*relay).await?;
-            let at = relay.map_or("", |relay| &relay.url);
-            let more = n + 1 < order.len();
-            match self.dial(&peer, &self.direct, protocol, more).await {
-                Ok(over) => {
-                    if relay.is_some() {
-                        LAST.lock().unwrap().insert(self.host, at.into());
-                    }
-                    if protocol != Protocol::Pair {
-                        let (at, told) = (at.to_owned(), peer.endpoint().home_relay_status());
-                        let (peer, over) = (Arc::downgrade(&peer), over.seen_from_afar());
-                        tokio::spawn(self.stand_by(at, peer, told, over));
-                    }
-                    return Ok(over);
-                }
-                Err(LinkError::Unreachable(why)) if more && may_leave(&peer) => {
-                    failed.push((at, why));
-                }
-                Err(LinkError::Unreachable(why)) => {
-                    failed.push((at, why));
-                    break;
-                }
-                Err(e) => return Err(e),
+        loop {
+            tokio::select! {
+                Some((relay, peer)) = looks.next() => match peer {
+                    Err(LinkError::Unreachable(why)) => failed.push((&relay.url, why)),
+                    // What a relay or the Space decided is not got around elsewhere.
+                    done => return done,
+                },
+                () = &mut ahead, if !others.is_empty() => {}
+                else => break,
             }
+            looks.extend(others.drain(..).map(look));
         }
         failed.dedup_by(|a, b| a.1 == b.1);
         Err(LinkError::Unreachable(match &*failed {
@@ -101,33 +122,6 @@ impl Route {
     async fn peer(&self, relay: Option<&Relay>) -> Result<Arc<Peer>, LinkError> {
         let folder = self.folder.as_deref();
         Peer::shared_among(&self.key, folder, relay.cloned(), &self.relays).await
-    }
-
-    /// Reach the Space through the relay of `peer`, or directly. With `more` relays to try, one that
-    /// fails or knows nothing of the Space is left at once, and one that is silent after a while.
-    async fn dial(
-        &self,
-        peer: &Arc<Peer>,
-        direct: &[SocketAddr],
-        protocol: Protocol,
-        more: bool,
-    ) -> Result<Connection, LinkError> {
-        let dial = peer.connection(&self.host, direct, protocol);
-        if !more {
-            return dial.await;
-        }
-        let late = tokio::select! {
-            made = timeout(HEAD_START, dial) => match made {
-                Ok(made) => return made,
-                Err(_) => "it did not answer in time".to_owned(),
-            },
-            why = peer.relay_of_no_use(may_go_elsewhere) => why,
-        };
-        // Whatever the relay said tells more.
-        Err(match peer.relay() {
-            RelayState::Refused(why) => peer::turned_away(&why),
-            _ => LinkError::Unreachable(late),
-        })
     }
 
     /// The library takes half a minute to give a connection up, and nothing is lost if it recovers.
@@ -217,33 +211,39 @@ impl Route {
 
     /// The first relay but the one `at` that leads to the Space, or what one decided about this device.
     async fn elsewhere(&self, at: &str) -> Result<Found, String> {
-        for relay in self.relays.iter().filter(|relay| relay.url != at) {
-            let Ok(other) = self.peer(Some(relay)).await else {
-                continue;
-            };
-            match self.leads(&other, &relay.url).await {
-                Ok(true) => return Ok(Found::Through(relay.url.clone(), other)),
-                Err(LinkError::TurnedAway(why)) => return Err(why),
+        let others = self.relays.iter().filter(|relay| relay.url != at);
+        let looks = others
+            .map(|relay| async move { (relay, timeout(HEAD_START, self.leads(relay, &[])).await) });
+        let mut looks: FuturesUnordered<_> = looks.collect();
+        while let Some((relay, peer)) = looks.next().await {
+            match peer {
+                Ok(Ok(peer)) => return Ok(Found::Through(relay.url.clone(), peer)),
+                Ok(Err(LinkError::TurnedAway(why))) => return Err(why),
                 _ => {}
             }
         }
         Ok(Found::Nothing)
     }
 
-    /// Whether the Space answers through the relay of `peer`, which is at `url`.
-    async fn leads(&self, peer: &Arc<Peer>, url: &str) -> Result<bool, LinkError> {
+    /// The peer at `relay`, once the Space has answered there or at one of the addresses `direct`.
+    async fn leads(&self, relay: &Relay, direct: &[SocketAddr]) -> Result<Arc<Peer>, LinkError> {
+        let peer = self.peer(Some(relay)).await?;
         // This protocol does nothing there by itself. A machine that runs Sessions would take the
         // place of the one that is there.
-        let probe = self.dial(peer, &[], Protocol::Pair, true).await?;
-        let leads = probe.comes_through(url).await;
+        let probe = match peer.probe(&self.host, direct).await {
+            Err(LinkError::Unreachable(why)) => {
+                let decided = decision(&peer).map(LinkError::TurnedAway);
+                return Err(decided.unwrap_or(LinkError::Unreachable(why)));
+            }
+            made => made?,
+        };
+        let leads = !direct.is_empty() || probe.comes_through(&relay.url).await;
         probe.close();
-        Ok(leads)
+        match leads {
+            true => Ok(peer),
+            false => Err(LinkError::Unreachable("it did not answer there".into())),
+        }
     }
-}
-
-/// Whether another relay may be tried after the one of `peer` did not lead to the Space.
-fn may_leave(peer: &Peer) -> bool {
-    decision(peer).is_none() && !peer.relay_taken()
 }
 
 /// What the relay of `peer` decided about this device, if it did.

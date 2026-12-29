@@ -40,7 +40,7 @@ use iroh::{
     tls::CaTlsConfig,
 };
 use sei_client_core::wire::{
-    self, DIAL, HEAD_START, PATH_BEAT, PATH_IDLE, REFUSED, STRANGER, STREAM_WINDOW, WINDOW,
+    self, DIAL, HEAD_START, LISTEN, PATH_BEAT, PATH_IDLE, REFUSED, STRANGER, STREAM_WINDOW, WINDOW,
     may_go_elsewhere,
 };
 use sei_crypto::PublicKey;
@@ -247,33 +247,78 @@ struct Care {
 }
 
 /// Those that a Space has let in at one relay.
+#[derive(Default)]
 pub(crate) struct Guests {
-    /// `None` once it is to be opened anew: whoever comes then finds the next one.
-    here: Mutex<Option<usize>>,
+    here: Mutex<Here>,
     /// Told when one of them has no direct way any more.
     lost: watch::Sender<()>,
+    /// Told when the last one left, if the Space waited for that to be opened anew.
+    left: Notify,
 }
 
-impl Default for Guests {
-    fn default() -> Self {
-        let (here, lost) = (Mutex::new(Some(0)), watch::Sender::default());
-        Self { here, lost }
-    }
+#[derive(Default)]
+struct Here {
+    /// How many there are, with those who are only coming in.
+    count: usize,
+    all: Vec<Arc<Afar>>,
+    /// It is to be opened anew: whoever comes then finds the next one.
+    shut: bool,
+    waits: bool,
 }
+
+/// Who was here at a time, and how often each had answered by then.
+struct Heard(Instant, Vec<(Arc<Afar>, Option<u64>)>);
 
 impl Guests {
     /// Let one more in, which counts until the result is dropped.
     pub(crate) fn enter(self: &Arc<Self>) -> Option<Guest> {
-        *self.here.lock().unwrap().as_mut()? += 1;
-        Some(Guest(self.clone()))
+        let mut here = self.here.lock().unwrap();
+        if here.shut {
+            return None;
+        }
+        here.count += 1;
+        Some(Guest(self.clone(), None))
+    }
+
+    fn heard(&self) -> Heard {
+        let here = self.here.lock().unwrap();
+        let all = here.all.iter().map(|one| (one.clone(), one.answers()));
+        Heard(Instant::now(), all.collect())
+    }
+
+    /// Let nobody in any more, unless somebody is here who came after `before` or answered since. Then
+    /// `left` is told when nobody is here any more.
+    async fn shut(&self, before: &Heard) -> bool {
+        loop {
+            {
+                let mut here = self.here.lock().unwrap();
+                let answers = |one: &Arc<Afar>| {
+                    let known = before.1.iter().find(|(old, _)| Arc::ptr_eq(old, one));
+                    one.answers() > known.and_then(|(_, answers)| *answers)
+                };
+                if here.count > here.all.len() || here.all.iter().any(answers) {
+                    here.waits = true;
+                    return false;
+                }
+                // Whoever is there speaks every [`PATH_BEAT`].
+                if here.count == 0 || before.0.elapsed() >= LISTEN {
+                    here.shut = true;
+                    return true;
+                }
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
     }
 }
 
-pub(crate) struct Guest(Arc<Guests>);
+pub(crate) struct Guest(Arc<Guests>, Option<Arc<Afar>>);
 
 impl Guest {
-    /// Tell when this one has no direct way any more.
-    pub(crate) fn mind(&self, over: &Connection) {
+    /// Tell when this one has no direct way any more, and see whether it is still there.
+    pub(crate) fn mind(&mut self, over: &Connection) {
+        let seen = Arc::new(over.seen_from_afar());
+        self.0.here.lock().unwrap().all.push(seen.clone());
+        self.1 = Some(seen);
         let all = self.0.clone();
         when_it_falls_back(&over.inner, move || {
             all.lost.send_replace(());
@@ -283,8 +328,13 @@ impl Guest {
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        if let Some(here) = &mut *self.0.here.lock().unwrap() {
-            *here -= 1;
+        let mut here = self.0.here.lock().unwrap();
+        here.count -= 1;
+        if let Some(seen) = &self.1 {
+            here.all.retain(|one| !Arc::ptr_eq(one, seen));
+        }
+        if here.count == 0 && std::mem::take(&mut here.waits) {
+            self.0.left.notify_one();
         }
     }
 }
@@ -398,6 +448,16 @@ fn until(why: &str, now: SystemTime) -> Option<SystemTime> {
 type Slot = Arc<tokio::sync::Mutex<(Vec<Weak<Peer>>, Weak<fs::File>)>>;
 static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::default);
 
+type Turns = HashMap<(PublicKey, String), Arc<tokio::sync::Mutex<()>>>;
+static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
+
+/// Wait until nobody else in this process does the same with this key of a device.
+pub(crate) async fn turn(key: &[u8; 32], what: String) -> tokio::sync::OwnedMutexGuard<()> {
+    let public = *SecretKey::from_bytes(key).public().as_bytes();
+    let turn = (TURNS.lock().unwrap().entry((public, what)).or_default()).clone();
+    turn.lock_owned().await
+}
+
 /// Say that this machine changed networks or woke up, to every peer that a device uses here. On a
 /// phone nothing else notices.
 pub async fn network_change() {
@@ -495,26 +555,37 @@ impl Peer {
         among: &[Relay],
     ) -> Result<Arc<Self>, LinkError> {
         let public = *SecretKey::from_bytes(key).public().as_bytes();
+        // To open one can take seconds, and those at other relays do not wait for that.
+        let at = relay.as_ref().map_or_else(String::new, |at| at.url.clone());
+        let _turn = turn(key, format!("open {at}")).await;
         let slot = (PEERS.lock().unwrap().entry(public).or_default()).clone();
-        let mut slot = slot.lock().await;
-        let (all, held) = &mut *slot;
-        let mut found = None;
-        for peer in std::mem::take(all).iter().filter_map(Weak::upgrade) {
-            let its = peer.wanted == relay;
-            if peer.endpoint().is_closed() {
-                continue;
-            } else if its && !peer.is_outdated() {
-                all.push(Arc::downgrade(&peer));
-                found = Some(peer);
-            } else if !its && peer.wanted.as_ref().is_some_and(|at| among.contains(at)) {
-                all.push(Arc::downgrade(&peer));
-            } else {
+        {
+            let mut slot = slot.lock().await;
+            let (all, held) = &mut *slot;
+            let (mut found, mut old) = (None, Vec::new());
+            all.retain(|peer| {
+                let Some(peer) = peer.upgrade().filter(|peer| !peer.endpoint().is_closed()) else {
+                    return false;
+                };
+                let its = peer.wanted == relay;
+                let stays = match its {
+                    true => !peer.is_outdated(),
+                    false => peer.wanted.as_ref().is_some_and(|at| among.contains(at)),
+                };
+                match stays {
+                    true if its => found = Some(peer),
+                    true => {}
+                    false => old.push(peer),
+                }
+                stays
+            });
+            for peer in old {
                 peer.close().await;
             }
-        }
-        if let Some(peer) = found {
-            peer.take_relay(held).await?;
-            return Ok(peer);
+            if let Some(peer) = found {
+                peer.take_relay(held).await?;
+                return Ok(peer);
+            }
         }
         // The relay comes a little later, but only before there is a socket can its port be asked for.
         let stun = relay.as_ref().and_then(Relay::asks);
@@ -524,6 +595,8 @@ impl Peer {
             let name = data_encoding::HEXLOWER.encode(&public);
             folder.join(format!("relay-{name}.lock"))
         });
+        let mut slot = slot.lock().await;
+        let (all, held) = &mut *slot;
         peer.take_relay(held).await?;
         let peer = Arc::new(peer);
         all.push(Arc::downgrade(&peer));
@@ -575,6 +648,11 @@ impl Peer {
         self.add_relay(wanted).await
     }
 
+    /// The relay that this peer is for.
+    pub(crate) fn wanted(&self) -> Option<&Relay> {
+        self.wanted.as_ref()
+    }
+
     /// Whether another process uses the relay that this peer should.
     pub(crate) fn relay_taken(&self) -> bool {
         self.wanted.is_some() && self.care.relay.lock().unwrap().is_none()
@@ -617,8 +695,8 @@ impl Peer {
     /// Have the owner open this one anew, if nobody is here. From then on it lets nobody in.
     pub fn renew_if_idle(&self) {
         let mut here = self.care.guests.here.lock().unwrap();
-        if *here == Some(0) {
-            *here = None;
+        if here.count == 0 {
+            here.shut = true;
             self.care.outdated.send_replace(true);
         }
     }
@@ -696,22 +774,6 @@ impl Peer {
         }
     }
 
-    /// Wait until it is known that the relay cannot lead anywhere now, and say why: it failed, or it
-    /// refuses with something that `passes`.
-    pub(crate) async fn relay_of_no_use(&self, passes: impl Fn(&str) -> bool) -> String {
-        let mut told = self.endpoint().home_relay_status();
-        loop {
-            match self.relay() {
-                RelayState::Failed(why) => return why,
-                RelayState::Refused(why) if passes(&why) => return why,
-                _ => {}
-            }
-            if told.updated().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    }
-
     /// The connection to `host` that there is, or a new one as [`Peer::dial`] makes it. One that cannot
     /// take it just then is asked again for a while.
     pub async fn connection(
@@ -731,6 +793,15 @@ impl Peer {
         let mut made = self.made.lock().unwrap();
         made.push((new.inner.remote_id(), protocol, new.seen_from_afar()));
         Ok(new)
+    }
+
+    /// A connection that does nothing by itself, to see whether it leads there. Nobody else uses it.
+    pub(crate) async fn probe(
+        self: &Arc<Self>,
+        host: &PublicKey,
+        direct: &[SocketAddr],
+    ) -> Result<Connection, LinkError> {
+        self.find(host, direct, Protocol::Pair, true).await
     }
 
     fn found(self: &Arc<Self>, host: &PublicKey, protocol: Protocol) -> Option<Connection> {
@@ -1110,9 +1181,13 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             // On a phone the system tells the application, and each look at the clock costs power.
             let ticks =
                 *away.borrow_and_update() || !cfg!(any(target_os = "android", target_os = "ios"));
-            let mut lost = false;
+            let (mut lost, mut left) = (false, false);
             let look = tokio::select! {
                 () = care.look.notified() => true,
+                () = care.guests.left.notified() => {
+                    (lost, left) = (true, true);
+                    true
+                }
                 Ok(()) = fell_back.changed() => {
                     lost = true;
                     true
@@ -1141,12 +1216,13 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
             let returned = arrived && had;
             had |= has;
             if look || returned || (arrived && care.known.lock().unwrap().is_none()) {
+                let heard = care.guests.heard();
                 tokio::time::sleep(SETTLE).await;
                 // All connections lose their ways to one change, and that is looked at once.
                 lost |= fell_back.borrow_and_update().has_changed();
                 // The library would notice only at its next ping that this link is dead as well.
-                let stuck = lost && has && !returned;
-                find_again(&endpoint, &care, returned || lost, stuck).await;
+                let stuck = lost && has && !returned && !left;
+                find_again(&endpoint, &care, returned || lost, stuck, &heard).await;
                 last = (SystemTime::now(), Instant::now());
             }
         }
@@ -1202,8 +1278,9 @@ async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelaySt
 }
 
 /// See whether the endpoint has another public address by now. Without an answer all stays. `stuck` is
-/// whether its link to the relay is still the one from before.
-async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool) {
+/// whether its link to the relay is still the one from before. A Space that has to be opened anew waits
+/// for that until nobody is there who has answered since it `heard` them.
+async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool, heard: &Heard) {
     let sockets = endpoint.bound_sockets();
     let stun = care.stun.lock().unwrap().clone();
     let own = sockets.iter().find(|at| at.is_ipv4());
@@ -1223,12 +1300,15 @@ async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool) {
         let last = past.get(&id).and_then(|past| past.anew.get(&relay));
         last.is_some_and(|(network, _)| *network == from)
     };
-    let next = match outside::next(known, seen, own.port(), lost, tried) {
-        // No link outlasts the public address that it went through. If this machine's own address is
-        // another one too, the library sees to that itself.
-        Next::Say(_) if stuck && known.is_some_and(|known| known.from == from) => Next::Anew,
-        next => next,
-    };
+    let mut next = outside::next(known, seen, own.port(), lost, tried);
+    // No link outlasts the public address that it went through. If this machine's own address is
+    // another one too, the library sees to that itself.
+    let stuck = stuck && known.is_some_and(|known| known.from == from);
+    match next {
+        Next::Say(_) if stuck && care.guests.shut(heard).await => next = Next::Anew,
+        Next::Anew if !care.guests.shut(heard).await => next = Next::Stay,
+        _ => {}
+    }
     match next {
         Next::Stay => {}
         Next::Say(at) => {

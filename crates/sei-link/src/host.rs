@@ -217,7 +217,7 @@ pub async fn serve<H: Host>(
                         }
                     };
                     // Before the host hears of it, which may begin work with it at once.
-                    let Some(guest) = guests.enter() else {
+                    let Some(mut guest) = guests.enter() else {
                         return who.close();
                     };
                     if let Some(access) = meet(&*host, &who, over).await {
