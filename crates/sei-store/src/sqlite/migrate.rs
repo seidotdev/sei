@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn a_database_made_meanwhile_is_not_read_as_half_of_each() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sei.db");
+        let path = sei_os::fs::full(dir.path()).unwrap().join("sei.db");
         fs::write(&path, "").unwrap();
         let reader = snapshot(&path).unwrap();
         let number = |name| reader.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
