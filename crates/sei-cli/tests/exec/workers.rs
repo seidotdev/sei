@@ -610,6 +610,47 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     wait_for("the port to be opened anew", anew);
 }
 
+/// The turn waits for its machine, which waits for the port, which has to be free for that.
+#[test]
+fn a_turn_elsewhere_does_not_keep_the_port_that_is_opened_anew() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    let relays = [(); 2].map(|()| page::relay(None, None));
+    let config = home.join("space/config.toml");
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listen = free.local_addr().unwrap().to_string();
+    drop(free);
+    let is = fs::read_to_string(&config).unwrap();
+    let is = is.replace("127.0.0.1:0", &listen);
+    let relay = format!("[relay]\nendpoint = \"{}\"\n", relays[0].0);
+    fs::write(&config, is + &relay).unwrap();
+    let mut start = command(home, "hang", &["daemon", "start"]);
+    start.env("SEI_TEST_LOOPBACK", "1");
+    assert!(start.output().unwrap().status.success());
+    let _up = Resident(home.to_owned());
+    let one = Machine::new(home, "one");
+    let at = on(home, &project, "one");
+    let copy = one.copy(home, &at.1);
+    let objective = format!("fake:web {}", waits("echo x >>count"));
+    let (run, _) = task(home, &project, &at.0, &objective, &[]);
+    wait_for("it to begin", || copy.join("began").exists());
+
+    let connected = || {
+        let log = fs::read_to_string(one.dir.path().join("run.log"));
+        log.unwrap().matches("sei: connected").count()
+    };
+    let (code, _, said) = remote::run(home, &["space", "set-relay", &relays[1].0]);
+    assert_eq!(code, 0, "{said}");
+    wait_for("the machine to be there again", || connected() == 2);
+    let log = fs::read_to_string(home.join("space/daemon.log")).unwrap();
+    assert!(!log.contains("cannot connect directly"), "{log}");
+    fs::write(copy.join("go"), "").unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(at.1.join("count")).unwrap(), "x\n");
+}
+
 #[test]
 fn a_change_of_relay_ends_no_turn_and_a_link_brings_back_a_machine_that_was_away() {
     let (dir, project, _log, _service, up) = ready();

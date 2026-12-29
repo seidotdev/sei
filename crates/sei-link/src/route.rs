@@ -70,14 +70,13 @@ impl Route {
             return Ok(over);
         }
         let over = peer.connection(&self.host, &self.direct, protocol).await?;
-        let at = peer.wanted().map_or_else(String::new, |at| at.url.clone());
-        if !at.is_empty() {
-            LAST.lock().unwrap().insert(self.host, at.clone());
+        if let Some(at) = peer.wanted() {
+            LAST.lock().unwrap().insert(self.host, at.url.clone());
         }
         if protocol != Protocol::Pair {
             let told = peer.endpoint().home_relay_status();
             let (peer, over) = (Arc::downgrade(&peer), over.seen_from_afar());
-            tokio::spawn(self.stand_by(at, peer, told, over));
+            tokio::spawn(self.stand_by(peer, told, over));
         }
         Ok(over)
     }
@@ -129,14 +128,13 @@ impl Route {
     }
 
     /// The library takes half a minute to give a connection up, and nothing is lost if it recovers.
-    /// So this one ends only after the Space has answered at one of its addresses or another relay.
+    /// So this one ends only after the Space has answered anew, at one of its addresses or a relay.
     /// Whoever used it then comes again, and gets there.
     ///
     /// What a relay decides about this device ends it at once, unless it goes on directly or can do so
     /// at another address. Whoever used it hears that.
     async fn stand_by(
         self,
-        at: String,
         peer: Weak<Peer>,
         mut told: impl Watcher<Value = Vec<RelayStatus>>,
         over: Afar,
@@ -168,16 +166,16 @@ impl Route {
             }
             silent = 0;
             // A relay can take long to fail, and none of them has a say about the other ways.
-            let elsewhere = async {
+            let at_a_relay = async {
                 match decided() {
                     Some(why) => Err(why),
-                    None => self.elsewhere(&at).await,
+                    None => self.at_a_relay().await,
                 }
             };
-            let (directly, elsewhere) = (pin!(self.answers_directly()), pin!(elsewhere));
-            let found = match select(directly, elsewhere).await {
+            let (directly, at_a_relay) = (pin!(self.answers_directly()), pin!(at_a_relay));
+            let found = match select(directly, at_a_relay).await {
                 Either::Left((true, _)) => Ok(Found::Directly),
-                Either::Left((false, elsewhere)) => elsewhere.await,
+                Either::Left((false, at_a_relay)) => at_a_relay.await,
                 Either::Right((through @ Ok(Found::Through(..)), _)) => through,
                 Either::Right((other, directly)) => match directly.await {
                     true => Ok(Found::Directly),
@@ -213,10 +211,10 @@ impl Route {
         false
     }
 
-    /// The first relay but the one `at` that leads to the Space, or what one decided about this device.
-    async fn elsewhere(&self, at: &str) -> Result<Found, String> {
-        let others = self.relays.iter().filter(|relay| relay.url != at);
-        let looks = others.map(|relay| async move {
+    /// The first relay that leads to the Space, or what one decided about this device. That can be the
+    /// relay in use as well: a Space that was opened anew there knows nothing of an old connection.
+    async fn at_a_relay(&self) -> Result<Found, String> {
+        let looks = self.relays.iter().map(|relay| async move {
             let leads = async {
                 let (peer, probe) = self.look(relay, &[]).await?;
                 let leads = probe.comes_through(&relay.url).await;

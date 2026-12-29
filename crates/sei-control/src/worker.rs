@@ -1132,6 +1132,9 @@ impl Runtime {
                 break ended;
             }
             let late = std::mem::take(&mut running.link.late);
+            // What is left of a connection keeps the port of the Space, which has to open that anew
+            // before this Worker can come again.
+            running.link = Link::none();
             let found = tokio::select! {
                 biased;
                 () = left(&mut leaving) => {

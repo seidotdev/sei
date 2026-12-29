@@ -236,8 +236,7 @@ struct Care {
     /// The network may be another one.
     look: Notify,
     /// Told when a connection that was dialed has no direct way any more. Behind a router, as in a
-    /// virtual machine, nothing else says at once that the network is another one. One that was let
-    /// in does not count: to open anew without the relay leaves the other side waiting for 30 s.
+    /// virtual machine, nothing else says at once that the network is another one.
     fell_back: watch::Sender<()>,
     /// Whether only a new endpoint finds out its address. One that others connect to is replaced by
     /// its owner, and any other one closes, which has the next call open another.
@@ -1174,6 +1173,7 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
         let mut relays = endpoint.home_relay_status();
         let mut away = care.away.subscribe();
         let mut fell_back = care.fell_back.subscribe();
+        let mut guests_lost = care.guests.lost.subscribe();
         let mut last = (SystemTime::now(), Instant::now());
         // Whether it is connected to the relay, and whether it ever was.
         let (mut has, mut had) = (false, false);
@@ -1189,6 +1189,10 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
                     true
                 }
                 Ok(()) = fell_back.changed() => {
+                    lost = true;
+                    true
+                }
+                Ok(()) = guests_lost.changed() => {
                     lost = true;
                     true
                 }
@@ -1220,6 +1224,7 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
                 tokio::time::sleep(SETTLE).await;
                 // All connections lose their ways to one change, and that is looked at once.
                 lost |= fell_back.borrow_and_update().has_changed();
+                lost |= guests_lost.borrow_and_update().has_changed();
                 // The library would notice only at its next ping that this link is dead as well.
                 let stuck = lost && has && !returned && !left;
                 find_again(&endpoint, &care, returned || lost, stuck, &heard).await;

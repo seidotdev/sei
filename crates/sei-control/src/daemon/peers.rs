@@ -453,7 +453,12 @@ impl Up {
     /// Let nobody in any more. Whoever is connected hears why, if there is a reason.
     pub(super) async fn end(mut self, network: &Network) {
         self.closing.send_replace(true);
-        let ended = tokio::time::timeout(LEAVING, &mut self.serving).await;
+        // One that is outdated has nobody left who answers.
+        let farewell = match self.reached.peer.is_outdated() {
+            true => Duration::ZERO,
+            false => LEAVING,
+        };
+        let ended = tokio::time::timeout(farewell, &mut self.serving).await;
         self.reached.peer.close().await;
         if ended.is_err() {
             let _ = self.serving.await;

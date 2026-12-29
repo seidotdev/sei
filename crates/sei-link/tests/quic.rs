@@ -805,20 +805,18 @@ async fn a_lost_direct_way_tells_of_another_network_that_nothing_else_shows() {
         let told = timeout(LONG, lost_ways.changed()).await;
         told.expect("the Space was not told").unwrap();
         running.peer.renew_if_idle();
-        // A Space that is opened anew could not tell the device so.
-        let asks = usize::from(!space_asks);
-        if asks > 0 {
-            stun.asked_after(before).await;
-        }
+        stun.asked_after(before).await;
         let who = if space_asks { &running.peer } else { &device };
-        // Its link to the relay went through the old address as well.
+        // Its link to the relay went through the old address as well. A Space sees that the device
+        // still answers there.
         assert_eq!(who.is_outdated(), moved && !space_asks);
         if !who.is_outdated() {
             echo(&over, b"still the same").await.unwrap();
         }
-        // One loss is one question.
+        // One loss is one question. To say another address is a change as well, and is looked at once.
         sleep(SETTLED).await;
-        assert_eq!(stun.count(), before + asks);
+        let says = usize::from(space_asks && moved);
+        assert_eq!(stun.count(), before + 1 + says);
         device.close().await;
         let idle = async {
             while !running.peer.is_outdated() {
@@ -2089,6 +2087,52 @@ async fn leads_to(to: SocketAddr) -> (SocketAddr, Arc<Notify>) {
         }
     });
     (at, open)
+}
+
+/// Nothing ends the old connection: the Space that it led to is gone without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_that_was_opened_anew_at_the_same_relay_is_soon_found_there_again() {
+    let meets = Meets::new(None).await;
+    let space = key();
+    let paths = json!({ "relay_url": meets.url });
+    let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths });
+    let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
+    let open = async || {
+        let relay = Relay::new(meets.url.clone(), None);
+        let runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = { runtime }.worker_threads(1).enable_all().build().unwrap();
+        let bind = async move { Peer::bind(&space, NONE, Some(&relay), true).await.unwrap() };
+        let peer = runtime.spawn(bind).await.unwrap();
+        let public = peer.key();
+        assert_eq!(peer.relay_answer().await, RelayState::Connected);
+        let host = Arc::new(Greeted {
+            ready: ready.clone(),
+            steady: true,
+            ..Greeted::default()
+        });
+        let (changed, closing) = (told.subscribe(), closing.subscribe());
+        runtime.spawn(async move {
+            host::serve(&peer, host, changed, closing, Limits::default()).await;
+        });
+        (runtime, data_encoding::BASE64.encode(&public))
+    };
+    let (gone, public) = open().await;
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path().join("home");
+    let known = json!({ "spaces": [{ "name": "work", "key": public, "endpoint": public,
+        "device_key": data_encoding::BASE64.encode(&key()), "relay_url": meets.url }] });
+    local::prepare_home(&home).unwrap();
+    identity::write_private(&home.join(spaces::FILE), &known, true).unwrap();
+
+    let mut over = spaces::connect(&*home, "work").await.unwrap();
+    gone.shutdown_background();
+    let (later, _) = open().await;
+    // The library itself takes half a minute.
+    let ended = timeout(SOON * 15, over.hear("nothing")).await;
+    assert!(ended.expect("it stays").is_err());
+    let next = timeout(SOON * 3, spaces::connect(&*home, "work")).await;
+    next.expect("it takes long").unwrap();
+    later.shutdown_background();
 }
 
 /// As when the local network is gone and Tailscale is not, while the relays do not work.
