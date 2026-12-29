@@ -1803,6 +1803,15 @@ impl Split {
             .unwrap()
     }
 
+    /// Have the device know the Space at this address as well.
+    fn know(&self, at: SocketAddr) {
+        let file = self.home.join(spaces::FILE);
+        let known = std::fs::read(&file).unwrap();
+        let mut known: serde_json::Value = serde_json::from_slice(&known).unwrap();
+        known["spaces"][0]["addresses"] = json!([at]);
+        identity::write_private(&file, &known, true).unwrap();
+    }
+
     /// Whether each connection that was made at the relay with this number ended.
     fn ended(&self, at: usize) -> Vec<bool> {
         let seen = self.at[at].seen.lock().unwrap();
@@ -1964,6 +1973,62 @@ async fn what_one_relay_decided_about_a_device_is_not_got_around_at_the_other() 
         tomorrow("month-used-up"),
     ];
     futures_util::future::join_all(says.map(one)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_while_trying_an_address_leaves_only_the_direct_way() {
+    let nobody = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let one = async |late: bool, direct: bool| {
+        let (first, other) = (Meets::new(Some("blocked")).await, Meets::new(None).await);
+        let urls = [&*first.url, &*other.url];
+        let split = if direct {
+            Split::listening(Some(&here()), urls, &[&other]).await
+        } else {
+            let split = Split::new(urls, &[&other]).await;
+            split.know(nobody.local_addr().unwrap());
+            split
+        };
+        let before = other.asked();
+        let waiting = other.silent.receiver_count();
+        first.silent.send_replace(late);
+        other.silent.send_replace(true);
+        let (key, _) = spaces::list(&split.home).unwrap()[0]
+            .endpoint_keys()
+            .unwrap();
+        let relay = Relay::new(first.url.clone(), None);
+        let device = Peer::shared(&key, None, Some(relay)).await.unwrap();
+        let blocked = RelayState::Refused("blocked".into());
+        if !late {
+            assert_eq!(device.relay_answer().await, blocked);
+        }
+        let answers = async {
+            if late {
+                // Let the second dial start, but hold its reply until the device has heard the first.
+                while other.silent.receiver_count() <= waiting {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                first.silent.send_replace(false);
+                assert_eq!(device.relay_answer().await, blocked);
+            }
+            other.silent.send_replace(false);
+        };
+        let (made, answered) = tokio::join!(split.connect(), timeout(LONG, answers));
+        answered.unwrap();
+        if direct {
+            assert_eq!(made.unwrap().way(), Some(Way::Lan));
+        } else {
+            let said = made.map(drop);
+            assert!(
+                matches!(&said, Err(LinkError::TurnedAway(why)) if why == "blocked"),
+                "{said:?}"
+            );
+            assert!(!split.at[0].came.lock().unwrap().contains(&Protocol::Deck));
+        }
+        if !late {
+            assert_eq!(other.asked(), before);
+        }
+    };
+    tokio::join!(one(false, false), one(true, false), one(false, true));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

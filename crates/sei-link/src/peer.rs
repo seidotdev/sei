@@ -447,13 +447,20 @@ fn until(why: &str, now: SystemTime) -> Option<SystemTime> {
 type Slot = Arc<tokio::sync::Mutex<(Vec<Weak<Peer>>, Weak<fs::File>)>>;
 static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::default);
 
-type Turns = HashMap<(PublicKey, String), Arc<tokio::sync::Mutex<()>>>;
+type Turns = HashMap<(PublicKey, String), Weak<tokio::sync::Mutex<()>>>;
 static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
 
 /// Wait until nobody else in this process does the same with this key of a device.
 pub(crate) async fn turn(key: &[u8; 32], what: String) -> tokio::sync::OwnedMutexGuard<()> {
     let public = *SecretKey::from_bytes(key).public().as_bytes();
-    let turn = (TURNS.lock().unwrap().entry((public, what)).or_default()).clone();
+    let turn = {
+        let mut turns = TURNS.lock().unwrap();
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        let known = turns.entry((public, what)).or_default();
+        let turn = known.upgrade().unwrap_or_default();
+        *known = Arc::downgrade(&turn);
+        turn
+    };
     turn.lock_owned().await
 }
 
@@ -1710,6 +1717,20 @@ mod tests {
     use super::*;
     use iroh_relay::server::{self, Access, AccessControl, ClientRequest, Server, ServerConfig};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[tokio::test]
+    async fn a_connection_lock_lasts_until_the_last_waiter_leaves() {
+        let key = sei_crypto::random().unwrap();
+        let next = || turn(&key, "connect".into());
+        let first = next().await;
+        let lock = Arc::downgrade(tokio::sync::OwnedMutexGuard::mutex(&first));
+        let mut waiting = std::pin::pin!(next());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(std::pin::pin!(next())).is_pending());
+        drop(waiting.await);
+        assert!(lock.upgrade().is_none());
+    }
 
     #[test]
     fn only_a_refusal_that_lasts_is_waited_for() {

@@ -59,10 +59,11 @@ impl Route {
         if let Some(over) = self.standing(protocol).await {
             return Ok(over);
         }
+        let asked = Mutex::new(Vec::new());
         let peer = match &*self.relays {
             [] => self.peer(None).await?,
             [relay] => self.peer(Some(relay)).await?,
-            _ => self.first_to_lead().await?,
+            _ => self.first_to_lead(&asked).await?,
         };
         // Of two that arrive, the later one would count there. Others can have found another relay.
         let to = data_encoding::HEXLOWER.encode(&self.host);
@@ -71,6 +72,10 @@ impl Route {
             && let Some(over) = self.standing(protocol).await
         {
             return Ok(over);
+        }
+        // A refusal may have arrived while we waited for another dial to finish.
+        if let Some(why) = refused_by_another(&asked.into_inner().unwrap(), &peer) {
+            return Err(LinkError::TurnedAway(why));
         }
         let over = peer.connection(&self.host, &self.direct, protocol).await?;
         if let Some(at) = peer.wanted() {
@@ -90,11 +95,15 @@ impl Route {
 
     /// See at all relays at once which one leads to the Space, or whether an address does. The one that
     /// did so last is asked a little earlier: mostly it does, and then nobody asks the others.
-    async fn first_to_lead(&self) -> Result<Arc<Peer>, LinkError> {
+    ///
+    /// Keep the peers until the business connection starts. A peer can hear a refusal long before
+    /// its probe returns, while it is still trying direct addresses.
+    async fn first_to_lead(&self, asked: &Mutex<Vec<Arc<Peer>>>) -> Result<Arc<Peer>, LinkError> {
         let last = LAST.lock().unwrap().get(&self.host).cloned();
         let mut order: Vec<_> = self.relays.iter().collect();
         order.sort_by_key(|relay| Some(&relay.url) != last.as_ref());
-        let look = |relay| async move { (relay, self.look(relay, &self.direct).await) };
+        let remember = |peer: &Arc<Peer>| asked.lock().unwrap().push(peer.clone());
+        let look = |relay| async move { (relay, self.look(relay, &self.direct, remember).await) };
         let mut others = order.split_off(1);
         let mut looks: FuturesUnordered<_> = order.into_iter().map(look).collect();
         let mut ahead = pin!(sleep(AHEAD));
@@ -107,11 +116,22 @@ impl Route {
                     Err(e) => return Err(e),
                     Ok((peer, probe)) => {
                         probe.close();
-                        return Ok(peer);
+                        if refused_by_another(&asked.lock().unwrap(), &peer).is_none() {
+                            return Ok(peer);
+                        }
                     }
                 },
                 () = &mut ahead, if !others.is_empty() => {}
                 else => break,
+            }
+            if !others.is_empty()
+                && asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|peer| decision(peer).is_some())
+            {
+                others.clear();
             }
             looks.extend(others.drain(..).map(look));
         }
@@ -237,7 +257,7 @@ impl Route {
         let looks = looks.into_iter().map(|(wait, relay)| async move {
             let leads = async {
                 sleep(wait).await;
-                let (peer, probe) = self.look(relay, &[]).await?;
+                let (peer, probe) = self.look(relay, &[], |_| ()).await?;
                 let leads = probe.comes_through(&relay.url).await;
                 probe.close();
                 Ok(leads.then(|| Found::Through(relay.url.clone(), peer)))
@@ -256,12 +276,15 @@ impl Route {
     }
 
     /// The peer at `relay`, and what it reached the Space with, there or at one of the addresses `direct`.
+    /// `begun` hears of the peer before it looks.
     async fn look(
         &self,
         relay: &Relay,
         direct: &[SocketAddr],
+        begun: impl Fn(&Arc<Peer>),
     ) -> Result<(Arc<Peer>, Connection), LinkError> {
         let peer = self.peer(Some(relay)).await?;
+        begun(&peer);
         // This protocol does nothing there by itself. A machine that runs Sessions would take the
         // place of the one that is there.
         match peer.probe(&self.host, direct).await {
@@ -273,6 +296,14 @@ impl Route {
             Err(e) => Err(e),
         }
     }
+}
+
+/// A peer whose own relay refused can still reach the Space directly, even if both refused.
+fn refused_by_another(asked: &[Arc<Peer>], peer: &Arc<Peer>) -> Option<String> {
+    let mut others = asked.iter().filter(|one| !Arc::ptr_eq(one, peer));
+    others
+        .find_map(|one| decision(one))
+        .filter(|_| decision(peer).is_none())
 }
 
 /// What the relay of `peer` decided about this device, if it did.
