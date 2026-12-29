@@ -1780,26 +1780,56 @@ fn a_lead_is_woken_once_for_all_and_after_the_person() {
 
 #[test]
 fn a_person_goes_before_a_wake_up_five_times_or_for_ten_minutes() {
-    for waited in [false, true] {
+    // How many turns the person has had when Sei gets one.
+    let turns = |guides: bool, wait_ends_after: usize| {
         let s = space();
         let (bot, _, session) = led(&s);
+        let first = s.turn(bot, "first", true);
         let held = s.take_over(&session.to_string());
         s.give_back(&held).unwrap();
         assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 1);
         let queue = || block_on(s.pool.queue(bot)).unwrap();
-        let wake = queue()[0].queue_item_id;
-        let ahead = || queue().iter().position(|e| e.queue_item_id == wake);
-        for n in 1..=7 {
-            s.say(bot, &format!("word {n}"), true).unwrap();
-            let most = if waited { 2 } else { 5 };
-            assert_eq!(ahead(), Some(n.min(most)), "{waited} {n}");
-            if waited && n == 2 {
+        let mut waits = queue().into_iter();
+        let wake = waits.find(|e| e.status == QueueItemStatus::Pending);
+        let wake = wake.unwrap().queue_item_id;
+        for n in 1..=8 {
+            let input = QueueInput {
+                attach: Vec::new(),
+                idempotency_key: format!("word {n}"),
+                session_id: bot,
+                content: "tidy up".into(),
+                pass_env: Vec::new(),
+                origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
+                steer: guides,
+                turn: None,
+                attended: true,
+            };
+            block_on(s.pool.enqueue(&input)).unwrap();
+        }
+        s.end(&first, Outcome::Succeeded);
+        let mut had = 0;
+        loop {
+            if had == wait_ends_after {
                 let sql = "UPDATE agent_queue_items SET
                     created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-11 minutes') WHERE id=?";
                 s.db().execute(sql, [wake.to_string()]).unwrap();
             }
+            let mut waits = queue().into_iter();
+            let head = waits.find(|e| e.status == QueueItemStatus::Pending);
+            let head = head.unwrap().queue_item_id;
+            // The daemon looks again when another one is first by then.
+            if let Some((turn, _)) = block_on(s.pool.dispatch(head)).unwrap() {
+                if head == wake {
+                    return had;
+                }
+                s.end(&turn, Outcome::Succeeded);
+                had += 1;
+            }
         }
-    }
+    };
+    assert_eq!(turns(false, 99), 5);
+    assert_eq!(turns(true, 99), 5, "guidance the running turn did not take");
+    assert_eq!(turns(false, 2), 2);
 }
 
 #[test]
@@ -2170,6 +2200,20 @@ fn linked_agents_can_talk_once_each_way_and_a_link_gives_no_other_right() {
     );
     assert!(why(send(&turn, answers, "Thanks")).contains("only answer"));
     s.end(&turn, Outcome::Succeeded);
+
+    // Two of them that wait while a person goes first still get their turns, in order.
+    link(asks, third, true).unwrap();
+    for (from, text) in [(asks, "one of two"), (answers, "two of two")] {
+        let turn = s.turn(from, text, true);
+        send(&turn, third, text).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+    }
+    s.talks(third, "a person too", "hi");
+    for text in ["one of two", "two of two"] {
+        let (turn, got) = next(third).unwrap();
+        assert!(got.ends_with(text), "{got}");
+        s.end(&turn, Outcome::Succeeded);
+    }
 
     // One outside a sandbox may ask, and nothing comes back to it.
     link(open, third, true).unwrap();
