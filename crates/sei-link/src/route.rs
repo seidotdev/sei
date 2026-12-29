@@ -5,10 +5,10 @@ use crate::{
 };
 use futures_util::{
     StreamExt,
-    future::{Either, select},
+    future::{BoxFuture, Either, select},
     stream::FuturesUnordered,
 };
-use iroh::{Watcher, endpoint::RelayStatus};
+use iroh::Watcher;
 use sei_client_core::wire::{HEAD_START, LISTEN, SILENT, may_go_elsewhere};
 use sei_crypto::PublicKey;
 use std::{
@@ -50,6 +50,9 @@ enum Found {
     Through(String, Arc<Peer>),
 }
 
+/// A direct connection through another relay, or what such a relay decided about this device.
+type Elsewhere = Result<Option<(Arc<Peer>, Connection)>, String>;
+
 /// Who looks for whom, and where.
 pub(crate) struct Route {
     pub key: [u8; 32],
@@ -89,9 +92,7 @@ impl Route {
             LAST.lock().unwrap().insert(self.host, at.url.clone());
         }
         if protocol != Protocol::Pair {
-            let told = peer.endpoint().home_relay_status();
-            let (peer, over) = (Arc::downgrade(&peer), over.seen_from_afar());
-            tokio::spawn(self.stand_by(peer, told, over));
+            tokio::spawn(self.stand_by(Arc::downgrade(&peer), over.seen_from_afar(), protocol));
         }
         Ok(over)
     }
@@ -108,6 +109,11 @@ impl Route {
     async fn first_to_lead(&self, asked: &Mutex<Vec<Arc<Peer>>>) -> Result<Arc<Peer>, LinkError> {
         let last = LAST.lock().unwrap().get(&self.host).cloned();
         let mut order: Vec<_> = self.relays.iter().collect();
+        // What one of them decided still counts, and with that one only the direct way is left.
+        let refused = |relay: &&Relay| peer::decided_before(&self.key, relay).is_some();
+        if order.iter().any(refused) {
+            order.retain(refused);
+        }
         order.sort_by_key(|relay| Some(&relay.url) != last.as_ref());
         let remember = |peer: &Arc<Peer>| asked.lock().unwrap().push(peer.clone());
         let look = |relay| async move { (relay, self.look(relay, &self.direct, remember).await) };
@@ -163,21 +169,28 @@ impl Route {
     ///
     /// What a relay decides about this device ends it at once, unless it goes on directly or can do so
     /// at another address. Whoever used it hears that.
-    async fn stand_by(
-        self,
-        peer: Weak<Peer>,
-        mut told: impl Watcher<Value = Vec<RelayStatus>>,
-        over: Afar,
-    ) {
-        let decided = || peer.upgrade().and_then(|peer| decision(&peer));
+    ///
+    /// One that lost its direct way ends when there is a direct one at another relay, which is then
+    /// there for whoever used it.
+    async fn stand_by(self, mut peer: Weak<Peer>, mut over: Afar, protocol: Protocol) {
+        let decided = |peer: &Weak<Peer>| peer.upgrade().and_then(|peer| decision(&peer));
+        let watch = |peer: &Weak<Peer>| Some(peer.upgrade()?.endpoint().home_relay_status());
+        let Some(mut told) = watch(&peer) else { return };
         let mut listen = interval_at(Instant::now() + LISTEN, LISTEN);
         listen.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (mut before, mut silent) = (0, 0);
         let (mut relayed, mut next) = (0, RELAYED);
+        let mut elsewhere: Option<BoxFuture<Elsewhere>> = None;
         loop {
+            let mut found: Option<Elsewhere> = None;
             let look = tokio::select! {
                 _ = listen.tick() => true,
                 Ok(_) = told.updated() => false,
+                Some(way) = async { Some(elsewhere.as_mut()?.await) } => {
+                    elsewhere = None;
+                    found = Some(way);
+                    false
+                }
             };
             // It is asked for a sign of life all the time, also while nobody says anything.
             let Some(answers) = over.answers() else {
@@ -187,36 +200,52 @@ impl Route {
                 silent = if answers == before { silent + 1 } else { 0 };
                 before = answers;
             }
-            if let Some(why) = decided()
-                && over.is_at_relay()
-            {
-                return over.end(why);
+            if over.is_at_relay() {
+                let why = decided(&peer).or_else(|| found.as_ref()?.as_ref().err().cloned());
+                if let Some(why) = why {
+                    return over.end(why);
+                }
             }
             if look && !over.is_at_relay() {
                 NEAR.lock().unwrap().insert(self.host);
                 (relayed, next) = (0, RELAYED);
             } else if look && silent == 0 && NEAR.lock().unwrap().contains(&self.host) {
                 relayed += 1;
-                if relayed == next {
-                    next *= 2;
+                if relayed >= next && elsewhere.is_none() {
+                    next = relayed * 2;
                     let used = peer.upgrade().and_then(|peer| peer.wanted().cloned());
-                    if let Some(Found::Through(url, _peer)) = self.directly_elsewhere(used).await
-                        && over.is_at_relay()
-                        && decided().is_none()
-                    {
-                        LAST.lock().unwrap().insert(self.host, url);
-                        over.close();
-                        sleep(HANDOVER).await;
-                        return;
-                    }
+                    let way = self.directly_elsewhere(used, protocol);
+                    elsewhere = Some(Box::pin(way));
                 }
+            }
+            if let Some(Ok(Some((there, new)))) = found {
+                // Whoever comes anew at the same time makes no second one.
+                let to = data_encoding::HEXLOWER.encode(&self.host);
+                let _turn = peer::turn(&self.key, format!("connect {to}")).await;
+                let refused = decided(&peer).or_else(|| decision(&there)).is_some();
+                if refused || new.is_closed() || !over.is_at_relay() || over.answers().is_none() {
+                    continue;
+                }
+                let Some(used) = there.wanted() else { continue };
+                LAST.lock().unwrap().insert(self.host, used.url.clone());
+                there.keep(&new);
+                over.close();
+                (peer, over) = (Arc::downgrade(&there), new.seen_from_afar());
+                told = there.endpoint().home_relay_status();
+                (before, silent, relayed, next) = (0, 0, 0, RELAYED);
+                tokio::spawn(async move {
+                    sleep(HANDOVER).await;
+                    drop((there, new));
+                });
+                continue;
             }
             if silent < SILENT {
                 continue;
             }
+            elsewhere = None;
             // A relay can take long to fail, and none of them has a say about the other ways.
             let at_a_relay = async {
-                match decided() {
+                match decided(&peer) {
                     Some(why) => Err(why),
                     None => self.at_a_relay().await,
                 }
@@ -245,7 +274,7 @@ impl Route {
             }
             match found {
                 Ok(Found::Directly) => return over.close(),
-                Ok(Found::Through(url, _peer)) if decided().is_none() => {
+                Ok(Found::Through(url, _peer)) if decided(&peer).is_none() => {
                     LAST.lock().unwrap().insert(self.host, url);
                     over.close();
                     sleep(HANDOVER).await;
@@ -257,28 +286,39 @@ impl Route {
         }
     }
 
-    /// Another relay than the one that is `used` through which a direct way to the Space is found. A
-    /// Space does not open itself anew under those it serves, so one of its endpoints can have a wrong
-    /// public address for long while the other one has the right one. It does once they have left.
-    async fn directly_elsewhere(&self, used: Option<Relay>) -> Option<Found> {
-        let used = used?;
+    /// A connection for `protocol` that is direct, made through another relay than the one that is
+    /// `used`, or what such a relay decided about this device. A Space does not open itself anew under
+    /// those it serves, so one of its endpoints can have a wrong public address for long while the
+    /// other one has the right one. It does once they have left.
+    async fn directly_elsewhere(&self, used: Option<Relay>, protocol: Protocol) -> Elsewhere {
+        let Some(used) = used else { return Ok(None) };
         let looks = self.relays.iter().filter(|relay| relay.url != used.url);
         let looks = looks.map(|relay| async {
+            let asked = Mutex::new(None);
             let direct = async {
-                let (peer, probe) = self.look(relay, &[], |_| ()).await.ok()?;
+                let begun = |peer: &Arc<Peer>| *asked.lock().unwrap() = Some(peer.clone());
+                let (peer, probe) = self.look(relay, &[], begun).await?;
                 probe.becomes_direct().await;
+                // The first one shows the way, and stays until the second one has it too.
+                let new = peer.candidate(&self.host, protocol).await?;
                 probe.close();
-                Some(Found::Through(relay.url.clone(), peer))
+                Ok((peer, new))
             };
-            timeout(HEAD_START, direct).await.ok()?
+            let new = timeout(HEAD_START + LISTEN, direct).await;
+            let peer = asked.into_inner().unwrap();
+            match (peer.as_deref().and_then(decision), new) {
+                (Some(why), _) | (None, Ok(Err(LinkError::TurnedAway(why)))) => Err(why),
+                (None, Ok(Ok(new))) => Ok(Some(new)),
+                (None, _) => Ok(None),
+            }
         });
         let mut looks: FuturesUnordered<_> = looks.collect();
         while let Some(found) = looks.next().await {
-            if found.is_some() {
+            if !matches!(found, Ok(None)) {
                 return found;
             }
         }
-        None
+        Ok(None)
     }
 
     /// Whether the Space answers at one of its addresses now.

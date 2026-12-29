@@ -200,16 +200,20 @@ pub async fn serve<H: Host>(
                 connections.spawn(async move {
                     // Told so before it is let in, it comes again by itself, and nothing that it says
                     // is lost.
-                    if guests.sure().await {
-                        return incoming.refuse();
-                    }
+                    let enters = async {
+                        if guests.sure().await {
+                            incoming.refuse();
+                            return None;
+                        }
+                        incoming.await.ok()
+                    };
                     let made = tokio::select! {
-                        made = timeout_at(deadline, incoming) => made,
+                        made = timeout_at(deadline, enters) => made,
                         () = place.lost() => return,
                         // One that was given up in the middle would hold this up to the deadline.
                         () = turned(&mut ends) => return,
                     };
-                    let Ok(Ok(made)) = made else { return };
+                    let Ok(Some(made)) = made else { return };
                     let Some(who) = Connection::accepted(made) else { return };
                     // It may take its time, and must not do so in the way of a paired device.
                     if who.protocol() == Protocol::Pair {

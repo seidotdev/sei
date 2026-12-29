@@ -87,6 +87,8 @@ const UNSURE: Duration = Duration::from_secs(2);
 const STUN: &str = "stun.cloudflare.com:3478";
 /// How often to look at the clocks.
 const TICK: Duration = Duration::from_secs(2);
+/// How long a Space may take to end a new connection that it does not want.
+const LET_IN: Duration = Duration::from_secs(1);
 /// How long to leave a relay alone that blocked this side.
 const BLOCKED: Duration = Duration::from_secs(60 * 60);
 
@@ -415,6 +417,12 @@ fn rests(key: EndpointId, relay: &RelayConfig) -> Option<String> {
     let mut rests = past.get(&key)?.rests.iter();
     let rest = rests.find(|rest| rest.relay == *relay && SystemTime::now() < rest.until)?;
     Some(rest.why.clone())
+}
+
+/// What `relay` decided about this device a while ago, if that still counts.
+pub(crate) fn decided_before(key: &[u8; 32], relay: &Relay) -> Option<String> {
+    let relay = config(relay).ok()?;
+    rests(SecretKey::from_bytes(key).public(), &relay).filter(|why| !may_go_elsewhere(why))
 }
 
 /// How it goes with `relay`. A refusal that lasts is remembered at once: a device that hears of it can
@@ -817,9 +825,14 @@ impl Peer {
         if let Some(found) = self.found(host, protocol) {
             return Ok(found);
         }
-        let mut made = self.made.lock().unwrap();
-        made.push((new.inner.remote_id(), protocol, new.seen_from_afar()));
+        self.keep(&new);
         Ok(new)
+    }
+
+    /// Whoever wants a connection there from now on gets this one.
+    pub(crate) fn keep(&self, new: &Connection) {
+        let mut made = self.made.lock().unwrap();
+        made.push((new.inner.remote_id(), new.protocol, new.seen_from_afar()));
     }
 
     /// A connection that does nothing by itself, to see whether it leads there. Nobody else uses it.
@@ -829,6 +842,22 @@ impl Peer {
         direct: &[SocketAddr],
     ) -> Result<Connection, LinkError> {
         self.find(host, direct, Protocol::Pair, true).await
+    }
+
+    /// A connection for real work that nobody uses yet, once it is direct and the Space let it in: it
+    /// ends one that it does not want within a moment. No machine that runs Sessions loses its place by
+    /// this, as the Space asks the new one something first, and gets no answer before it is used.
+    pub(crate) async fn candidate(
+        self: &Arc<Self>,
+        host: &PublicKey,
+        protocol: Protocol,
+    ) -> Result<Connection, LinkError> {
+        let new = self.find(host, &[], protocol, true).await?;
+        new.becomes_direct().await;
+        match timeout(LET_IN, new.closed()).await {
+            Ok(why) => Err(why),
+            Err(_) => Ok(new),
+        }
     }
 
     fn found(self: &Arc<Self>, host: &PublicKey, protocol: Protocol) -> Option<Connection> {

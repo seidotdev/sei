@@ -45,7 +45,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -961,6 +961,62 @@ async fn a_device_that_comes_right_after_a_change_does_not_keep_the_old_address(
     here.stop().await;
 }
 
+/// While a Space looks at its network, whoever comes waits. That holds no more of them than there are
+/// places, and nobody longer than they may take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn those_who_wait_for_a_change_to_be_looked_at_hold_nothing_up() {
+    let one = async |unknown: usize, patience: Duration| {
+        let stun = Stun::new().await;
+        stun.say([203, 0, 113, 8], Some(61_000));
+        let (server, plain) = relay(false).await;
+        let mut asks = plain.clone();
+        asks.stun = Some(stun.at.clone());
+        let limits = Limits { unknown, patience };
+        let near = self::here();
+        let phones = (0..6).map(|_| device(Some(&near), None));
+        let phones = futures_util::future::join_all(phones).await;
+        let here = run(Some(&self::here()), Some(&asks), limits).await;
+        sleep(SETTLED).await;
+        let held = || Arc::strong_count(&here.space);
+        let before = held();
+        *stun.says.lock().unwrap() = None;
+        let _server = restarted(server, &here.peer).await;
+        while here.peer.relay() != RelayState::Connected {
+            sleep(Duration::from_millis(5)).await;
+        }
+        let mut most = 0;
+        let watch = async {
+            loop {
+                most = most.max(held() - before);
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let come = phones
+            .iter()
+            .map(|phone| phone.dial(&here.key, &here.at, Protocol::Deck));
+        let come = futures_util::future::join_all(come);
+        let _ = timeout(Duration::from_millis(700), async {
+            tokio::select! {
+                () = watch => {}
+                _ = async { come.await; std::future::pending::<()>().await } => {}
+            }
+        })
+        .await;
+        let (left, since) = (held() - before, Instant::now());
+        here.stop().await;
+        (most, left, since.elapsed())
+    };
+    let (few, short, stops) = tokio::join!(
+        one(1, LONG),
+        one(256, Duration::from_millis(200)),
+        one(256, LONG),
+    );
+    // One that has just lost its place may still be on its way out.
+    assert!((1..=2).contains(&few.0), "{few:?}");
+    assert!(short.0 > 0 && short.1 == 0, "{short:?}");
+    assert!(stops.1 > 0 && stops.2 < SOON, "{stops:?}");
+}
+
 /// What else happens under the key of a Space before its endpoint is opened anew leaves it that time:
 /// it is asked only once, so everybody would reach the Space through the relay from then on.
 #[tokio::test]
@@ -1477,6 +1533,8 @@ struct Greeted {
     /// It answers the first one too.
     steady: bool,
     seen: Mutex<Vec<Connection>>,
+    /// It lets nobody in for now who comes to work.
+    shut: AtomicBool,
     /// What each connection that was let in was for.
     came: Mutex<Vec<Protocol>>,
     /// Done before it answers.
@@ -1488,7 +1546,10 @@ impl Host for Greeted {
 
     async fn access(&self, who: &Connection) -> Answer<()> {
         self.came.lock().unwrap().push(who.protocol());
-        Answer::Paired(())
+        match who.protocol() != Protocol::Pair && self.shut.load(Relaxed) {
+            true => Answer::Later,
+            false => Answer::Paired(()),
+        }
     }
 
     async fn pair(&self, _: &Connection) {}
@@ -2285,6 +2346,16 @@ async fn a_space_that_was_opened_anew_at_the_same_relay_is_soon_found_there_agai
 /// one at its other relay can be reached directly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_that_lost_its_direct_way_moves_to_where_there_is_one() {
+    let after = [
+        None,
+        Some("blocked".to_owned()),
+        Some(tomorrow("share-used-up")),
+    ];
+    futures_util::future::join_all(after.map(loses_its_direct_way)).await;
+}
+
+/// `says` is what the other relay answers this device after that, if it does not let it in.
+async fn loses_its_direct_way(says: Option<String>) {
     let (first, other) = (Meets::new(None).await, Meets::new(None).await);
     let space = key();
     let paths = json!({ "relay_url": first.url, "other_relays": [other.url] });
@@ -2344,9 +2415,42 @@ async fn a_connection_that_lost_its_direct_way_moves_to_where_there_is_one() {
     let (at_relay, there, _) = open(&first, Vec::new()).await;
     gone.shutdown_background();
     let _over = arrives(&there, 20).await.expect("it does not come");
+    let goes_on = || !there.seen.lock().unwrap()[0].is_closed();
+    if let Some(says) = says {
+        *other.door.2.lock().unwrap() = data_encoding::BASE64
+            .decode(public.as_bytes())
+            .unwrap()
+            .try_into()
+            .ok();
+        *other.door.0.lock().unwrap() = Some(says.clone());
+        other.cut.send_replace(());
+        let (later, back, _) = open(&other, here()).await;
+        sleep(SOON * 12).await;
+        assert!(!back.came.lock().unwrap().contains(&Protocol::Deck));
+        assert_eq!(goes_on(), says != "blocked", "{says}");
+        let again = spaces::connect(&*home, "work").await.map(drop);
+        match &again {
+            Ok(()) => assert_ne!(says, "blocked"),
+            Err(LinkError::TurnedAway(why)) => assert_eq!((&*says, &**why), ("blocked", "blocked")),
+            Err(e) => panic!("{says}: {e}"),
+        }
+        at_relay.shutdown_background();
+        return later.shutdown_background();
+    }
     let (later, back, _) = open(&other, here()).await;
-    let moved = arrives(&back, 16).await;
+    back.shut.store(true, Relaxed);
+    let tried = async {
+        while !back.came.lock().unwrap().contains(&Protocol::Deck) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, tried).await.expect("it is not looked for");
+    sleep(SOON * 2).await;
+    assert!(goes_on(), "it ended before there was another one");
+    back.shut.store(false, Relaxed);
+    let moved = arrives(&back, 20).await;
     moved.expect("it stays at the relay");
+    assert!(!goes_on());
     at_relay.shutdown_background();
     later.shutdown_background();
 }
