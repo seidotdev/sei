@@ -208,10 +208,11 @@ pub async fn serve<H: Host>(
                         incoming.await.ok()
                     };
                     let made = tokio::select! {
-                        made = timeout_at(deadline, enters) => made,
+                        biased;
                         () = place.lost() => return,
                         // One that was given up in the middle would hold this up to the deadline.
                         () = turned(&mut ends) => return,
+                        made = timeout_at(deadline, enters) => made,
                     };
                     let Ok(Some(made)) = made else { return };
                     let Some(who) = Connection::accepted(made) else { return };
@@ -295,6 +296,9 @@ async fn serve_paired<H: Host>(
 ) {
     let mut streams = JoinSet::new();
     let mut leaving = false;
+    let confirm = who.confirm_access();
+    tokio::pin!(confirm);
+    let mut confirmed = false;
     loop {
         if leaving && streams.is_empty() {
             who.close();
@@ -318,6 +322,7 @@ async fn serve_paired<H: Host>(
                 break;
             }
             () = turned(&mut closing), if !leaving => leaving = true,
+            () = &mut confirm, if !confirmed && !leaving => confirmed = true,
             Some(_) = streams.join_next() => {}
             stream = who.next(), if !leaving => {
                 let Some(stream) = stream else { break };

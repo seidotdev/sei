@@ -222,8 +222,13 @@ impl Route {
                 // Whoever comes anew at the same time makes no second one.
                 let to = data_encoding::HEXLOWER.encode(&self.host);
                 let _turn = peer::turn(&self.key, format!("connect {to}")).await;
-                let refused = decided(&peer).or_else(|| decision(&there)).is_some();
-                if refused || new.is_closed() || !over.is_at_relay() || over.answers().is_none() {
+                if !over.is_at_relay() || over.answers().is_none() {
+                    continue;
+                }
+                if let Some(why) = decided(&peer).or_else(|| decision(&there)) {
+                    return over.end(why);
+                }
+                if new.is_closed() || !new.is_direct() {
                     continue;
                 }
                 let Some(used) = there.wanted() else { continue };
@@ -294,22 +299,34 @@ impl Route {
         let Some(used) = used else { return Ok(None) };
         let looks = self.relays.iter().filter(|relay| relay.url != used.url);
         let looks = looks.map(|relay| async {
-            let asked = Mutex::new(None);
             let direct = async {
-                let begun = |peer: &Arc<Peer>| *asked.lock().unwrap() = Some(peer.clone());
-                let (peer, probe) = self.look(relay, &[], begun).await?;
-                probe.becomes_direct().await;
-                // The first one shows the way, and stays until the second one has it too.
-                let new = peer.candidate(&self.host, protocol).await?;
-                probe.close();
-                Ok((peer, new))
+                let peer = self.peer(Some(relay)).await?;
+                let mut told = peer.endpoint().home_relay_status();
+                let connect = async {
+                    let probe = peer.probe(&self.host, &[]).await?;
+                    probe.becomes_direct().await;
+                    // Keep the probe until the business connection is admitted.
+                    let new = peer.candidate(&self.host, protocol).await?;
+                    probe.close();
+                    Ok((peer.clone(), new))
+                };
+                tokio::pin!(connect);
+                // A relay can refuse while the Space is still checking access.
+                loop {
+                    if let Some(why) = decision(&peer) {
+                        return Err(LinkError::TurnedAway(why));
+                    }
+                    tokio::select! {
+                        biased;
+                        Ok(_) = told.updated() => {}
+                        made = &mut connect => return made,
+                    }
+                }
             };
-            let new = timeout(HEAD_START + LISTEN, direct).await;
-            let peer = asked.into_inner().unwrap();
-            match (peer.as_deref().and_then(decision), new) {
-                (Some(why), _) | (None, Ok(Err(LinkError::TurnedAway(why)))) => Err(why),
-                (None, Ok(Ok(new))) => Ok(Some(new)),
-                (None, _) => Ok(None),
+            match timeout(HEAD_START + LISTEN, direct).await {
+                Ok(Err(LinkError::TurnedAway(why))) => Err(why),
+                Ok(Ok(new)) => Ok(Some(new)),
+                _ => Ok(None),
             }
         });
         let mut looks: FuturesUnordered<_> = looks.collect();

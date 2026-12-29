@@ -87,8 +87,6 @@ const UNSURE: Duration = Duration::from_secs(2);
 const STUN: &str = "stun.cloudflare.com:3478";
 /// How often to look at the clocks.
 const TICK: Duration = Duration::from_secs(2);
-/// How long a Space may take to end a new connection that it does not want.
-const LET_IN: Duration = Duration::from_secs(1);
 /// How long to leave a relay alone that blocked this side.
 const BLOCKED: Duration = Duration::from_secs(60 * 60);
 
@@ -844,9 +842,9 @@ impl Peer {
         self.find(host, direct, Protocol::Pair, true).await
     }
 
-    /// A connection for real work that nobody uses yet, once it is direct and the Space let it in: it
-    /// ends one that it does not want within a moment. No machine that runs Sessions loses its place by
-    /// this, as the Space asks the new one something first, and gets no answer before it is used.
+    /// Only a candidate offers the Space a unidirectional stream. The Space finishes it once
+    /// access is confirmed. Older Spaces never do, so the working connection stays in use.
+    /// No Worker requests are answered until the caller takes this connection.
     pub(crate) async fn candidate(
         self: &Arc<Self>,
         host: &PublicKey,
@@ -854,10 +852,13 @@ impl Peer {
     ) -> Result<Connection, LinkError> {
         let new = self.find(host, &[], protocol, true).await?;
         new.becomes_direct().await;
-        match timeout(LET_IN, new.closed()).await {
-            Ok(why) => Err(why),
-            Err(_) => Ok(new),
-        }
+        new.inner.set_max_concurrent_uni_streams(1u32.into());
+        let mut admitted = new.inner.accept_uni().await.map_err(|e| new.lost(&e))?;
+        admitted
+            .read_to_end(0)
+            .await
+            .map_err(|_| LinkError::Unreachable("the Space did not confirm access".into()))?;
+        Ok(new)
     }
 
     fn found(self: &Arc<Self>, host: &PublicKey, protocol: Protocol) -> Option<Connection> {
@@ -1532,9 +1533,24 @@ impl Connection {
         }
     }
 
+    /// Acknowledge a candidate only after the Space has checked access.
+    pub(crate) async fn confirm_access(&self) {
+        if let Ok(mut stream) = self.inner.open_uni().await {
+            let _ = stream.finish();
+        }
+    }
+
+    /// A path that is merely available is not enough to replace a working connection.
+    pub(crate) fn is_direct(&self) -> bool {
+        self.inner
+            .paths()
+            .iter()
+            .any(|path| path.is_selected() && path.remote_addr().is_ip())
+    }
+
     /// Wait until it has a direct way.
     pub(crate) async fn becomes_direct(&self) {
-        while self.way().is_none_or(|way| way == Way::Relay) {
+        while !self.is_direct() {
             tokio::time::sleep(PAUSE).await;
         }
     }

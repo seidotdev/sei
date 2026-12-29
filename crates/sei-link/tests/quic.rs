@@ -1546,10 +1546,12 @@ impl Host for Greeted {
 
     async fn access(&self, who: &Connection) -> Answer<()> {
         self.came.lock().unwrap().push(who.protocol());
-        match who.protocol() != Protocol::Pair && self.shut.load(Relaxed) {
-            true => Answer::Later,
-            false => Answer::Paired(()),
+        if who.protocol() != Protocol::Pair && self.shut.load(Relaxed) {
+            // A slow access check can still turn the device away after the handshake.
+            sleep(SOON * 3).await;
+            return Answer::Later;
         }
+        Answer::Paired(())
     }
 
     async fn pair(&self, _: &Connection) {}
