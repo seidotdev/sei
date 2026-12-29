@@ -85,32 +85,34 @@ impl Route {
             // Of two that arrive, the later one would count there. Others can have found another relay.
             let to = data_encoding::HEXLOWER.encode(&self.host);
             let _turn = peer::turn(&self.key, format!("connect {to}")).await;
-            // A refusal may have arrived meanwhile, here or for somebody else. Then only the relay that
-            // refused is asked, and the direct ways. A relay that was asked and did not lead there says
-            // so to nobody else.
-            let hear = || {
-                for one in &*asked.lock().unwrap() {
+            // Dropping a probe does not stop its endpoint from hearing the answer.
+            // Check all of them after waiting for the lock and again after the handshake.
+            let asked = asked.into_inner().unwrap();
+            let remember = || {
+                for one in &asked {
                     self.decided(one);
                 }
             };
-            hear();
-            if self.relays.len() > 1
-                && let Some(over) = self.standing(protocol).await
-            {
+            remember();
+            if let Some(over) = self.standing(protocol).await {
                 return Ok(over);
             }
             if self.decided(&peer).is_some() && !self.refuses(&peer) {
                 continue;
             }
-            let made = peer.connection(&self.host, &self.direct, protocol).await;
-            hear();
-            if let (Err(LinkError::TurnedAway(why)), Some(relay)) = (&made, peer.wanted()) {
-                self.note(relay, why);
+            // Keep the new connection private until a concurrent caller may safely reuse it.
+            let made = peer.find(&self.host, &self.direct, protocol, true).await;
+            remember();
+            if let Err(LinkError::TurnedAway(why)) = &made
+                && let Some(at) = peer.wanted()
+            {
+                self.note(at, why);
             }
             let over = made?;
             if self.ends(&peer, &over).await {
                 continue;
             }
+            peer.keep(&over);
             if let Some(at) = peer.wanted() {
                 LAST.lock().unwrap().insert(self.host, at.url.clone());
             }
@@ -134,7 +136,7 @@ impl Route {
         if self.decided(peer).is_none() {
             return false;
         }
-        let why = self.stops(peer, over.goes_directly().await);
+        let why = self.stops(peer, over.selected_path().await.map(|at| at.is_ip()));
         why.map(|why| over.seen_from_afar().end(why)).is_some()
     }
 
@@ -296,13 +298,19 @@ impl Route {
                 silent = if answers == before { silent + 1 } else { 0 };
                 before = answers;
             }
-            if let Some(why) = decided(&peer).filter(|_| over.is_at_relay()) {
+            let path = over.selected_path();
+            let direct = path.as_ref().is_some_and(|at| at.is_ip());
+            if let Some(why) = decided(&peer).filter(|_| !direct) {
                 return over.end(why);
             }
-            if look && !over.is_at_relay() {
+            if look && direct {
                 NEAR.lock().unwrap().insert(self.host);
                 (relayed, next) = (0, RELAYED);
-            } else if look && silent == 0 && NEAR.lock().unwrap().contains(&self.host) {
+            } else if look
+                && path.is_some_and(|at| at.is_relay())
+                && silent == 0
+                && NEAR.lock().unwrap().contains(&self.host)
+            {
                 relayed += 1;
                 if relayed >= next && elsewhere.is_none() {
                     next = relayed * 2;
@@ -317,7 +325,8 @@ impl Route {
                 let _turn = peer::turn(&self.key, format!("connect {to}")).await;
                 // Also if it is not used: nobody else would know.
                 let refused = self.decided(&there);
-                if !over.is_at_relay() || over.answers().is_none() {
+                if !over.selected_path().is_some_and(|at| at.is_relay()) || over.answers().is_none()
+                {
                     continue;
                 }
                 if let Some(why) = decided(&peer).or(refused) {
@@ -658,12 +667,27 @@ mod tests {
             split.route().note(&split.relays[1], "bad-grant");
             drop(turn);
         };
-        let both = async { tokio::join!(split.gets_in(Protocol::Deck), refused) };
-        let (got_in, ()) = timeout(Duration::from_secs(10), both)
-            .await
-            .expect("no Pair came to the Space");
+        let (got_in, ()) = timeout(HEAD_START, async {
+            tokio::join!(split.gets_in(Protocol::Deck), refused)
+        })
+        .await
+        .expect("the Pair probe did not arrive in time");
         assert!(!got_in);
         assert_eq!(split.came(Protocol::Deck), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_at_a_relay_is_not_used_again_once_another_relay_refused() {
+        let split = Split::new(&[]).await;
+        let over = split.route().take(Protocol::Deck).await.unwrap();
+        split.route().note(&split.relays[1], "bad-grant");
+        assert!(!split.gets_in(Protocol::Deck).await);
+        assert_eq!(split.came(Protocol::Deck), 1);
+        // The first one refused too, and lets this device in again. The other one has not.
+        split.route().note(&split.relays[0], "bad-grant");
+        assert!(!split.gets_in(Protocol::Deck).await);
+        assert_eq!(split.came(Protocol::Deck), 1);
+        assert!(matches!(over.closed().await, LinkError::TurnedAway(why) if why == "bad-grant"));
     }
 
     /// The relay that was asked first refuses only after the other one led there. Somebody else has made
@@ -711,20 +735,6 @@ mod tests {
         assert_eq!(split.came(Protocol::Deck), 1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_connection_at_a_relay_is_not_used_again_once_another_relay_refused() {
-        let split = Split::new(&[]).await;
-        let over = split.route().take(Protocol::Deck).await.unwrap();
-        split.route().note(&split.relays[1], "bad-grant");
-        assert!(!split.gets_in(Protocol::Deck).await);
-        assert_eq!(split.came(Protocol::Deck), 1);
-        // The first one refused too, and lets this device in again. The other one has not.
-        split.route().note(&split.relays[0], "bad-grant");
-        assert!(!split.gets_in(Protocol::Deck).await);
-        assert_eq!(split.came(Protocol::Deck), 1);
-        assert!(matches!(over.closed().await, LinkError::TurnedAway(why) if why == "bad-grant"));
-    }
-
     /// A connection can be so new that the library has not chosen its way. That says nothing about the
     /// relay either.
     #[tokio::test]
@@ -746,7 +756,7 @@ mod tests {
         let split = Split::new(&["127.0.0.1:0".parse().unwrap()]).await;
         split.route().note(&split.relays[1], "bad-grant");
         let over = split.route().take(Protocol::Deck).await.unwrap();
-        assert_eq!(over.goes_directly().await, Some(true));
+        assert!(over.selected_path().await.is_some_and(|at| at.is_ip()));
         let again = split.route().take(Protocol::Deck).await.unwrap();
         assert!(again.is(&over));
     }
