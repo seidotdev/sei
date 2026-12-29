@@ -1245,13 +1245,26 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
     // At once, also while the other one waits for the network to settle.
     let hear = async {
         let mut relays = endpoint.home_relay_status();
+        let mut wait = Duration::from_secs(1);
         loop {
             let relay = care.relay.lock().unwrap().clone();
             if let Some(relay) = relay {
                 answer(endpoint.id(), &relay, &relays.get());
             }
-            if relays.updated().await.is_err() {
-                std::future::pending::<()>().await;
+            // The library says nothing about a relay, a refusal included, before its probe has found it.
+            // It can lose what it found first, and probes again only after 20 s, or if it is told of one.
+            let found = !relays.get().is_empty();
+            tokio::select! {
+                told = relays.updated() => if told.is_err() {
+                    std::future::pending::<()>().await;
+                },
+                () = tokio::time::sleep(wait), if !found && wait < DIAL => {
+                    wait *= 2;
+                    let relay = care.relay.lock().unwrap().clone();
+                    if let Some(relay) = relay.filter(|_| !*care.away.borrow()) {
+                        endpoint.insert_relay(relay.url.clone(), Arc::new(relay)).await;
+                    }
+                }
             }
         }
     };
