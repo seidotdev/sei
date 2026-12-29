@@ -447,13 +447,20 @@ fn until(why: &str, now: SystemTime) -> Option<SystemTime> {
 type Slot = Arc<tokio::sync::Mutex<(Vec<Weak<Peer>>, Weak<fs::File>)>>;
 static PEERS: LazyLock<Mutex<HashMap<PublicKey, Slot>>> = LazyLock::new(Mutex::default);
 
-type Turns = HashMap<(PublicKey, String), Arc<tokio::sync::Mutex<()>>>;
+type Turns = HashMap<(PublicKey, String), Weak<tokio::sync::Mutex<()>>>;
 static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
 
 /// Wait until nobody else in this process does the same with this key of a device.
 pub(crate) async fn turn(key: &[u8; 32], what: String) -> tokio::sync::OwnedMutexGuard<()> {
     let public = *SecretKey::from_bytes(key).public().as_bytes();
-    let turn = (TURNS.lock().unwrap().entry((public, what)).or_default()).clone();
+    let turn = {
+        let mut turns = TURNS.lock().unwrap();
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        let known = turns.entry((public, what)).or_default();
+        let turn = known.upgrade().unwrap_or_default();
+        *known = Arc::downgrade(&turn);
+        turn
+    };
     turn.lock_owned().await
 }
 
@@ -1238,13 +1245,26 @@ async fn look_after(endpoint: Endpoint, care: Arc<Care>) {
     // At once, also while the other one waits for the network to settle.
     let hear = async {
         let mut relays = endpoint.home_relay_status();
+        let mut wait = Duration::from_secs(1);
         loop {
             let relay = care.relay.lock().unwrap().clone();
             if let Some(relay) = relay {
                 answer(endpoint.id(), &relay, &relays.get());
             }
-            if relays.updated().await.is_err() {
-                std::future::pending::<()>().await;
+            // The library says nothing about a relay, a refusal included, before its probe has found it.
+            // It can lose what it found first, and probes again only after 20 s, or if it is told of one.
+            let found = !relays.get().is_empty();
+            tokio::select! {
+                told = relays.updated() => if told.is_err() {
+                    std::future::pending::<()>().await;
+                },
+                () = tokio::time::sleep(wait), if !found && wait < DIAL => {
+                    wait *= 2;
+                    let relay = care.relay.lock().unwrap().clone();
+                    if let Some(relay) = relay.filter(|_| !*care.away.borrow()) {
+                        endpoint.insert_relay(relay.url.clone(), Arc::new(relay)).await;
+                    }
+                }
             }
         }
     };
