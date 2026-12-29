@@ -1556,6 +1556,11 @@ impl Connection {
         self.lost(&self.inner.closed().await)
     }
 
+    /// This side of it, if this side made it.
+    pub(crate) fn through(&self) -> Option<&Arc<Peer>> {
+        self.peer.as_ref()
+    }
+
     /// What the relay decided about this device, also if the connection ended for another reason.
     pub fn turned_away(&self) -> Option<LinkError> {
         let why = crate::route::decision(self.peer.as_ref()?)?;
@@ -1582,6 +1587,19 @@ impl Connection {
             .paths()
             .iter()
             .any(|path| path.is_selected() && path.remote_addr().is_ip())
+    }
+
+    /// Whether it has no need of a relay now. A new one cannot say so for a moment.
+    pub(crate) async fn goes_directly(&self) -> bool {
+        let known = async {
+            loop {
+                if let Some(at) = selected(&self.inner) {
+                    return at.is_ip();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(PAUSE, known).await.unwrap_or(false)
     }
 
     /// Wait until it has a direct way.

@@ -1590,6 +1590,8 @@ struct Greeted {
     shut: AtomicBool,
     /// What each connection that was let in was for.
     came: Mutex<Vec<Protocol>>,
+    /// All of its runtime stands still when the last of so many came, until it is told to go on.
+    stands: Mutex<Option<(usize, std::sync::mpsc::Receiver<()>)>>,
     /// It hears what it is asked for now, and says nothing.
     mute: AtomicBool,
     /// Done before it answers.
@@ -1600,7 +1602,15 @@ impl Host for Greeted {
     type Access = ();
 
     async fn access(&self, who: &Connection) -> Answer<()> {
-        self.came.lock().unwrap().push(who.protocol());
+        let came = {
+            let mut came = self.came.lock().unwrap();
+            came.push(who.protocol());
+            came.len()
+        };
+        let stands = self.stands.lock().unwrap().take_if(|(at, _)| came >= *at);
+        if let Some((_, goes_on)) = stands {
+            let _ = goes_on.recv();
+        }
         if who.protocol() != Protocol::Pair && self.shut.load(Relaxed) {
             // A slow access check can still turn the device away after the handshake.
             sleep(SOON * 3).await;
@@ -2524,46 +2534,13 @@ async fn loses_its_direct_way(says: Option<String>) {
 async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_gone() {
     let one = async |says: &str| {
         let (first, other) = (Meets::new(None).await, Meets::new(None).await);
-        let space = key();
-        let paths = json!({ "relay_url": first.url, "other_relays": [other.url] });
-        let ready = json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths });
-        let (told, closing) = (watch::Sender::new(()), watch::Sender::new(false));
-        let open = async |listen: Vec<SocketAddr>| {
-            let relay = Relay::new(first.url.clone(), None);
-            let runtime = tokio::runtime::Builder::new_multi_thread();
-            let runtime = { runtime }.worker_threads(1).enable_all().build().unwrap();
-            let bind = async move {
-                let peer = Peer::bind(&space, Some(&listen), Some(&relay), true).await;
-                peer.unwrap()
-            };
-            let peer = runtime.spawn(bind).await.unwrap();
-            let public = data_encoding::BASE64.encode(&peer.key());
-            assert_eq!(peer.relay_answer().await, RelayState::Connected);
-            let host = Arc::new(Greeted {
-                ready: ready.clone(),
-                steady: true,
-                ..Greeted::default()
-            });
-            let (seen, changed, closing) = (host.clone(), told.subscribe(), closing.subscribe());
-            runtime.spawn(async move {
-                host::serve(&peer, host, changed, closing, Limits::default()).await;
-            });
-            (runtime, seen, public)
-        };
-        let (gone, _, public) = open(here()).await;
-        let folder = tempfile::tempdir().unwrap();
-        let home = folder.path().join("home");
-        let mut known = json!({ "name": "work", "key": public, "endpoint": public,
-            "device_key": data_encoding::BASE64.encode(&key()) });
-        let all = known.as_object_mut().unwrap();
-        all.extend(paths.as_object().unwrap().clone());
-        local::prepare_home(&home).unwrap();
-        let file = home.join(spaces::FILE);
-        identity::write_private(&file, &json!({ "spaces": [known] }), true).unwrap();
+        let split = Alone::new(&first, &other).await;
+        let home = &split.home;
+        let (_, gone) = split.open(&first, here()).await;
         *other.door.0.lock().unwrap() = Some(says.into());
         // A busy machine can be so late that the other one is asked at once.
         other.silent.send_replace(true);
-        let (over, _) = spaces::work(&*home, "work", &mut None).await.unwrap();
+        let (over, _) = spaces::work(&**home, "work", &mut None).await.unwrap();
         let direct = async {
             while over.way() == Some(Way::Relay) {
                 sleep(Duration::from_millis(20)).await;
@@ -2576,7 +2553,7 @@ async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_go
         gone.spawn(async move { waits.recv() });
         let before = other.asked();
         other.silent.send_replace(false);
-        let deck = timeout(LONG, spaces::connect(&*home, "work"));
+        let deck = timeout(LONG, spaces::connect(&**home, "work"));
         let deck = deck.await.unwrap().map(drop);
         assert!(
             matches!(&deck, Err(LinkError::TurnedAway(why)) if why == says),
@@ -2589,13 +2566,13 @@ async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_go
         assert_ne!(over.way(), Some(Way::Relay));
 
         gone.shutdown_background();
-        let (later, there, _) = open(Vec::new()).await;
+        let (there, later) = split.open(&first, Vec::new()).await;
         let mut said = Vec::new();
         let since = Instant::now();
         while since.elapsed() < SOON * 10 {
-            let work = timeout(LONG, spaces::work(&*home, "work", &mut None)).await;
+            let work = timeout(LONG, spaces::work(&**home, "work", &mut None)).await;
             said.push(work.unwrap().map(drop));
-            let deck = timeout(LONG, spaces::connect(&*home, "work")).await;
+            let deck = timeout(LONG, spaces::connect(&**home, "work")).await;
             said.push(deck.unwrap().map(drop));
             sleep(Duration::from_millis(200)).await;
         }
@@ -2613,7 +2590,7 @@ async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_go
         if says == "bad-grant" {
             *other.door.0.lock().unwrap() = None;
             let comes = async {
-                while spaces::connect(&*home, "work").await.is_err() {
+                while spaces::connect(&**home, "work").await.is_err() {
                     sleep(Duration::from_millis(200)).await;
                 }
             };
@@ -2624,6 +2601,177 @@ async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_go
         later.shutdown_background();
     };
     tokio::join!(one("bad-grant"), one("blocked"));
+}
+
+/// The way through the other relay is ready, but somebody else is just dialling, and until that is
+/// over the other relay refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_while_a_better_way_waits_for_another_dial_is_kept() {
+    let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+    let split = Alone::new(&other, &first).await;
+    let (before, gone) = split.open(&other, here()).await;
+    let direct = async {
+        loop {
+            let over = split.connect().await.unwrap();
+            if over.way().is_some_and(|way| way != Way::Relay) {
+                return over;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let over = timeout(LONG, direct).await.expect("it goes directly");
+    // It is noted as one that can be reached directly.
+    sleep(SOON * 3).await;
+    drop((over, before));
+    gone.shutdown_background();
+    let (there, at_relay) = split.open(&first, Vec::new()).await;
+    let comes = async {
+        loop {
+            if let Ok(Ok(over)) = timeout(SOON * 5, spaces::connect(&*split.home, "work")).await
+                && !there.seen.lock().unwrap().is_empty()
+            {
+                return over;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let mut over = timeout(LONG, comes).await.expect("it does not come");
+
+    let (back, later) = split.open(&other, here()).await;
+    let ((goes_on, waits), (hold, held)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    // The look, and then the connection that is to be used.
+    *back.stands.lock().unwrap() = Some((2, waits));
+    let ready = async {
+        while back.came.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LONG, ready).await.expect("it is not looked for");
+    let came = there.came.lock().unwrap().len();
+    *there.stands.lock().unwrap() = Some((came + 1, held));
+    let work = async {
+        let made = split.work().await;
+        drop(made);
+    };
+    let refuses = async {
+        while there.came.lock().unwrap().len() == came {
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(Duration::from_millis(300)).await;
+        goes_on.send(()).unwrap();
+        sleep(Duration::from_millis(500)).await;
+        let asked = other.asked();
+        *other.door.2.lock().unwrap() = Some(split.key);
+        *other.door.0.lock().unwrap() = Some("bad-grant".into());
+        other.cut.send_replace(());
+        while other.asked() == asked {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(SOON).await;
+        hold.send(()).unwrap();
+    };
+    timeout(LONG * 2, async { tokio::join!(work, refuses) })
+        .await
+        .unwrap();
+    let said = timeout(LONG, over.hear("nothing")).await.unwrap().map(drop);
+    assert!(
+        matches!(&said, Err(LinkError::TurnedAway(why)) if why == "bad-grant"),
+        "{said:?}"
+    );
+    // The Space can still be reached directly by its other endpoint, or not at all.
+    later.shutdown_background();
+    sleep(SOON).await;
+    let came = there.came.lock().unwrap().len();
+    for _ in 0..3 {
+        let said = split.connect().await.map(drop);
+        assert!(
+            matches!(&said, Err(LinkError::TurnedAway(why)) if why == "bad-grant"),
+            "{said:?}"
+        );
+    }
+    let came = there.came.lock().unwrap()[came..].to_vec();
+    assert!(came.is_empty(), "{came:?}");
+    at_relay.shutdown_background();
+}
+
+/// A Space whose endpoints each have a runtime of their own, so that they can stand still or vanish,
+/// and the folder of a device that knows it at two relays.
+struct Alone {
+    home: std::path::PathBuf,
+    space: [u8; 32],
+    key: PublicKey,
+    ready: Value,
+    told: watch::Sender<()>,
+    closing: watch::Sender<bool>,
+    _folder: tempfile::TempDir,
+}
+
+impl Alone {
+    async fn new(first: &Meets, other: &Meets) -> Self {
+        let space = key();
+        let nobody = Peer::bind(&space, NONE, None, true).await.unwrap();
+        let key_of_space = nobody.key();
+        nobody.close().await;
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join("home");
+        let paths = json!({ "relay_url": first.url, "other_relays": [other.url] });
+        let public = data_encoding::BASE64.encode(&key_of_space);
+        let mut known = json!({ "name": "work", "key": public, "endpoint": public,
+            "device_key": data_encoding::BASE64.encode(&key()) });
+        let all = known.as_object_mut().unwrap();
+        all.extend(paths.as_object().unwrap().clone());
+        local::prepare_home(&home).unwrap();
+        let file = home.join(spaces::FILE);
+        identity::write_private(&file, &json!({ "spaces": [known] }), true).unwrap();
+        Self {
+            home,
+            space,
+            key: key_of_space,
+            ready: json!({ "protocol_version": rpc::PROTOCOL_VERSION, "paths": paths }),
+            told: watch::Sender::new(()),
+            closing: watch::Sender::new(false),
+            _folder: folder,
+        }
+    }
+
+    async fn open(
+        &self,
+        at: &Meets,
+        listen: Vec<SocketAddr>,
+    ) -> (Arc<Greeted>, tokio::runtime::Runtime) {
+        let (space, relay) = (self.space, Relay::new(at.url.clone(), None));
+        let runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = { runtime }.worker_threads(1).enable_all().build().unwrap();
+        let bind = async move {
+            let peer = Peer::bind(&space, Some(&listen), Some(&relay), true).await;
+            peer.unwrap()
+        };
+        let peer = runtime.spawn(bind).await.unwrap();
+        assert_eq!(peer.relay_answer().await, RelayState::Connected);
+        let host = Arc::new(Greeted {
+            ready: self.ready.clone(),
+            steady: true,
+            ..Greeted::default()
+        });
+        let (changed, closing) = (self.told.subscribe(), self.closing.subscribe());
+        let seen = host.clone();
+        runtime.spawn(async move {
+            host::serve(&peer, host, changed, closing, Limits::default()).await;
+        });
+        (seen, runtime)
+    }
+
+    async fn connect(&self) -> Result<local::Connection, LinkError> {
+        timeout(LONG, spaces::connect(&*self.home, "work"))
+            .await
+            .unwrap()
+    }
+
+    async fn work(&self) -> Result<Connection, LinkError> {
+        let mut turned = None;
+        let work = timeout(LONG, spaces::work(&*self.home, "work", &mut turned));
+        work.await.unwrap().map(|(over, _)| over)
+    }
 }
 
 /// The relay lets the device in again right after that, so whoever comes again gets there.
