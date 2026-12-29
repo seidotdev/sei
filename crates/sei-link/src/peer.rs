@@ -1054,8 +1054,9 @@ fn config(relay: &Relay) -> Result<RelayConfig, LinkError> {
     }
     let secure = url.scheme() == "https";
     let mut config = RelayConfig::from(url);
-    if !secure {
-        // It tells a peer its public address, but only with a certificate.
+    if !secure || relay.stun.is_some() {
+        // A relay tells a peer its public address only with a certificate. Of one that cannot tell it
+        // at all, the library waits 3 s for the answer before it connects.
         config.quic = None;
     }
     Ok(match &relay.grant {
@@ -1748,6 +1749,14 @@ mod tests {
             device.close().await;
             host.close().await;
         }
+    }
+
+    #[test]
+    fn a_relay_that_cannot_tell_the_public_address_is_not_asked_for_it() {
+        let mut relay = Relay::new("https://relay.example".into(), None);
+        assert!(config(&relay).unwrap().quic.is_some());
+        relay.stun = Some("stun.example:3478".into());
+        assert!(config(&relay).unwrap().quic.is_none());
     }
 
     #[test]
