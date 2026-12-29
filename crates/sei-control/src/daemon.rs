@@ -1388,7 +1388,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         "launch_generation": shared.generation,
         "home": shared.home,
         "space_id": space,
-        "server_capabilities": [],
+        "server_capabilities": [sei_link::rpc::STOP_TURN],
     });
     let ready = match caller {
         Caller::Local(_) => Ok(ready),

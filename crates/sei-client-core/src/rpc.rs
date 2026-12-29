@@ -14,6 +14,9 @@ pub fn too_old(version: u64) -> bool {
     version == 0 || version + 1 < PROTOCOL_VERSION
 }
 
+/// In `server_capabilities`: `session.stop` reads `expected_turn_id`.
+pub const STOP_TURN: &str = "session.stop.expected_turn_id";
+
 /// What `session.hello` says.
 pub fn hello(kind: &str, version: &str) -> Value {
     json!({
