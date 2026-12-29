@@ -691,12 +691,15 @@ impl Peer {
         self.care.guests.lost.subscribe()
     }
 
-    /// Have the owner open this one anew, if nobody is here. From then on it lets nobody in.
+    /// Have the owner open this one anew, if nobody is here. From then on it lets nobody in. Otherwise
+    /// it only looks for its public address again.
     pub fn renew_if_idle(&self) {
         let mut here = self.care.guests.here.lock().unwrap();
         if here.count == 0 {
             here.shut = true;
             self.care.outdated.send_replace(true);
+        } else {
+            self.care.fell_back.send_replace(());
         }
     }
 
@@ -1288,6 +1291,15 @@ async fn leave_alone(endpoint: &Endpoint, care: &Care, told: &[endpoint::RelaySt
 async fn find_again(endpoint: &Endpoint, care: &Care, lost: bool, stuck: bool, heard: &Heard) {
     let sockets = endpoint.bound_sockets();
     let stun = care.stun.lock().unwrap().clone();
+    let relay = care.relay.lock().unwrap().clone();
+    let left = *care.away.borrow();
+    if let (true, false, None, Some(relay)) = (lost, left, &stun, relay) {
+        // The library asks this relay, but only each 20 s or more, or at once if it is told of one.
+        endpoint
+            .insert_relay(relay.url.clone(), Arc::new(relay))
+            .await;
+        return;
+    }
     let own = sockets.iter().find(|at| at.is_ipv4());
     let (Some(own), Some((server, relay))) = (own, stun) else {
         return;

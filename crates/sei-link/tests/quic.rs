@@ -1971,19 +1971,23 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
     let both = async || {
         let (first, other) = (Meets::new(None).await, Meets::new(None).await);
         let split = Split::new([&first.url, &other.url], &[&first, &other]).await;
-        (first, other, split)
+        // A busy machine can take so long that the other one leads there earlier.
+        other.silent.send_replace(true);
+        let over = split.connect().await.unwrap();
+        other.silent.send_replace(false);
+        // What it asked there meanwhile arrives now.
+        sleep(SOON).await;
+        (first, other, split, over)
     };
     let nothing_wrong = async {
-        let (_first, other, split) = both().await;
+        let (_first, other, split, _over) = both().await;
         let before = other.asked();
-        let _over = split.connect().await.unwrap();
         // Nobody says anything all this time.
         sleep(Duration::from_secs(12)).await;
         assert_eq!((split.ended(0), other.asked()), (vec![false], before));
     };
     let first_falls_silent = async {
-        let (first, _other, split) = both().await;
-        let _over = split.connect().await.unwrap();
+        let (first, _other, split, _over) = both().await;
         first.silent.send_replace(true);
         let since = Instant::now();
         let mut open = split.connect().await.map(drop);
@@ -1995,8 +1999,7 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
         open.unwrap();
     };
     let both_fall_silent = async {
-        let (first, other, split) = both().await;
-        let over = split.connect().await.unwrap();
+        let (first, other, split, over) = both().await;
         for relay in [&first, &other] {
             relay.silent.send_replace(true);
         }
@@ -2012,8 +2015,7 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
     };
     // What the relay says to all who come again after it lost them.
     let first_says = async |why: String, moves: bool| {
-        let (first, other, split) = both().await;
-        let mut over = split.connect().await.unwrap();
+        let (first, other, split, mut over) = both().await;
         let before = other.asked();
         *first.door.0.lock().unwrap() = Some(why.clone());
         first.cut.send_replace(());
@@ -2038,8 +2040,7 @@ async fn a_connection_moves_to_the_other_relay_only_when_the_space_answers_there
     };
     // The one that it uses says nothing, and the other one says no.
     let other_says = async {
-        let (first, other, split) = both().await;
-        let mut over = split.connect().await.unwrap();
+        let (first, other, _split, mut over) = both().await;
         *other.door.0.lock().unwrap() = Some("blocked".into());
         first.silent.send_replace(true);
         let said = timeout(Duration::from_secs(16), over.hear("nothing"))
@@ -2130,7 +2131,7 @@ async fn a_space_that_was_opened_anew_at_the_same_relay_is_soon_found_there_agai
     sleep(Duration::from_millis(11_300)).await;
     let (later, _) = open().await;
     // The library itself takes half a minute.
-    let ended = timeout(SOON * 3, over.hear("nothing")).await;
+    let ended = timeout(SOON * 4, over.hear("nothing")).await;
     assert!(ended.expect("it stays").is_err());
     let next = timeout(SOON * 3, spaces::connect(&*home, "work")).await;
     next.expect("it takes long").unwrap();

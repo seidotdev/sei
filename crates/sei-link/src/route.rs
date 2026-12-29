@@ -184,6 +184,15 @@ impl Route {
                     false => other,
                 },
             };
+            // Its own relay may only have been silent. Then it hears from the Space with the next beat.
+            if let Ok(Found::Through(url, _)) = &found
+                && peer
+                    .upgrade()
+                    .and_then(|peer| peer.wanted().map(|at| at.url == *url))
+                    == Some(true)
+            {
+                sleep(LISTEN).await;
+            }
             if over.answers() != Some(before) {
                 continue;
             }
