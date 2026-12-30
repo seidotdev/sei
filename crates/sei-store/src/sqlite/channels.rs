@@ -112,6 +112,7 @@ fn view(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelView> {
             false => config["error"].as_str().map(str::to_owned),
         },
         cursor: config["cursor"].as_str().map(str::to_owned),
+        since: config["since"].as_i64().unwrap_or_default(),
         waiting: r.get(7)?,
         dropped: config["dropped"].as_u64().unwrap_or_default(),
         last_message_at: r.get(5)?,
@@ -188,10 +189,9 @@ fn connect(tx: &Transaction<'_>, new: &ChannelDraft) -> Result<ChannelView> {
     )?;
     // What came before belongs to the project that it was for then.
     tx.execute(
-        &format!(
-            "UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',{NOW})
-         WHERE id=? AND filter_config_json->>'$.project'<>?"
-        ),
+        "UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',
+           (SELECT coalesce(max(seq),0) FROM rpc_idempotency_receipts))
+         WHERE id=? AND filter_config_json->>'$.project'<>?",
         (id.to_string(), &project),
     )?;
     note(tx, id, "project", &json!(project))?;
@@ -216,23 +216,28 @@ fn disconnect(tx: &Transaction<'_>, id: ConnectorId) -> Result<ChannelView> {
 }
 
 /// Whether this notice came for the first time. The same name for something else is refused.
-fn first(tx: &Transaction<'_>, id: ConnectorId, name: &str, digest: &str) -> Result<bool> {
+fn first(tx: &Transaction<'_>, whose: &str, name: &str, digest: &str) -> Result<bool> {
     const KEY: &str = "kind='webhook_replay' AND caller_key=? AND idempotency_key=?";
     let fresh = tx.execute(
         "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
          VALUES('webhook_replay',?,?,'channel.message',?,'completed','null',strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days'))
          ON CONFLICT(kind,caller_key,idempotency_key) DO NOTHING",
-        (id.to_string(), name, digest),
+        (whose, name, digest),
     )?;
     let kept: String = tx.query_row(
         &format!("SELECT payload_sha256 FROM rpc_idempotency_receipts WHERE {KEY}"),
-        (id.to_string(), name),
+        (whose, name),
         |r| r.get(0),
     )?;
     match kept == digest {
         true => Ok(fresh == 1),
         false => Err(StoreError::KeyConflict),
     }
+}
+
+/// Where Sei keeps its own names, so that none of them is ever one that a service gave.
+fn ours(id: ConnectorId) -> String {
+    format!("{id}/own")
 }
 
 /// The thread, with whoever wrote there last.
@@ -256,8 +261,13 @@ fn heard(
     )?)
 }
 
-fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<EventFact> {
-    let (fact, became) = taken(tx, id, new)?;
+fn event(tx: &Transaction<'_>, came: &ChannelView, new: &ChannelEvent) -> Result<EventFact> {
+    let id = (came.channel_id.parse()).map_err(|_| StoreError::Reconcile)?;
+    let channel = one(tx, id)?;
+    if (channel.project_id, channel.since) != (came.project_id, came.since) {
+        return Ok(EventFact::Ignored);
+    }
+    let (fact, became) = taken(tx, id, channel, new)?;
     if let Some(became) = became {
         let text = |text: &str| short(text, 200).to_owned();
         let view = EventView {
@@ -269,7 +279,7 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
         };
         let mut kept = json!(view);
         // Whoever waits for it hears of what happened, and not of each time it was told.
-        if !first(tx, id, &format!("heard:{}", new.key), "")? {
+        if !first(tx, &ours(id), &format!("heard:{}", new.key), "")? {
             kept["again"] = json!(true);
         }
         tx.execute(
@@ -284,13 +294,18 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
 fn taken(
     tx: &Transaction<'_>,
     id: ConnectorId,
+    channel: ChannelView,
     new: &ChannelEvent,
 ) -> Result<(EventFact, Option<&'static str>)> {
-    let channel = one(tx, id)?;
     if !channel.on {
         return Ok((EventFact::Ignored, None));
     }
-    if !first(tx, id, &new.delivery, &canonical_content_sha256(&new.body)?)? {
+    if !first(
+        tx,
+        &id.to_string(),
+        &new.delivery,
+        &canonical_content_sha256(&new.body)?,
+    )? {
         return Ok((EventFact::Known, None));
     }
     let (mut tasks, mut kind) = schedule::waiting(tx, &channel.channel_id, new)?;
@@ -338,7 +353,7 @@ fn taken(
         return Ok((EventFact::Ignored, why));
     }
     let key = format!("event:{}", new.key);
-    if !first(tx, id, &key, "")? {
+    if !first(tx, &ours(id), &key, "")? {
         return Ok((EventFact::Known, Some("told_before")));
     }
     if !trusted {
@@ -355,7 +370,7 @@ fn taken(
             text,
             at: new.at.clone(),
         };
-        let made = intake(tx, id, &message)?;
+        let made = intake(tx, id, &ours(id), &message)?;
         let became = made.map_or("too_many", |_| "suggested");
         return Ok((EventFact::Suggested(made), Some(became)));
     }
@@ -389,14 +404,19 @@ fn taken(
     }
 }
 
-fn intake(tx: &Transaction<'_>, id: ConnectorId, new: &Incoming) -> Result<Option<WorkItemId>> {
+fn intake(
+    tx: &Transaction<'_>,
+    id: ConnectorId,
+    whose: &str,
+    new: &Incoming,
+) -> Result<Option<WorkItemId>> {
     let channel = one(tx, id)?;
     if !channel.on {
         return Ok(None);
     }
     // A service that has the same name for two messages would lose one, and never the first.
     let digest = canonical_content_sha256(&json!([new.thread, new.text]))?;
-    let fresh = match first(tx, id, &new.delivery, &digest) {
+    let fresh = match first(tx, whose, &new.delivery, &digest) {
         Err(StoreError::KeyConflict) => false,
         other => other?,
     };
@@ -911,12 +931,13 @@ impl ChannelStore for StorePool {
 
     async fn intake(&self, id: ConnectorId, new: &Incoming) -> StoreResult<Option<WorkItemId>> {
         let new = new.clone();
-        self.queued(move |tx| intake(tx, id, &new)).await
+        self.queued(move |tx| intake(tx, id, &id.to_string(), &new))
+            .await
     }
 
-    async fn event(&self, id: ConnectorId, new: &ChannelEvent) -> StoreResult<EventFact> {
-        let new = new.clone();
-        self.queued(move |tx| event(tx, id, &new)).await
+    async fn event(&self, channel: &ChannelView, new: &ChannelEvent) -> StoreResult<EventFact> {
+        let (channel, new) = (channel.clone(), new.clone());
+        self.queued(move |tx| event(tx, &channel, &new)).await
     }
 
     async fn events(&self, id: ConnectorId, most: u32) -> StoreResult<Vec<EventView>> {
@@ -946,7 +967,7 @@ impl ChannelStore for StorePool {
             let mut last = db.prepare(
                 "SELECT r.response_json FROM rpc_idempotency_receipts r JOIN connectors c ON c.id=r.caller_key
                  WHERE r.kind='webhook_replay' AND r.caller_key=? AND json_type(r.response_json)='object' AND r.response_json->'$.again' IS NULL
-                   AND julianday(r.response_json->>'$.at')>=coalesce(julianday(c.filter_config_json->>'$.since'),0)
+                   AND r.seq>coalesce(c.filter_config_json->>'$.since',0)
                  ORDER BY r.seq DESC LIMIT ?",
             )?;
             let mut heard = Vec::new();

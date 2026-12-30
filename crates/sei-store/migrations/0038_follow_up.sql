@@ -1,5 +1,10 @@
 -- Nobody kept for which project a channel was before.
-UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE kind<>'mcp';
+UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',
+    (SELECT coalesce(max(seq),0) FROM rpc_idempotency_receipts)) WHERE kind<>'mcp';
+-- What Sei named itself has no view of an event. A service must not be able to give the same name.
+UPDATE rpc_idempotency_receipts SET caller_key=caller_key||'/own'
+WHERE kind='webhook_replay' AND json_type(response_json)='null'
+  AND caller_key IN (SELECT id FROM connectors WHERE kind IN ('github','webhook'));
 
 -- Keep every outstanding admission, stopped clock and delivery count.
 DROP TRIGGER trg_work_items_duty_lead;

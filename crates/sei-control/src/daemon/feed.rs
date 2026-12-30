@@ -34,7 +34,15 @@ fn device(view: &View) -> Option<DeviceId> {
 
 pub(super) async fn cards(view: &View) -> Result<Vec<FeedCard>, SeiError> {
     let mut cards = view.store.cards(device(view)).await?;
-    if device(view).is_some() {
+    if let Some(device) = device(view) {
+        if (cards.iter()).any(|card| card.options.iter().any(|o| o.id == "deliver"))
+            && let Err(why) = delivering(view, device).await
+        {
+            let options = cards.iter_mut().flat_map(|card| &mut card.options);
+            for option in options.filter(|option| option.id == "deliver") {
+                option.refused.get_or_insert_with(|| why.message.clone());
+            }
+        }
         // It uses programs and variables of this machine, as `run.retry` does.
         let here = "this can only be done on the Space's own machine";
         for option in cards.iter_mut().flat_map(|card| &mut card.options) {
@@ -213,9 +221,11 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
     }
     if card.kind == "delivery" {
         if choice == "deliver" {
-            let runs = runs("work_item.deliver", Permission::WorkspaceWrite);
-            let view = acting(view, &card, runs).await?;
-            return deliveries::release(&view.shared, id, key).await;
+            let store = match device(view) {
+                None => view.store.clone(),
+                Some(device) => delivering(view, device).await?,
+            };
+            return deliveries::release(&view.shared, &store, (id, seen), key).await;
         }
         let view = acting(view, &card, false).await?;
         deliveries::over(&view, id, seen).await?;
@@ -244,6 +254,14 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
     };
     let view = acting(view, &card, runs(method, Permission::WorkspaceWrite)).await?;
     Box::pin(handle(&view, method, &params, Some(key))).await
+}
+
+/// A store for a delivery that the device asks for, as if it had asked for it without a card.
+async fn delivering(view: &View, device: DeviceId) -> Result<StorePool, SeiError> {
+    let mut params = json!({});
+    let caller = Caller::Device(device);
+    let view = super::view(&view.shared, caller, "work_item.deliver", &mut params).await?;
+    Ok(view.store)
 }
 
 /// The request, with a store that checks in every transaction that the device may still do this.

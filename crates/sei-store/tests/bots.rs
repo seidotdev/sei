@@ -1408,6 +1408,12 @@ fn led(s: &Space) -> (AgentId, WorkItemId, AgentId) {
 }
 
 impl Space {
+    fn as_now(&self, id: ConnectorId) -> sei_types::store::ChannelView {
+        let all = block_on(self.pool.channels()).unwrap().into_iter();
+        let id = id.to_string();
+        all.into_iter().find(|one| one.channel_id == id).unwrap()
+    }
+
     fn db(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self._dir.path().join("space/sei.db")).unwrap()
     }
@@ -3400,7 +3406,7 @@ fn no_channel_can_be_given_to_sei_itself() {
     assert_eq!(card.card_id, id.to_string());
     assert!(!format!("{card:?}").contains("chat"), "its credential");
     assert_eq!(take("2", "second"), None);
-    let tell = || block_on(s.pool.event(id, &happens("push", "k", "push"))).unwrap();
+    let tell = || block_on(s.pool.event(&s.as_now(id), &happens("push", "k", "push"))).unwrap();
     let events = || block_on(s.pool.events(id, 9)).unwrap().len();
     assert_eq!((tell(), events()), (EventFact::Ignored, 0));
     assert_eq!(now().cursor.as_deref(), Some("1"), "it is asked for again");
@@ -3681,7 +3687,7 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
         &["pull_request"],
         &[("repository.private", "false")],
     );
-    let tell = |new: &ChannelEvent| block_on(s.pool.event(id, new)).unwrap();
+    let tell = |new: &ChannelEvent| block_on(s.pool.event(&s.as_now(id), new)).unwrap();
     let due = || block_on(s.pool.due_schedules(ANY)).unwrap();
     let wakes = || view_of(&s, reviews).schedule.unwrap().next_run_at;
     // The quiet time after the last event is over.
@@ -3808,7 +3814,9 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
     let mut other = happens("one-1", "push-1", "pull_request.synchronize");
     other.body = json!({ "delivery": "forged" });
     assert_eq!(
-        block_on(s.pool.event(id, &other)).unwrap_err().code,
+        block_on(s.pool.event(&s.as_now(id), &other))
+            .unwrap_err()
+            .code,
         ErrorCode::ConflictIdempotency
     );
     assert_eq!(
@@ -6488,7 +6496,7 @@ fn a_piece_of_work_of_a_plugin_goes_one_step_on_for_each_reason_and_never_twice(
     let tell = |key: &str, kind: &str, sha: &str, conclusion: &str| {
         let mut new = happens(key, key, kind);
         new.body = json!({ "sha": sha, "conclusion": conclusion });
-        block_on(s.pool.event(own, &new)).unwrap()
+        block_on(s.pool.event(&s.as_now(own), &new)).unwrap()
     };
     let due = || block_on(s.pool.due_flows(10)).unwrap();
     let flows = || block_on(s.pool.flows(s.a, 10)).unwrap();
@@ -6511,7 +6519,7 @@ fn a_piece_of_work_of_a_plugin_goes_one_step_on_for_each_reason_and_never_twice(
     let mut stranger = happens("s", "s", "check_run.completed");
     stranger.sender = "eve".into();
     stranger.body = json!({ "sha": "c9", "conclusion": "failure" });
-    let told = block_on(s.pool.event(own, &stranger)).unwrap();
+    let told = block_on(s.pool.event(&s.as_now(own), &stranger)).unwrap();
     assert!(matches!(told, EventFact::Suggested(Some(_))), "{told:?}");
     let one = due().remove(0);
     assert_eq!(
@@ -6796,7 +6804,7 @@ fn a_later_version_goes_on_only_with_what_it_can_read_and_changes_nothing_of_wha
     let tell = |key: &str| {
         let mut event = happens(key, key, "push");
         event.body = json!({ "sha": key });
-        block_on(s.pool.event(channel, &event)).unwrap();
+        block_on(s.pool.event(&s.as_now(channel), &event)).unwrap();
     };
     let due = || block_on(s.pool.due_flows(10)).unwrap();
     let step = |due: &DueFlow, generation: i64, said: Value| {
@@ -7049,7 +7057,8 @@ fn a_request_of_a_plugin_is_kept_before_it_is_sent_and_never_repeated_while_nobo
         starts: false,
     };
     let rule = block_on(s.pool.add_rule(&rule)).unwrap();
-    let tell = |key: &str| block_on(s.pool.event(channel, &happens(key, key, "push"))).unwrap();
+    let tell =
+        |key: &str| block_on(s.pool.event(&s.as_now(channel), &happens(key, key, "push"))).unwrap();
     let due = || block_on(s.pool.due_flows(10)).unwrap();
     let step = |due: &DueFlow, said: Value| {
         let came = Stepped::Next(back.generation, Box::new(Next::read(&said).unwrap()));
@@ -8478,7 +8487,7 @@ fn a_bot_has_paused_work_tried_again_once_and_only_while_the_user_lets_it() {
     let begin = |sha: &str| {
         let mut new = happens(sha, sha, "push");
         new.body = json!({ "sha": sha });
-        block_on(s.pool.event(channel, &new)).unwrap();
+        block_on(s.pool.event(&s.as_now(channel), &new)).unwrap();
         block_on(s.pool.flows(s.a, 1)).unwrap()[0].id
     };
     let paused = |sha: &str, why: &str| {
@@ -8807,7 +8816,8 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
     };
     let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
     let id: ConnectorId = channel.parse().unwrap();
-    let tell = |one: &str| block_on(s.pool.event(id, &happens(one, one, "push"))).unwrap();
+    let tell =
+        |one: &str| block_on(s.pool.event(&s.as_now(id), &happens(one, one, "push"))).unwrap();
     s.coordinator();
     let goal = s.goal("Docs");
     let check = s.check(goal, "Guides", &["GUIDE.md"]);
@@ -9345,7 +9355,7 @@ fn what_the_person_rejected_carries_nothing_further() {
         snapshot: of.snapshot,
         unchecked: true,
         passed: of.passed.clone(),
-        released: false,
+        released_by: None,
     };
     let judge = |holds| {
         block_on(
@@ -9362,8 +9372,13 @@ fn what_the_person_rejected_carries_nothing_further() {
     assert!(why(s.run(down, "early").unwrap_err()).contains("rejected what it delivered"));
     judge(true);
     s.run(down, "now").unwrap();
-    // It has to be what passed, and where, as it was looked at.
-    let mut other = intent("other");
+    // The card where the user let it count is still open, and as they saw it.
+    let by_card = |key: &str, there| {
+        let mut failed = intent(key);
+        failed.unchecked = false;
+        failed.passed.as_mut().unwrap().environment = there;
+        block_on(s.pool.delivery_failed(&failed, "no")).unwrap();
+    };
     let there = sei_types::store::Environment {
         system: "Darwin".into(),
         release: "27".into(),
@@ -9371,6 +9386,25 @@ fn what_the_person_rejected_carries_nothing_further() {
         name: "mini".into(),
         host: None,
     };
+    let offers = |key: &str| {
+        let cards = block_on(s.pool.cards(None)).unwrap();
+        let card = cards.into_iter().find(|card| card.card_id == key);
+        card.map(|card| (card.options.len() == 2, card.version))
+    };
+    by_card("nowhere", None);
+    assert!(
+        !offers("nowhere").unwrap().0,
+        "nobody knows where it passed"
+    );
+    by_card("failed", Some(there.clone()));
+    let (offered, version) = offers("failed").unwrap();
+    assert!(offered);
+    let mut let_go = intent("let go");
+    let_go.released_by = Some(("failed".into(), version.clone()));
+    block_on(s.pool.delivery_seen("failed", &version)).unwrap();
+    assert!(block_on(s.pool.begin_delivery(&let_go)).is_err());
+    // It has to be what passed, and where, as it was looked at.
+    let mut other = intent("other");
     other.passed.as_mut().unwrap().environment = Some(there);
     let refused = block_on(s.pool.begin_delivery(&other)).unwrap_err();
     assert!(why(refused).contains("is gone meanwhile"));
@@ -9580,7 +9614,7 @@ mod durable_waits {
         let mut event = happens(delivery, key, "check_run.completed");
         event.sender = "ci[bot]".into();
         event.at = at.into();
-        block_on(s.pool.event(channel.parse().unwrap(), &event)).unwrap();
+        block_on(s.pool.event(&s.as_now(channel.parse().unwrap()), &event)).unwrap();
     }
 
     fn rebinds(s: &Space, bot: AgentId, bind: &[ProjectId], unbind: &[ProjectId]) {
@@ -9659,16 +9693,18 @@ mod durable_waits {
         assert_eq!(heard(), [1]);
         rebinds(&s, bot, &[], &[s.a]);
         assert_eq!(heard(), [0; 0]);
-        // The same channel for another project says nothing of the one before.
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // The same channel for another project says nothing of the one before, also not of what was
+        // on its way or came in the same moment.
+        let before = s.as_now(id.parse().unwrap());
         assert_eq!(channel(&s, bot, s.b), id);
-        assert_eq!(heard(), [0]);
+        let late = happens("late", "late", "check_run.completed");
+        let late = block_on(s.pool.event(&before, &late)).unwrap();
+        assert_eq!((late, heard()), (EventFact::Ignored, vec![0]));
         let work = s.suggests(bot, "k", true, Some(s.b), &[(s.b, "Task")]);
         let work = work.ready.unwrap();
         let owner = WaitOrigin::Owner(None);
         let wait = block_on(s.pool.follow_up("ci", work, owner, until(ci(&id)))).unwrap();
         assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
-        std::thread::sleep(std::time::Duration::from_millis(5));
         comes(&s, &id, "two", "two", &now());
         assert_eq!(heard(), [1]);
         assert_eq!(block_on(s.pool.wake_leads()).unwrap()[0].duty_id, wait);
@@ -9719,7 +9755,8 @@ mod durable_waits {
         s.db().execute(cancel, [&wait]).unwrap();
         watch("later");
         assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
-        comes(&s, &id, "three", "other", &now());
+        // A service may call another one what Sei calls the first.
+        comes(&s, &id, "heard:same", "other", &now());
         assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 1);
     }
 
@@ -9838,7 +9875,7 @@ mod durable_waits {
             let mut event = happens(key, key, "pull_request.closed");
             event.sender = "ci[bot]".into();
             event.thread = thread.into();
-            block_on(s.pool.event(channel.parse().unwrap(), &event)).unwrap();
+            block_on(s.pool.event(&s.as_now(channel.parse().unwrap()), &event)).unwrap();
         };
         let mut expected = Vec::new();
         for (key, thread) in [("early", "repo#1"), ("late", "repo#2")] {

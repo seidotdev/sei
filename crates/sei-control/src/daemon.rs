@@ -3281,7 +3281,7 @@ async fn handle(
         "work_item.submitted" => tasks::submitted(shared, params).await,
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
-        "work_item.deliver" => deliveries::deliver(shared, params, key).await,
+        "work_item.deliver" => deliveries::deliver(shared, &shared.store, params, key).await,
         "work_item.failures" => tasks::failures(shared, params).await,
         "work_item.note_failure" => tasks::note_failure(shared, params).await,
         "race.start" => race::start(shared, params, key).await,

@@ -192,7 +192,7 @@ fn insert(
             "SELECT response_json->>'$.at' FROM rpc_idempotency_receipts
              WHERE kind='webhook_replay' AND caller_key=?1 AND method='channel.message' AND expires_at>{NOW}
                AND response_json->'$.again' IS NULL
-               AND julianday(response_json->>'$.at')>=coalesce((SELECT julianday(filter_config_json->>'$.since') FROM connectors WHERE id=?1),0)
+               AND seq>coalesce((SELECT filter_config_json->>'$.since' FROM connectors WHERE id=?1),0)
                AND response_json->>'$.thread'=?2 AND response_json->>'$.kind'=?3
                AND julianday(response_json->>'$.at') BETWEEN julianday(?4) AND julianday(?5) ORDER BY seq LIMIT 1"),
             (channel, thread, event, since, &wait.until), |r| r.get(0),

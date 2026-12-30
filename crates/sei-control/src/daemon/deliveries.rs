@@ -5,7 +5,7 @@ use super::*;
 use crate::checkpoint::{LINES, kept};
 use crate::interaction::invalid;
 use sei_plugin::hook::Act;
-use sei_store::{DeliveryStore, ProjectStore, TaskStore};
+use sei_store::{DeliveryStore, ProjectStore, TaskStore, sqlite::StorePool};
 use sei_types::{
     id::WorkItemId,
     store::{Deliverable, DeliveryIntent, DeliveryView, EffectFact, Passed},
@@ -114,33 +114,48 @@ fn told(view: &DeliveryView, output: Option<String>, files: Vec<Change>) -> Valu
     told
 }
 
+/// `store` is the one of whoever asks: it refuses if they may not do so any more.
 pub(super) async fn deliver(
     shared: &Arc<Shared>,
+    store: &StorePool,
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
-    deliver_as(shared, params, key, None).await
+    deliver_as(shared, store, params, key, None).await
 }
 
-/// The user looked at the card of the delivery `id`, whose check failed here, and says that it is
+/// What the user lets count, by the card where they said so.
+struct Release {
+    passed: Passed,
+    card: (String, String),
+}
+
+/// The user looked at this version of the card of a delivery, whose check failed here, and says that it is
 /// enough that exactly this passed it somewhere else. What changed since is checked all the same.
 pub(super) async fn release(
     shared: &Arc<Shared>,
-    id: &str,
+    store: &StorePool,
+    (id, version): (&str, &str),
     key: String,
 ) -> Result<Value, SeiError> {
     let of = shared.store.delivery(id).await?;
-    let of = of.filter(|of| of.state == "failed" && of.elsewhere.is_some());
-    let of = of.ok_or_else(|| conflict("this is not open any more"))?;
+    let of = of.filter(|of| of.state == "failed");
+    let closed = || conflict("this is not open any more");
+    let of = of.ok_or_else(closed)?;
     let params = json!({ "work_item_id": of.task_id, "to": of.line });
-    deliver_as(shared, &params, Some(key), of.elsewhere).await
+    let release = Release {
+        passed: of.elsewhere.ok_or_else(closed)?,
+        card: (id.to_owned(), version.to_owned()),
+    };
+    deliver_as(shared, store, &params, Some(key), Some(release)).await
 }
 
 async fn deliver_as(
     shared: &Arc<Shared>,
+    store: &StorePool,
     params: &Value,
     key: Option<String>,
-    released: Option<Passed>,
+    release: Option<Release>,
 ) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("a delivery needs an idempotency key"))?;
     let id = params["work_item_id"]
@@ -168,7 +183,8 @@ async fn deliver_as(
         };
     }
     for _ in 0..ROUNDS {
-        if let Some(done) = round(shared, &work, task, &line, &operation, &released).await? {
+        if let Some(done) = round((shared, store), &work, task, &line, &operation, &release).await?
+        {
             return Ok(done);
         }
     }
@@ -179,12 +195,12 @@ async fn deliver_as(
 
 /// `None` if the branch moved meanwhile, so that what was checked is not what would be there.
 async fn round(
-    shared: &Arc<Shared>,
+    (shared, store): (&Arc<Shared>, &StorePool),
     work: &Work,
     task: WorkItemId,
     line: &str,
     operation: &str,
-    released: &Option<Passed>,
+    release: &Option<Release>,
 ) -> Result<Option<Value>, SeiError> {
     let place = |lines: &Lines, project: &Path, line: &str| {
         io::Result::Ok((lines.at(line)?, lines.base(project, line)?))
@@ -227,7 +243,7 @@ async fn round(
         snapshot: work.of.snapshot,
         unchecked: false,
         passed: None,
-        released: false,
+        released_by: None,
     };
     let new = match joined {
         Together::Commit(new) if new == base => {
@@ -258,11 +274,12 @@ async fn round(
     let passed = &work.of.passed;
     let there = passed.as_ref().and_then(|p| p.environment.as_ref());
     let as_here = there.is_some() && git(|| Ok(here())).await?.as_ref() == there;
-    let agreed = passed.is_some() && passed == released;
+    let agreed = (release.as_ref())
+        .filter(|release| there.is_some() && passed.as_ref() == Some(&release.passed));
     let (again, first) = match (same, work.of.checked) {
         (true, true) if passed.is_none() || as_here => (None, String::new()),
-        (true, true) if agreed => {
-            intent.released = true;
+        (true, true) if let Some(release) = agreed => {
+            intent.released_by = Some(release.card.clone());
             (None, String::new())
         }
         (true, true) => (
@@ -318,7 +335,7 @@ async fn round(
         return Ok(None);
     }
     drop(used);
-    shared.store.begin_delivery(&intent).await?;
+    store.begin_delivery(&intent).await?;
     drop(agreed);
     let (lines, to, at) = (work.lines.clone(), line.to_owned(), new.clone());
     let fact = git(move || {
@@ -339,7 +356,7 @@ async fn round(
     let _ = git(move || lines.show_line(&project, &to)).await;
     let mut told = told(&view, None, files);
     if work.of.check.is_some() {
-        let before = if intent.released {
+        let before = if intent.released_by.is_some() {
             RELEASED
         } else {
             SAME_FILES

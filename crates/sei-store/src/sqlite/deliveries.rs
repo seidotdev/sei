@@ -201,11 +201,13 @@ fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str
         ));
     }
     let mut payload = json!({ "old": new.old, "new": new.new, "snapshot": new.snapshot });
+    // Where nobody kept it, it may have been here.
+    let elsewhere = (new.passed.as_ref()).filter(|passed| passed.environment.is_some());
     if state == "failed" && !new.unchecked {
-        payload["elsewhere"] = json!(new.passed);
+        payload["elsewhere"] = json!(elsewhere);
     }
-    if new.released {
-        payload["released"] = json!(new.passed);
+    if let Some((card, _)) = &new.released_by {
+        payload["released"] = json!({ "card": card, "passed": new.passed });
     }
     let digest = canonical_content_sha256(&json!([key, new.task_id, payload]))?;
     tx.execute(
@@ -231,6 +233,9 @@ fn begin(tx: &Transaction<'_>, new: &DeliveryIntent) -> Result<()> {
         return Err(StoreError::CannotRun(
             "what showed that its check passed is gone meanwhile; deliver it again",
         ));
+    }
+    if let Some((card, seen)) = &new.released_by {
+        feed::unchanged(tx, card, seen)?;
     }
     put(tx, new, "sending", None)
 }

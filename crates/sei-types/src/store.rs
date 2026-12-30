@@ -2861,8 +2861,8 @@ pub struct DeliveryIntent {
     pub unchecked: bool,
     /// How they did, if that counts here or the user can say that it does.
     pub passed: Option<Passed>,
-    /// The user said so.
-    pub released: bool,
+    /// The user said so: the card where they did, and the version of it that they saw.
+    pub released_by: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -3372,6 +3372,9 @@ pub struct ChannelView {
     /// Up to where its messages were read, as the service counts.
     #[serde(skip)]
     pub cursor: Option<String>,
+    /// The last receipt of what came before it was for this project.
+    #[serde(skip)]
+    pub since: i64,
     /// How many Tasks made of its messages wait for somebody to look at them.
     pub waiting: i64,
     /// How many messages were left out because too many Tasks waited.
@@ -4395,8 +4398,8 @@ pub trait ChannelStore {
     ) -> StoreResult<Option<crate::id::WorkItemId>>;
     /// Have the Tasks that wait for this run soon, all that comes until then in one run. What
     /// comes from anybody the user did not name is only suggested, as a message is.
-    async fn event(&self, id: crate::id::ConnectorId, new: &ChannelEvent)
-    -> StoreResult<EventFact>;
+    /// `channel` is as it was when this came. What came for another project is ignored.
+    async fn event(&self, channel: &ChannelView, new: &ChannelEvent) -> StoreResult<EventFact>;
     /// The last ones, the newest first.
     async fn events(&self, id: crate::id::ConnectorId, most: u32) -> StoreResult<Vec<EventView>>;
     /// What came last from outside in the projects that this Bot works in, for each of its channels

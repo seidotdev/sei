@@ -243,7 +243,9 @@ fn a_check_that_was_changed_after_the_run_decides_whether_the_same_files_are_del
 
 #[test]
 fn a_check_that_passed_on_another_machine_runs_again_here_and_only_the_user_can_let_it_count() {
-    let (_dir, mut w, _demo, _up) = works();
+    let (_dir, mut w, _demo, up) = works();
+    let log = w.home.join("turns.log");
+    let _up = configure(&w.home, &log, up, "listen = \"127.0.0.1:0\"\n");
     let marker = w.home.join("only there");
     w.check = format!("test -e '{}'", marker.display());
     let home = &w.home;
@@ -298,7 +300,15 @@ fn a_check_that_passed_on_another_machine_runs_again_here_and_only_the_user_can_
         card["version"].as_str().unwrap(),
     );
     assert_eq!(card["details"]["passed_in"]["name"], "mini");
-    answer(home, &["feed", "respond", id, "deliver", "--seen", version]);
+    // A phone that may answer cards, and not deliver.
+    let (phone, _) = remote::paired(home, "phone", &[]);
+    let respond = ["feed", "respond", id, "deliver", "--seen", version];
+    let (code, _, said) = remote::there(phone.path(), &respond);
+    assert!(code != 0 && said.contains("automation.manage"), "{said}");
+    assert_eq!(w.line(), line);
+    let (full, _) = remote::paired(home, "full", &["--allow", "all"]);
+    let (code, _, said) = remote::there(full.path(), &respond);
+    assert_eq!(code, 0, "{said}");
     assert_ne!(w.line(), line);
     assert!(w.cards().is_empty());
 }

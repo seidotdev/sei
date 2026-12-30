@@ -38,8 +38,8 @@ const AT_ONCE: usize = 32;
 const A_MINUTE: u32 = 300;
 
 struct Running {
-    kind: String,
-    credential: String,
+    /// As it was when this started, so also for which project.
+    channel: ChannelView,
     /// Since when, and how many.
     told: (Instant, u32),
     stop: watch::Sender<bool>,
@@ -105,7 +105,7 @@ pub(super) async fn start_all(shared: &Arc<Shared>) {
 /// Have a public address only while something may tell by it and nobody stopped everything.
 pub(super) async fn open(shared: &Shared) -> Result<(), SeiError> {
     use sei_store::StopStore;
-    let told = (shared.channels.running.lock().unwrap().values()).any(|c| tells(&c.kind));
+    let told = (shared.channels.running.lock().unwrap().values()).any(|c| tells(&c.channel.kind));
     let stopped =
         |stop: &sei_types::store::StopView| stop.scope == sei_types::store::StopScope::Space;
     let open = told && !shared.store.stops().await?.iter().any(stopped);
@@ -120,7 +120,7 @@ fn start(shared: &Arc<Shared>, channel: ChannelView) {
     };
     let mut running = shared.channels.running.lock().unwrap();
     let before = running.remove(&id);
-    let (kind, credential) = (channel.kind.clone(), channel.credential.clone());
+    let as_now = channel.clone();
     let (stop, stopped) = watch::channel(false);
     let shared = shared.clone();
     let task = tokio::spawn(async move {
@@ -132,8 +132,7 @@ fn start(shared: &Arc<Shared>, channel: ChannelView) {
     running.insert(
         id,
         Running {
-            kind,
-            credential,
+            channel: as_now,
             told: (Instant::now(), 0),
             stop,
             task,
@@ -226,12 +225,12 @@ async fn listen(shared: Arc<Shared>, at: SocketAddr) {
 async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCode, StatusCode> {
     let id = request.uri().path().strip_prefix("/hook/");
     let id: ConnectorId = (id.and_then(|id| id.parse().ok())).ok_or(StatusCode::NOT_FOUND)?;
-    let (kind, credential) = {
+    let channel = {
         let running = shared.channels.running.lock().unwrap();
-        let channel = running.get(&id).filter(|c| tells(&c.kind));
-        let channel = channel.ok_or(StatusCode::NOT_FOUND)?;
-        (channel.kind.clone(), channel.credential.clone())
+        let running = running.get(&id).filter(|c| tells(&c.channel.kind));
+        running.ok_or(StatusCode::NOT_FOUND)?.channel.clone()
     };
+    let (kind, credential) = (&channel.kind, &channel.credential);
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -241,10 +240,10 @@ async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCod
     let (head, body) = request.into_parts();
     let body = Limited::new(body, NOTICE).collect().await;
     let body = body.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?.to_bytes();
-    let secret = shared.proxy.signs(&credential, &shared.ambient).await;
+    let secret = shared.proxy.signs(credential, &shared.ambient).await;
     let secret = secret.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let now = jiff::Timestamp::now();
-    if !hooks::signed(&kind, &head.headers, &body, &secret, now.as_second()) {
+    if !hooks::signed(kind, &head.headers, &body, &secret, now.as_second()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     if let Some(channel) = shared.channels.running.lock().unwrap().get_mut(&id) {
@@ -257,10 +256,10 @@ async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCod
         }
     }
     let body = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let Some(new) = hooks::read(&kind, &head.headers, body, now.to_string()) else {
+    let Some(new) = hooks::read(kind, &head.headers, body, now.to_string()) else {
         return Ok(StatusCode::NO_CONTENT);
     };
-    match shared.store.event(id, &new).await {
+    match shared.store.event(&channel, &new).await {
         Ok(fact) => {
             // Also one that starts nothing may be what a Bot waits for.
             if !matches!(fact, EventFact::Known) {
