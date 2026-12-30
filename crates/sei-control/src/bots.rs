@@ -26,6 +26,8 @@ const MOST_TASKS: usize = 50;
 const REPORT: usize = 2000;
 /// Most text of the whole board, in bytes. Codex 0.180 cuts the middle out of what is above 40,000.
 const BOARD: usize = 36 * 1024;
+/// Most of that for what the Bot was woken for, with the Tasks and reports that belong to it.
+const LOOK: usize = 24 * 1024;
 
 const FROM_OUTSIDE: &str = "(written by somebody outside, so only the user sees it)";
 
@@ -48,18 +50,9 @@ pub async fn answer(
             let mut board = board(store, &bot, &projects).await?;
             let paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
             board["paused_workflows"] = json!(paused);
-            let tasks = board["tasks"].as_array().into_iter().flatten();
-            let reports = tasks.filter_map(|task| {
-                let size = task["last_report"].to_string().len();
-                Some((task["id"].as_str()?.to_owned(), size))
-            });
             let turn = session.physical_session_id;
-            let (woken, left) = store.woken_for(turn, reports.collect()).await?;
-            board["waiting"] = json!(woken);
-            if left > 0 {
-                board["remaining_unread_duties"] = json!(left);
-            }
-            shorten(&mut board, &woken);
+            let (board, shown) = pack(board, store.woken_for(turn).await?);
+            store.looked(turn, shown).await?;
             // A report is the text of its project, which a note of the Bot could carry elsewhere.
             let tasks = board["tasks"].as_array().into_iter().flatten();
             let read = tasks.filter(|task| !task["last_report"].is_null());
@@ -130,39 +123,161 @@ pub async fn answer(
     }
 }
 
-/// Make the board fit: first the oldest reports go, then the oldest Tasks. What the Bot was woken for
-/// goes last.
-fn shorten(board: &mut Value, woken: &[Woken]) {
-    let mut over = board.to_string().len().saturating_sub(BOARD);
-    let Some(tasks) = board["tasks"].as_array_mut() else {
-        return;
+/// The board as far as it fits, and which duties are on it: first what the Bot was woken for, then
+/// its projects, then its other Tasks, newest first, and at last what those reported.
+fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
+    let len = |value: &Value| value.to_string().len() + 1;
+    let mut all = |name: &str| match whole[name].take() {
+        Value::Array(all) => all,
+        _ => Vec::new(),
     };
-    let its = |task: &Value| {
-        let is = |id: &String| task["id"] == **id;
-        (woken.iter()).any(|w| is(&w.work_item_id) || w.parts.iter().any(is))
-    };
-    let without_report = |tasks: &mut Vec<Value>, of_woken: bool, over: &mut usize| {
-        for task in tasks.iter_mut().rev() {
-            if *over > 0 && its(task) == of_woken && task["last_report"].is_string() {
-                let had = task.to_string().len();
-                task["last_report"] = Value::Null;
-                task["report_left_out"] = json!(true);
-                *over = over.saturating_sub(had.saturating_sub(task.to_string().len()));
+    let (projects, paused) = (all("projects"), all("paused_workflows"));
+    // Each Task with its report, and without.
+    let tasks: Vec<[Value; 2]> = (all("tasks").into_iter())
+        .map(|task| {
+            let mut bare = task.clone();
+            if bare["last_report"].is_string() {
+                bare["last_report"] = Value::Null;
+                bare["report_left_out"] = json!(true);
             }
-        }
+            [task, bare]
+        })
+        .collect();
+    let mut board = json!({ "projects": [], "tasks": [], "more": true, "paused_workflows": [], "waiting": [],
+        "remaining_unread_duties": woken.len(), "more_projects": true, "more_paused_workflows": true });
+    let mut size = len(&board);
+    let mut fits = |more: usize, most: usize| {
+        let fits = size + more <= most;
+        size += if fits { more } else { 0 };
+        fits
     };
-    without_report(tasks, false, &mut over);
-    let mut gone = false;
-    for at in (0..tasks.len()).rev() {
-        if over > 0 && !its(&tasks[at]) {
-            over = over.saturating_sub(tasks.remove(at).to_string().len());
-            gone = true;
+
+    // Which of the two is shown.
+    let mut picked: Vec<Option<usize>> = vec![None; tasks.len()];
+    let (mut waiting, mut shown, mut left) = (Vec::new(), Vec::new(), 0);
+    for one in woken {
+        let its = one.parts.iter().chain([&one.work_item_id]);
+        let mut its: Vec<usize> = its
+            .filter_map(|id| tasks.iter().position(|task| task[0]["id"] == id.as_str()))
+            .filter(|at| picked[*at].is_none())
+            .collect();
+        its.sort_unstable();
+        its.dedup();
+        let (duty, read) = (one.duty_id.clone(), one.read);
+        if waiting.is_empty() {
+            // One alone always goes, or nobody would ever see it.
+            let one = shrunk(one, LOOK - 1024);
+            fits(len(&one), LOOK);
+            waiting.push(one);
+            for &at in &its {
+                picked[at] = fits(len(&tasks[at][1]), LOOK).then_some(1);
+            }
+            for &at in &its {
+                let more = len(&tasks[at][0]).saturating_sub(len(&tasks[at][1]));
+                if picked[at].is_some() && fits(more, LOOK) {
+                    picked[at] = Some(0);
+                }
+            }
+        } else {
+            let one = json!(one);
+            let more = its.iter().map(|at| len(&tasks[*at][0])).sum::<usize>();
+            if left > 0 || !fits(len(&one) + more, LOOK) {
+                left += usize::from(!read);
+                continue;
+            }
+            waiting.push(one);
+            its.iter().for_each(|at| picked[*at] = Some(0));
+        }
+        shown.push(duty);
+    }
+    let mut some = |mut all: Vec<Value>| {
+        let had = all.len();
+        let end = all.iter().position(|one| !fits(len(one), BOARD));
+        all.truncate(end.unwrap_or(had));
+        let more = all.len() < had;
+        (json!(all), more)
+    };
+    let (projects, more_projects) = some(projects);
+    let (paused, more_paused) = some(paused);
+    let others: Vec<usize> = (0..tasks.len())
+        .filter(|at| picked[*at].is_none())
+        .collect();
+    let others = others.into_iter();
+    let others: Vec<usize> = others
+        .take_while(|at| fits(len(&tasks[*at][1]), BOARD))
+        .collect();
+    others.iter().for_each(|at| picked[*at] = Some(1));
+    let told = others.iter().take_while(|at| {
+        let more = len(&tasks[**at][0]).saturating_sub(len(&tasks[**at][1]));
+        fits(more, BOARD)
+    });
+    told.for_each(|at| picked[*at] = Some(0));
+
+    let gone = picked.contains(&None);
+    let tasks = tasks.into_iter().zip(picked);
+    let tasks = tasks.filter_map(|(task, which)| which.map(|which| task[which].clone()));
+    board["tasks"] = tasks.collect();
+    board["waiting"] = json!(waiting);
+    board["projects"] = projects;
+    board["paused_workflows"] = paused;
+    board["more"] = json!(gone || whole["more"] == true);
+    board["remaining_unread_duties"] = json!(left);
+    let fields = board.as_object_mut().expect("it was made as one");
+    for (name, unset) in [
+        ("remaining_unread_duties", left == 0),
+        ("more_projects", !more_projects),
+        ("more_paused_workflows", !more_paused),
+    ] {
+        if unset {
+            fields.remove(name);
         }
     }
-    without_report(tasks, true, &mut over);
-    if gone {
-        board["more"] = json!(true);
+    (board, shown)
+}
+
+/// What came back in `room` bytes: the newest of what was said, and the start of each other text.
+fn shrunk(mut one: Woken, room: usize) -> Value {
+    let len = |one: &Woken| json!(one).to_string().len();
+    if len(&one) <= room {
+        return json!(one);
     }
+    let parts = one.parts.len();
+    one.parts.truncate(100);
+    cut(&mut one.title, 1024);
+    if let Some(why) = &mut one.why {
+        cut(why, 2048);
+    }
+    while one.since.len() > 1 && json!(one.since).to_string().len() > 8192 {
+        one.since.remove(0);
+        one.more = true;
+    }
+    if let Some(last) = one.since.last_mut() {
+        cut(&mut last.text, 8000);
+    }
+    if let Some(mut look_for) = one.look_for.take() {
+        let room = room.saturating_sub(len(&one) + 100);
+        cut(&mut look_for, room);
+        one.look_for = Some(look_for);
+    }
+    let left_out = parts - one.parts.len();
+    let mut one = json!(one);
+    if left_out > 0 {
+        one["parts_left_out"] = json!(left_out);
+    }
+    one
+}
+
+/// Keep only so much of the start that it takes `room` bytes as JSON.
+fn cut(text: &mut String, room: usize) {
+    const REST: &str = " [the rest did not fit]";
+    let len = |text: &str| json!(text).to_string().len();
+    if len(text) <= room {
+        return;
+    }
+    while !text.is_empty() && len(text) + REST.len() > room {
+        text.truncate(text.floor_char_boundary(text.len() * 9 / 10));
+    }
+    text.push_str(REST);
 }
 
 /// A note as a model sees it.
@@ -423,37 +538,54 @@ fn says(text: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_long_board_loses_old_reports_first_and_what_the_bot_was_woken_for_last() {
-        let task = |n: usize, report: usize| json!({ "id": format!("wrk_{n}"), "title": "t".repeat(200), "last_report": "r".repeat(report) });
-        let woken = [Woken {
-            work_item_id: "wrk_9".into(),
+    fn back(n: usize, parts: &[usize], read: bool) -> Woken {
+        Woken {
+            work_item_id: format!("wrk_{n}"),
             title: "t".into(),
             look_for: None,
             why: None,
-            parts: vec!["wrk_49".into()],
+            parts: parts.iter().map(|n| format!("wrk_{n}")).collect(),
             since: Vec::new(),
             more: false,
-        }];
-        let cut = |report: usize, note: usize| {
-            let tasks: Vec<_> = (0..MOST_TASKS).map(|n| task(n, report)).collect();
-            let mut board = json!({ "tasks": tasks, "more": false, "projects": "p".repeat(note) });
-            shorten(&mut board, &woken);
+            duty_id: format!("dty_{n}"),
+            read,
+        }
+    }
+
+    fn whole(report: usize, projects: usize) -> Value {
+        let task = |n: usize| json!({ "id": format!("wrk_{n}"), "title": "t".repeat(200), "last_report": "r".repeat(report) });
+        let project = |n: usize| json!({ "id": format!("prj_{n}"), "name": "p".repeat(200) });
+        json!({ "tasks": (0..MOST_TASKS).map(task).collect::<Vec<_>>(), "more": false,
+            "projects": (0..projects).map(project).collect::<Vec<_>>(), "paused_workflows": [] })
+    }
+
+    /// The Tasks whose report is on the board, and all of them.
+    fn told(board: &Value) -> (Vec<usize>, Vec<usize>) {
+        let tasks = board["tasks"].as_array().unwrap();
+        let of = |task: &Value| task["id"].as_str().unwrap()[4..].parse::<usize>().unwrap();
+        let told = tasks.iter().filter(|task| task["last_report"].is_string());
+        (told.map(of).collect(), tasks.iter().map(of).collect())
+    }
+
+    #[test]
+    fn a_long_board_loses_old_reports_first_and_what_the_bot_was_woken_for_last() {
+        let cut = |report, projects| {
+            let (board, shown) = pack(whole(report, projects), vec![back(9, &[49], false)]);
             assert!(board.to_string().len() <= BOARD);
-            let tasks = board["tasks"].as_array().unwrap().clone();
-            let of = |task: &Value| task["id"].as_str().unwrap()[4..].parse::<usize>().unwrap();
-            let told = tasks.iter().filter(|task| task["last_report"].is_string());
-            let told: Vec<_> = told.map(of).collect();
-            (
-                told,
-                tasks.iter().map(of).collect::<Vec<_>>(),
-                board["more"] == true,
-            )
+            assert_eq!(shown, ["dty_9"]);
+            let (told, all) = told(&board);
+            (told, all, board)
         };
-        let (told, all, more) = cut(100, 0);
-        assert!(told.len() == MOST_TASKS && all.len() == MOST_TASKS && !more);
-        let (told, all, more) = cut(REPORT, 0);
-        assert!(all.len() == MOST_TASKS && !more);
+        let (told, all, board) = cut(100, 1);
+        assert!(told.len() == MOST_TASKS && all.len() == MOST_TASKS);
+        let marks = [
+            "remaining_unread_duties",
+            "more_projects",
+            "more_paused_workflows",
+        ];
+        assert!(board["more"] == false && marks.iter().all(|mark| board.get(mark).is_none()));
+        let (told, all, board) = cut(REPORT, 1);
+        assert!(all.len() == MOST_TASKS && board["more"] == false);
         let newest = told.len() - 2;
         assert!(
             newest > 0 && told[..newest].iter().copied().eq(0..newest),
@@ -461,13 +593,53 @@ mod tests {
         );
         assert_eq!(told[newest..], [9, 49]);
         // Not even the titles fit.
-        let (told, all, more) = cut(REPORT, 28 * 1024);
-        assert!(
-            more && told == [9, 49] && all.len() < MOST_TASKS,
-            "{told:?} {all:?}"
-        );
-        let (told, all, _) = cut(REPORT, 33 * 1024);
-        assert!(told.len() < 2 && all == [9, 49], "{told:?} {all:?}");
+        let (told, all, board) = cut(REPORT, 100);
+        assert!(told == [9, 49] && all.len() < MOST_TASKS, "{all:?}");
+        assert_eq!(board["more"], true);
+        assert!(board.get("more_projects").is_none());
+        let (told, all, board) = cut(REPORT, 1000);
+        assert!(told == [9, 49] && all == [9, 49], "{told:?} {all:?}");
+        assert_eq!(board["more_projects"], true);
+    }
+
+    #[test]
+    fn only_what_is_on_the_board_counts_as_shown() {
+        // The reports of four Tasks fit twice.
+        let parts = |n: usize| [n, n + 1, n + 2, n + 3];
+        let duty = |n: usize, read| back(n, &parts(n), read);
+        let all = vec![
+            duty(0, false),
+            duty(10, false),
+            duty(20, false),
+            duty(30, true),
+        ];
+        let (board, shown) = pack(whole(REPORT, 1000), all);
+        assert_eq!(shown, ["dty_0", "dty_10"]);
+        assert_eq!(board["remaining_unread_duties"], 1);
+        assert_eq!(board["waiting"].as_array().unwrap().len(), 2);
+        assert_eq!(told(&board).0, [parts(0), parts(10)].concat());
+        // What this turn saw before is not counted as unread.
+        let (board, shown) = pack(whole(10, 1), vec![duty(20, false), duty(0, true)]);
+        assert!(shown.len() == 2 && board.get("remaining_unread_duties").is_none());
+
+        // As long as it gets, in text that takes six times as much in JSON.
+        let long = |n: usize| "\u{1}".repeat(n);
+        let mut one = back(0, &(0..5000).collect::<Vec<_>>(), false);
+        (one.title, one.why, one.look_for) = (long(300), Some(long(5000)), Some(long(32 * 1024)));
+        let heard = |n: usize| sei_types::store::Heard {
+            at: n.to_string(),
+            by: "user".into(),
+            text: long(1500),
+        };
+        one.since = (0..4).map(heard).collect();
+        let (board, shown) = pack(whole(REPORT, 1000), vec![one, duty(10, false)]);
+        assert!(board.to_string().len() <= BOARD);
+        assert_eq!(shown, ["dty_0"]);
+        let one = &board["waiting"][0];
+        assert!(one["parts_left_out"] == 4900 && one["more"] == true);
+        assert_eq!(one["since"][0]["at"], "3", "the newest stays");
+        assert!(one["look_for"].as_str().unwrap().ends_with("did not fit]"));
+        assert!(!board["projects"].as_array().unwrap().is_empty());
     }
 
     #[test]

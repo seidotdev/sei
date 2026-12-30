@@ -754,11 +754,17 @@ pub(super) async fn left(store: &StorePool) -> Result<(Vec<DueStep>, Option<i64>
     Ok((store.due_steps(true).await?, store.next_wake().await?))
 }
 
-/// How long the machine slept while a timer of `asked` ran, or its clock was set forward. On some
-/// systems `mono` stands still meanwhile, on others it does not.
-fn asleep(wall: Duration, mono: Duration, asked: Duration) -> Duration {
-    let over = wall.saturating_sub(mono.min(asked));
-    match over > Duration::from_secs(4) {
+/// How long the machine slept while a timer of `asked` ran, or its clock was set forward. `mono` goes
+/// on only while it is awake, except on Windows (`runs_on`), where a sleep looks like a late timer.
+// shortcut: Windows misses a sleep of a minute or less, and up to `asked` of a longer one. Read the
+// unbiased interrupt time there once a dependency has it without `unsafe`.
+fn asleep(wall: Duration, mono: Duration, asked: Duration, runs_on: bool) -> Duration {
+    let (awake, least) = match runs_on {
+        true => (mono.min(asked), 60),
+        false => (mono, 4),
+    };
+    let over = wall.saturating_sub(awake);
+    match over > Duration::from_secs(least) {
         true => over,
         false => Duration::ZERO,
     }
@@ -823,6 +829,7 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                 from.0.elapsed().unwrap_or_default(),
                 from.1.elapsed(),
                 sleep,
+                cfg!(windows),
             );
             if alarmed {
                 break;
@@ -1049,21 +1056,25 @@ mod tests {
 
     #[test]
     fn a_timer_that_was_only_late_is_no_sleep() {
-        let slept = |wall, mono, asked| {
-            asleep(
-                Duration::from_secs(wall),
-                Duration::from_secs(mono),
-                Duration::from_secs(asked),
-            )
-            .as_secs()
+        let slept = |wall, mono, runs_on| {
+            let [wall, mono, asked] = [wall, mono, 60].map(Duration::from_secs);
+            asleep(wall, mono, asked, runs_on).as_secs()
         };
-        assert_eq!(slept(62, 62, 60), 0);
-        // The monotonic clock stood still meanwhile, or it did not.
-        assert_eq!(slept(28_860, 60, 60), 28_800);
-        assert_eq!(slept(28_860, 28_860, 60), 28_800);
+        // Late because the machine was busy.
+        for (late, runs_on) in [
+            (62, false),
+            (70, false),
+            (600, false),
+            (62, true),
+            (70, true),
+        ] {
+            assert_eq!(slept(late, late, runs_on), 0, "{late} {runs_on}");
+        }
+        assert_eq!(slept(28_860, 60, false), 28_800);
+        assert_eq!(slept(28_860, 28_860, true), 28_800);
         // Woken early by something else after a sleep.
-        assert_eq!(slept(28_810, 10, 60), 28_800);
+        assert_eq!(slept(28_810, 10, false), 28_800);
         // The clock was set back.
-        assert_eq!(slept(0, 60, 60), 0);
+        assert_eq!(slept(0, 60, false), 0);
     }
 }

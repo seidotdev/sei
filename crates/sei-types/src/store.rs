@@ -2300,6 +2300,11 @@ pub struct Woken {
     pub since: Vec<Heard>,
     /// There was more before that.
     pub more: bool,
+    #[serde(skip)]
+    pub duty_id: String,
+    /// This turn was shown it before.
+    #[serde(skip)]
+    pub read: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -4539,14 +4544,11 @@ pub trait DutyStore {
     async fn wake_leads(&self) -> StoreResult<Vec<DutyWake>>;
     /// The machine slept this long, when no Bot could follow up on anything. No duty runs out for it.
     async fn slept(&self, time: std::time::Duration) -> StoreResult<()>;
-    /// What the lead's running turn was woken for. Only what it read here can go on in that turn,
-    /// and its last words then count as the answer to all of it. `reports` is how many bytes the
-    /// report of each Task takes that is shown along with this. What does not fit is only counted.
-    async fn woken_for(
-        &self,
-        turn: PhysicalSessionId,
-        reports: std::collections::HashMap<String, usize>,
-    ) -> StoreResult<(Vec<Woken>, usize)>;
+    /// What the lead's running turn was woken for, and what it was not shown yet comes first.
+    async fn woken_for(&self, turn: PhysicalSessionId) -> StoreResult<Vec<Woken>>;
+    /// The turn is shown these duties now. Only these can go on in it, and its last words then count
+    /// as the answer to all of them.
+    async fn looked(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()>;
     /// The turn wants the Task to go on that a person just gave back.
     async fn goes_on(
         &self,

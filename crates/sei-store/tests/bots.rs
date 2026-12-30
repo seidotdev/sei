@@ -31,7 +31,7 @@ use sei_types::{
         PushRegistration, PushState, QueueInput, RaceStart, ResultPage, Review, RoundEnd, Rule,
         RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption, SessionRewind,
         Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn, StoreCaller, Subject,
-        Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact, When, Wording,
+        Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact, When, Woken, Wording,
         WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
@@ -1519,9 +1519,7 @@ fn taking_over_is_not_looking_and_giving_back_makes_the_lead_read_first() {
     let id = turn.physical_session_id;
     assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
     assert!(why(block_on(s.pool.goes_on(id, task))).contains("sei_board"));
-    let read = block_on(s.pool.woken_for(id, Default::default()))
-        .unwrap()
-        .0;
+    let read = s.reads_now(id);
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].work_item_id, task.to_string());
     let texts: Vec<_> = read[0].since.iter().map(|h| h.text.as_str()).collect();
@@ -1580,9 +1578,7 @@ fn a_task_given_back_waits_for_a_lead_that_may_work() {
     s.give_back(&held).unwrap();
     let turn = s.woken(bot);
     let id = turn.physical_session_id;
-    let read = block_on(s.pool.woken_for(id, Default::default()))
-        .unwrap()
-        .0;
+    let read = s.reads_now(id);
     let texts: Vec<_> = read[0].since.iter().map(|h| h.text.as_str()).collect();
     assert_eq!(
         texts,
@@ -1628,14 +1624,17 @@ impl Space {
         self.db().execute(sql, []).unwrap();
     }
 
+    /// All that the turn was woken for, which it is shown now.
+    fn reads_now(&self, turn: sei_types::id::PhysicalSessionId) -> Vec<Woken> {
+        let read = block_on(self.pool.woken_for(turn)).unwrap();
+        let duties = read.iter().map(|woken| woken.duty_id.clone()).collect();
+        block_on(self.pool.looked(turn, duties)).unwrap();
+        read
+    }
+
     /// What the lead's turn reads of the one Task it was woken for.
     fn hears(&self, turn: &DelegatedSession) -> Vec<String> {
-        let mut read = block_on(
-            self.pool
-                .woken_for(turn.physical_session_id, Default::default()),
-        )
-        .unwrap()
-        .0;
+        let mut read = self.reads_now(turn.physical_session_id);
         assert_eq!(read.len(), 1);
         let since = read.remove(0).since;
         since.into_iter().map(|heard| heard.text).collect()
@@ -1783,12 +1782,7 @@ fn a_lead_is_woken_once_for_all_and_after_the_person() {
     s.end(&turn, Outcome::Succeeded);
     let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
     let turn = turn.unwrap().unwrap().0;
-    let read = block_on(
-        s.pool
-            .woken_for(turn.physical_session_id, Default::default()),
-    )
-    .unwrap()
-    .0;
+    let read = s.reads_now(turn.physical_session_id);
     assert_eq!(read.len(), 2);
 }
 
@@ -2016,48 +2010,58 @@ fn a_turn_of_the_owner_mentions_what_the_bot_is_woken_for_next() {
 
 #[test]
 fn what_does_not_fit_into_one_look_is_shown_next_and_not_taken_for_answered() {
-    let s = space();
-    let (bot, first, session) = led(&s);
-    let other = s.suggests(bot, "k2", true, Some(s.a), &[(s.a, "Other")]);
-    let other = other.ready.unwrap();
-    s.ran(
-        s.run_in(other, "other", s.sandbox()).unwrap(),
-        Outcome::Cancelled,
-    );
-    for of in [session.to_string(), other.to_string()] {
-        let held = s.take_over(&of);
-        s.give_back(&held).unwrap();
+    // The turn says something about what it was shown, or has it go on without a word.
+    for goes_on in [false, true] {
+        let s = space();
+        let (bot, _, session) = led(&s);
+        let other = s.suggests(bot, "k2", true, Some(s.a), &[(s.a, "Other")]);
+        let other = other.ready.unwrap();
+        s.ran(
+            s.run_in(other, "other", s.sandbox()).unwrap(),
+            Outcome::Cancelled,
+        );
+        for of in [session.to_string(), other.to_string()] {
+            let held = s.take_over(&of);
+            s.give_back(&held).unwrap();
+        }
+        // Both go with one input.
+        assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 2);
+        let waits = block_on(s.pool.queue(bot)).unwrap();
+        let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+        let turn = turn.unwrap().unwrap().0;
+        let id = turn.physical_session_id;
+        let both = block_on(s.pool.woken_for(id)).unwrap();
+        assert!(both.len() == 2 && both.iter().all(|woken| !woken.read));
+        let task = |at: usize| both[at].work_item_id.parse().unwrap();
+        block_on(s.pool.looked(id, vec![both[0].duty_id.clone()])).unwrap();
+        // The next look of the same turn begins with what it was not shown.
+        let again = block_on(s.pool.woken_for(id)).unwrap();
+        let again: Vec<_> = again.iter().map(|w| (&w.duty_id, w.read)).collect();
+        assert_eq!(again, [(&both[1].duty_id, false), (&both[0].duty_id, true)]);
+        assert!(why(block_on(s.pool.goes_on(id, task(1)))).contains("sei_board"));
+        match goes_on {
+            true => block_on(s.pool.goes_on(id, task(0))).unwrap(),
+            false => s.says(&turn, "I dealt with the first."),
+        }
+        s.end(&turn, Outcome::Succeeded);
+        for next in block_on(s.pool.to_go_on()).unwrap() {
+            assert_eq!(next.work_item_id, task(0));
+        }
+        // It comes at once, and as if it had not been delivered yet.
+        let turn = s.woken(bot);
+        let deliveries = "SELECT deliveries FROM coordination_duties WHERE id=?";
+        let deliveries = s
+            .db()
+            .query_row(deliveries, [&both[1].duty_id], |r| r.get(0));
+        assert_eq!(deliveries, Ok(1));
+        let rest = s.reads_now(turn.physical_session_id);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].duty_id, both[1].duty_id);
+        s.says(&turn, "And with the second.");
+        s.end(&turn, Outcome::Succeeded);
+        s.later();
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
     }
-    let look = |turn: &DelegatedSession| {
-        // The report of each is so long that only one fits.
-        let sizes = [first, other].map(|task| (task.to_string(), 20_000));
-        let looked = block_on(s.pool.woken_for(turn.physical_session_id, sizes.into()));
-        let (read, left) = looked.unwrap();
-        let read: Vec<_> = read.into_iter().map(|w| w.work_item_id).collect();
-        (read, left)
-    };
-    // Both go with one input.
-    assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 2);
-    let waits = block_on(s.pool.queue(bot)).unwrap();
-    let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
-    let turn = turn.unwrap().unwrap().0;
-    let (one, left) = look(&turn);
-    assert_eq!((one.len(), left), (1, 1));
-    s.says(&turn, "I dealt with the first.");
-    s.end(&turn, Outcome::Succeeded);
-    // It comes at once, and as if it had not been delivered yet.
-    let turn = s.woken(bot);
-    let deliveries =
-        "SELECT deliveries FROM coordination_duties WHERE status='awaiting_fulfillment'";
-    let deliveries: i64 = s.db().query_row(deliveries, [], |r| r.get(0)).unwrap();
-    assert_eq!(deliveries, 1);
-    let (two, left) = look(&turn);
-    assert_eq!((two.len(), left), (1, 0));
-    assert_ne!(one, two);
-    s.says(&turn, "And with the second.");
-    s.end(&turn, Outcome::Succeeded);
-    s.later();
-    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
 }
 
 #[test]
@@ -2242,12 +2246,7 @@ fn a_change_by_a_person_reaches_the_bots_it_concerns_and_no_others() {
         let waits = block_on(s.pool.queue(bot)).unwrap();
         let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
         let turn = turn.unwrap().unwrap().0;
-        let read = block_on(
-            s.pool
-                .woken_for(turn.physical_session_id, Default::default()),
-        )
-        .unwrap()
-        .0;
+        let read = s.reads_now(turn.physical_session_id);
         s.says(&turn, "Noted.");
         s.end(&turn, Outcome::Succeeded);
         read.into_iter()
@@ -2837,12 +2836,7 @@ fn what_a_stranger_wrote_never_gets_into_a_bots_conversation() {
     s.talks(session, "p", "MARK again");
     s.give_back(&held).unwrap();
     let turn = s.woken(bot);
-    let read = block_on(
-        s.pool
-            .woken_for(turn.physical_session_id, Default::default()),
-    )
-    .unwrap()
-    .0;
+    let read = s.reads_now(turn.physical_session_id);
     assert!(read[0].work_item_id == task.to_string() && read[0].since.is_empty());
     assert!(!format!("{read:?}").contains("MARK"), "{read:?}");
 }
@@ -3302,12 +3296,7 @@ fn a_check_wakes_its_bot_once_however_often_it_comes_up_and_not_again_after_an_u
     let turn = s.woken(bot);
     s.set("l3", check, WorkItemChange::Look).unwrap();
     assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
-    let read = block_on(
-        s.pool
-            .woken_for(turn.physical_session_id, Default::default()),
-    )
-    .unwrap()
-    .0;
+    let read = s.reads_now(turn.physical_session_id);
     assert_eq!(read.len(), 1);
     assert_eq!(
         read[0].look_for.as_deref(),
@@ -3372,12 +3361,7 @@ fn a_bot_woken_for_two_checks_says_which_one_its_suggestion_is_for() {
     assert_eq!(waits.len(), 1);
     let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
     let turn = turn.unwrap().unwrap().0;
-    let told = block_on(
-        s.pool
-            .woken_for(turn.physical_session_id, Default::default()),
-    )
-    .unwrap()
-    .0;
+    let told = s.reads_now(turn.physical_session_id);
     assert_eq!(told.len(), 2);
     let refused = why(s.propose(&turn, "0", s.a, "Fix a link"));
     assert!(refused.contains("which one this is for"), "{refused}");
@@ -6636,7 +6620,7 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     s.give_back(&held).unwrap();
     let turn = s.woken(one);
     let id = turn.physical_session_id;
-    block_on(s.pool.woken_for(id, Default::default())).unwrap();
+    s.reads_now(id);
     block_on(s.pool.goes_on(id, work)).unwrap();
     s.end(&turn, Outcome::Succeeded);
     assert_eq!(block_on(s.pool.to_go_on()).unwrap().len(), 1);
@@ -6801,12 +6785,7 @@ fn a_task_can_say_something_else_and_every_run_keeps_what_it_began_with() {
     s.set("same", one, edit(new)).unwrap();
     assert_eq!(view_of(&s, one).revision, 3);
     let turn = s.woken(bot);
-    let read = block_on(
-        s.pool
-            .woken_for(turn.physical_session_id, Default::default()),
-    )
-    .unwrap()
-    .0;
+    let read = s.reads_now(turn.physical_session_id);
     let told: Vec<_> = read.into_iter().filter_map(|woken| woken.why).collect();
     assert_eq!(
         told,

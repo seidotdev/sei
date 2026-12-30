@@ -181,8 +181,10 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                     from this board whether its Goal needs something new, suggest only that, and \
                     say in one sentence what you found. `remaining_unread_duties` is how many more \
                     did not fit: deal with these first, and you are woken for the rest. \
-                    `report_left_out` marks a report that did not fit. `paused_workflows` is work of plugins that \
-                    failed and that you may have tried again with sei_retry_workflow.",
+                    `report_left_out` marks a report that did not fit. With `more_projects` you have \
+                    others too, which you may name although they are not listed. \
+                    `paused_workflows` is work of plugins that failed and that you may have tried \
+                    again with sei_retry_workflow.",
                 schema: schema(json!({}), &[]),
             },
             Tool {
