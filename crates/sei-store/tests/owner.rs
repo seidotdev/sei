@@ -63,10 +63,33 @@ fn a_space_of_somebody_else_is_refused_and_stays_as_it_is() {
 fn an_older_space_is_nobodys_on_windows_and_is_not_upgraded_there() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("space");
-    made(&home);
+    // Build the actual last layout without an owner. Dropping the column from a new
+    // database would leave later changes in place and fail the layout check first.
+    sei_os::fs::home(&home).unwrap();
+    sei_os::fs::create(&home.join("sei.db")).unwrap();
     let db = database(&home);
-    db.execute_batch("ALTER TABLE space_state DROP COLUMN local_owner; PRAGMA user_version=36;")
+    db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA application_id=0x53454931;")
         .unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    for file in files {
+        let name = file.file_name().unwrap().to_str().unwrap();
+        if name == "0001_initial.sql"
+            || ("0002_".."0036_").contains(&name) && name.ends_with(".sql")
+        {
+            db.execute_batch(&std::fs::read_to_string(file).unwrap().replace("\r\n", "\n"))
+                .unwrap();
+        }
+    }
+    db.execute_batch(
+        "INSERT INTO space_state(singleton,space_id,updated_at)
+         VALUES(1,'spc_01ARZ3NDEKTSV4RRFFQ69G5FAV','now');
+         PRAGMA user_version=36;",
+    )
+    .unwrap();
     drop(db);
     #[cfg(windows)]
     is_refused(&home);
