@@ -2,7 +2,7 @@
 //! only suggests: what comes of a suggestion is decided after the turn, without it.
 use crate::interaction::invalid;
 use sei_store::{
-    BotStore, DutyStore, FeedStore, FlowStore, MemoryStore, ProjectStore, TaskStore,
+    BotStore, ChannelStore, DutyStore, FeedStore, FlowStore, MemoryStore, ProjectStore, TaskStore,
     sqlite::StorePool,
 };
 use sei_types::{
@@ -51,7 +51,10 @@ pub async fn answer(
             let paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
             board["paused_workflows"] = json!(paused);
             let turn = session.physical_session_id;
-            let (board, shown) = pack(board, store.woken_for(turn).await?);
+            let (mut board, shown) = pack(board, store.woken_for(turn).await?);
+            if !shown.is_empty() {
+                board["channels"] = heard(store, &bot).await?;
+            }
             store.looked(turn, shown).await?;
             // A report is the text of its project, which a note of the Bot could carry elsewhere.
             let tasks = board["tasks"].as_array().into_iter().flatten();
@@ -99,15 +102,15 @@ pub async fn answer(
             let duties = duties.ok_or_else(|| invalid("name each by its `duty_id`"))?;
             let through = asked["through"].as_str().map(str::trim);
             let through = through.filter(|id| !id.is_empty()).map(str::to_owned);
-            if let Some(wait) = asked.get("wait") {
+            if let Some(wait) = asked.get("wait").filter(|wait| !wait.is_null()) {
                 let [duty] = duties.as_slice() else {
                     return Err(invalid("wait needs exactly one duty"));
                 };
-                if asked.get("through").is_some() {
+                if through.is_some() {
                     return Err(invalid("choose either wait or through"));
                 }
                 let wait = serde_json::from_value(wait.clone())
-                    .map_err(|_| invalid("invalid wait condition or deadline"))?;
+                    .map_err(|e| invalid(format!("this cannot be waited for: {e}")))?;
                 let id = store
                     .hand_off_wait(session.physical_session_id, duty.clone(), wait)
                     .await?;
@@ -152,6 +155,31 @@ pub async fn answer(
         Some("sei_report_conflict") => conflict(store, session, redactor, asked).await,
         _ => Err(invalid("no such tool")),
     }
+}
+
+/// What a Bot can wait for from outside: its channels, and of the last events there where they were
+/// and of which kind. What somebody wrote is no part of it.
+async fn heard(store: &StorePool, bot: &BotView) -> Result<Value, SeiError> {
+    let mut all = Vec::new();
+    for channel in store.channels().await? {
+        let its = channel.on && channel.bot_id == Some(bot.id);
+        if !its || !matches!(channel.kind.as_str(), "github" | "webhook") {
+            continue;
+        }
+        let Ok(id) = channel.channel_id.parse() else {
+            continue;
+        };
+        let last = store.events(id, 5).await?.into_iter();
+        let last = last
+            .map(|event| json!({ "thread": event.thread, "event": event.kind, "at": event.at }));
+        all.push(json!({ "channel": channel.channel_id, "kind": channel.kind,
+            "project": channel.project_id, "last_events": last.collect::<Vec<_>>() }));
+        // shortcut: more than that is a lot to read; a Bot with more channels needs a way to ask for one.
+        if all.len() == 5 {
+            break;
+        }
+    }
+    Ok(json!(all))
 }
 
 /// The board as far as it fits, and which duties are on it: first what the Bot was woken for, then

@@ -998,11 +998,12 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
 
     // What happens while the user talks to its Session waits for the end of that, and no longer.
     let session = item()["session_id"].as_str().unwrap().to_owned();
-    wait_for("the run to end", || {
+    let rests = || {
         let all = done(home, &["agents"]);
         let mut of = all.lines().filter(|line| line.starts_with(&session));
         of.next().is_some_and(|line| !line.contains("running"))
-    });
+    };
+    wait_for("the run to end", rests);
     let chat = [&["resume", &session][..], &PASS, &["Wait fake:hang"]].concat();
     let mut chat = with_keys(home, &chat)
         .stdout(std::process::Stdio::null())
@@ -1018,6 +1019,33 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
     done(home, &["stop", &session]);
     assert!(!chat.wait().unwrap().success());
     wait_for("the next run", || runs() == 2);
+
+    wait_for("that run to end", rests);
+    // The end of a run makes Sei look at what is due, which would hide that the event does not.
+    std::thread::sleep(Duration::from_secs(3));
+
+    // What a Bot waits for wakes it at once, though a check that another program reports runs nothing.
+    let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let wait = "INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,lead_agent_id,status,created_at,updated_at,
+          trigger_key,watch_key,watch_json,origin_kind,next_delivery_at)
+        SELECT 'dty_ci',w.id,'dty_ci','follow_up',c.owner_bot_id,'watching_batch','2026-01-01','2026-01-01','wait/dty_ci','ci',
+          json_object('project',w.project_id,'until','2099-01-01T00:00:00.000Z','condition',json_object('kind','event',
+            'channel',c.id,'thread','acme/api#42','event','check_run.completed','since','2020-01-01T00:00:00.000Z')),
+          'owner','2099-01-01T00:00:00.000Z'
+        FROM connectors c JOIN work_items w ON w.owner_agent_id=c.owner_bot_id WHERE c.id=?1 AND w.id=?2";
+    assert_eq!(db.execute(wait, [id, task]).unwrap(), 1);
+    let check = json!({ "action": "completed", "sender": { "login": "ci[bot]" }, "repository": { "full_name": "acme/api" },
+        "check_run": { "name": "test", "conclusion": "success", "pull_requests": [{ "number": 42 }],
+            "check_suite": { "head_branch": "fix" } } });
+    assert_eq!(
+        post(address, "check_run", "ci", &check.to_string(), HOOK_KEY),
+        202
+    );
+    let woken = "SELECT 1 FROM coordination_duties WHERE id='dty_ci' AND status<>'watching_batch'";
+    wait_for("the Bot to be woken", || {
+        db.prepare(woken).unwrap().exists([]).unwrap()
+    });
 }
 
 #[test]

@@ -336,6 +336,9 @@ macro_rules! taken {
 }
 
 pub(super) const OF_TURN: &str = taken!("d.status='awaiting_fulfillment'");
+/// The Task whose run failed, also after its duty was handed over to wait for something.
+const FAILED: &str =
+    "coalesce(iif(d.trigger_key LIKE 'run_%',d.trigger_item_id,NULL),d.watch_json->>'$.failed')";
 const INCLUDING_WAITS: &str =
     taken!("(d.status='awaiting_fulfillment' OR d.fulfillment_kind='wait')");
 
@@ -375,7 +378,7 @@ pub(super) fn turn_ended(
     if succeeded {
         let named: Vec<(String, String, Option<String>)> = tx
             .prepare_cached(&format!(
-                "SELECT d.id,d.duty_kind,iif(d.trigger_key LIKE 'run_%',d.trigger_item_id,NULL) FROM coordination_duties d
+                "SELECT d.id,d.duty_kind,{FAILED} FROM coordination_duties d
                  WHERE {OF_TURN} AND {NAMED} ORDER BY d.duty_kind='patrol'"
             ))?
             .query_map((&of.0, &of.1), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -804,9 +807,10 @@ pub(super) fn next(db: &Connection) -> Result<Option<String>> {
         &format!("SELECT min(at) FROM (
          SELECT min(next_delivery_at) AS at FROM coordination_duties WHERE duty_kind='follow_up'
            AND status='watching_batch' AND suspended_reason IS NULL
+         UNION ALL SELECT {NOW} WHERE EXISTS(SELECT 1 FROM coordination_duties WHERE {})
          UNION ALL SELECT min(CASE WHEN {IN_VAIN} OR (d.admitted_ref IS NULL AND d.next_delivery_at>{NOW})
            THEN min(d.deadline_at,d.next_delivery_at) ELSE d.deadline_at END)
-         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL AND NOT {STARTS})"),
+         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL AND NOT {STARTS})", wait::STOPPED),
         [],
         |r| r.get(0),
     )?)
@@ -814,13 +818,20 @@ pub(super) fn next(db: &Connection) -> Result<Option<String>> {
 
 /// A person answered: wake the lead for it once more, or let it be.
 pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<()> {
-    let waits = tx
-        .prepare("SELECT 1 FROM coordination_duties WHERE id=? AND status='escalated' AND suspended_reason IS NULL")?
-        .exists([duty])?;
-    match (waits, again) {
-        (false, _) => Err(StoreError::Reconcile),
-        (true, true) => wake(tx, duty, "somebody asked for it again"),
-        (true, false) => {
+    let stopped: Option<bool> = tx
+        .query_row(
+            "SELECT suspended_reason IS NOT NULL FROM coordination_duties WHERE id=? AND status='escalated'",
+            [duty],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match (stopped, again) {
+        (None, _) => Err(StoreError::Reconcile),
+        (Some(true), true) => Err(StoreError::CannotRun(
+            "its Bot may not see any more what this was about; deny it, and nobody waits for it any longer",
+        )),
+        (_, true) => wake(tx, duty, "somebody asked for it again"),
+        (_, false) => {
             tx.execute(
                 &format!(
                     "UPDATE coordination_duties SET status='cancelled',updated_at={NOW} WHERE id=?"

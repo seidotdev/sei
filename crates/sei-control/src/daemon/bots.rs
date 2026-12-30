@@ -208,6 +208,8 @@ pub(super) async fn change(
             shared.alarm.notify_one();
             shared.queues.send_replace(());
         }
+        // It may have waited for something in a project that it has no more.
+        BotChange::Projects { .. } => shared.alarm.notify_one(),
         _ => {}
     }
     Ok(done)

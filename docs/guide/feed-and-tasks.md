@@ -99,7 +99,8 @@ A Bot hears when the Tasks that it sent out are done, when a run fails, and when
 
 - **The Bot told you what came of it**, named it, and its turn ended well.
 - **It suggested what comes next, or asked you something**, about this very work. This counts once you can answer it in `sei feed list`, or once it runs. While it waits for room it does not count, and if it cannot start, the Bot gets it back.
-- **A run that failed** is not over because the Bot says so. It counts once you can decide about it in `sei feed list`, or once a later run went well.
+- **It handed the wait to Sei.** The Bot can name a time, the end of this work, an event of one of its [GitHub or webhook channels](./triggers.md), or a plugin workflow, always with a last moment. Sei then wakes whoever leads the work, when it happens or at that moment, also after a restart. An event only wakes the Bot to look: it starts nothing and approves nothing. If the wait cannot go on, for example because you removed the channel, the Bot gets the work back.
+- **A run that failed** is not over because the Bot says so. It counts once you can decide about it in `sei feed list`, or once a later run went well. Waiting for something does not change that.
 
 One answer can cover several things, but each has to be named. A suggestion counts only if the Bot made it after it read what came back, and its card tells you what it follows up on. What nobody follows up on in time becomes a card for you.
 

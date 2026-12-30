@@ -1,11 +1,15 @@
 //! A lead can give up a duty only once the host can wake its successor.
 use super::{
-    DutyWait, INCLUDING_WAITS, NOW, Result, StoreError, WaitOrigin, bots, canonical_content_sha256,
-    follow, wake,
+    DutyWait, FAILED, INCLUDING_WAITS, NOW, Result, StoreError, WaitOrigin, bots,
+    canonical_content_sha256, follow, wake,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use sei_types::store::WaitFor;
 use serde_json::json;
+
+/// Handed over by a Bot and stopped before it was dealt with.
+pub(super) const STOPPED: &str = "origin_kind='handoff' AND suspended_reason IS NOT NULL
+    AND status IN ('watching_batch','awaiting_fulfillment','escalated')";
 
 fn instant(value: &mut String) -> Result<()> {
     let at: jiff::Timestamp = value.parse().map_err(|_| StoreError::InvalidEvent)?;
@@ -54,11 +58,14 @@ pub(super) fn handoff(
     normalize(&mut wait)?;
     let lead = bots::speaking(tx, turn)?;
     let prior = tx.query_row(&format!(
-        "SELECT d.work_item_id,d.fulfillment_ref FROM coordination_duties d
+        "SELECT d.work_item_id,d.fulfillment_ref,{FAILED} FROM coordination_duties d
          WHERE {INCLUDING_WAITS} AND d.id=?3 AND d.duty_kind IN ('batch_fanin','exception') AND d.read_at IS NOT NULL
            AND d.go_at IS NULL AND (d.fulfillment_kind IS NULL OR d.fulfillment_kind='wait')"),
-        (&lead,turn,duty), |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
-    let (work, old) = prior.ok_or(StoreError::Fenced)?;
+        (&lead,turn,duty), |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional()?;
+    let (work, old, failed) = prior.ok_or(StoreError::CannotRun(
+        "only what `waiting` in sei_board showed you in this turn can be handed over: one that came back and that you did not \
+         name yet, and no check",
+    ))?;
     if let Some(id) = old {
         let same = tx
             .prepare_cached(
@@ -73,7 +80,8 @@ pub(super) fn handoff(
             Err(StoreError::KeyConflict)
         };
     }
-    let id = insert(tx, &work, "handoff", Some(&lead), None, &wait)?;
+    let failed = failed.as_deref();
+    let id = insert(tx, &work, "handoff", Some(&lead), None, failed, &wait)?;
     follow(tx, duty, "wait", &id)?;
     Ok(id)
 }
@@ -122,7 +130,8 @@ pub(super) fn register(
         }
         return Ok(id);
     }
-    let id = insert(tx, work, kind, bot.as_deref(), device.as_deref(), &wait)?;
+    let (by, device) = (bot.as_deref(), device.as_deref());
+    let id = insert(tx, work, kind, by, device, None, &wait)?;
     tx.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json)
         VALUES('task_submit',?,?,'duty.follow_up',?,'completed',?)",(&caller,key,digest,serde_json::to_string(&id)?))?;
     Ok(id)
@@ -141,6 +150,7 @@ fn insert(
     kind: &str,
     bot: Option<&str>,
     device: Option<&str>,
+    failed: Option<&str>,
     wait: &DutyWait,
 ) -> Result<String> {
     let (lead, project) = tx
@@ -164,6 +174,10 @@ fn insert(
         "recheck"
     });
     watch["actor"] = json!(bot);
+    // Waiting does not repair what failed, so that is still asked for afterwards.
+    if let Some(failed) = failed {
+        watch["failed"] = json!(failed);
+    }
     let fingerprint = canonical_content_sha256(&json!([work, kind, device, watch]))?;
     if let Some(id)=tx.query_row("SELECT id FROM coordination_duties WHERE watch_key=? AND duty_kind='follow_up' AND status IN ('watching_batch','awaiting_fulfillment','escalated')",
         [&fingerprint], |r|r.get::<_,String>(0)).optional()? {
@@ -231,5 +245,33 @@ pub(super) fn due(tx: &Transaction<'_>) -> Result<()> {
             tx.execute("UPDATE coordination_duties SET suspended_reason='authority',generation=generation+1 WHERE id=?",[id])?;
         }
     }
+    give_back(tx)
+}
+
+/// Nobody will hear of what these waited for any more, so whoever leads the work now has to follow up
+/// on it again. If that Bot cannot, a person is asked in the end, as for any other duty.
+fn give_back(tx: &Transaction<'_>) -> Result<()> {
+    let handed = "SELECT id FROM coordination_duties WHERE ";
+    let handed: Vec<(String, String)> = tx
+        .prepare_cached(&format!(
+            "SELECT o.id,w.owner_agent_id FROM coordination_duties o JOIN work_items w ON w.id=o.work_item_id
+             WHERE o.fulfillment_kind='wait' AND o.fulfillment_ref IN ({handed}{STOPPED})
+               AND w.lifecycle IN ('open','parked') AND w.owner_agent_id IS NOT NULL"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (duty, lead) in handed {
+        tx.execute(
+            "UPDATE coordination_duties SET lead_agent_id=? WHERE id=?",
+            (lead, &duty),
+        )?;
+        wake(tx, &duty, "what it waited for cannot be watched any more")?;
+    }
+    tx.execute(
+        &format!(
+            "UPDATE coordination_duties SET status='cancelled',updated_at={NOW} WHERE {STOPPED}"
+        ),
+        [],
+    )?;
     Ok(())
 }

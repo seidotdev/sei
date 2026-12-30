@@ -262,7 +262,8 @@ async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCod
     };
     match shared.store.event(id, &new).await {
         Ok(fact) => {
-            if matches!(fact, EventFact::Runs(_)) {
+            // Also one that starts nothing may be what a Bot waits for.
+            if !matches!(fact, EventFact::Known) {
                 shared.alarm.notify_one();
             }
             Ok(StatusCode::ACCEPTED)
@@ -832,6 +833,8 @@ pub(super) async fn connect(shared: &Arc<Shared>, params: &Value) -> Result<Valu
 pub(super) async fn remove(shared: &Arc<Shared>, params: &Value) -> Result<Value, SeiError> {
     let id = channel_id(params)?;
     let channel = shared.store.disconnect_channel(id).await?;
+    // A Bot may have waited for something from there.
+    shared.alarm.notify_one();
     let running = shared.channels.running.lock().unwrap().remove(&id);
     if let Some(running) = running {
         end(running).await;

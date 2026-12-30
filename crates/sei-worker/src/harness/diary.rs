@@ -257,18 +257,27 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 schema: schema(
                     json!({ "duties": { "type": "array", "items": { "type": "string" }, "minItems": 1,
                         "description": "The `duty_id` of each" },
-                        "wait": { "type":"object", "additionalProperties":false,
-                            "description":"Hand one read batch or exception to the host instead of through. Wake the current lead on the fact or by until. Use absolute RFC3339 dates.",
-                            "required":["condition","until"], "properties":{
-                                "until":text("Final deadline"),
-                                "condition":{"type":"object","required":["kind"],"properties":{
-                                    "kind":{"type":"string","enum":["time","completed","merged","event","workflow"]},
-                                    "at":text("time: when to wake"), "link":text("merged: workspace PR link id"),
-                                    "channel":text("event: channel id"), "thread":text("event: exact thread"),
-                                    "event":text("event: exact event kind"), "since":text("event: earliest occurrence"),
-                                    "flow":text("workflow: flow id")
-                                }}
-                            }},
+                        "wait": { "type": "object", "additionalProperties": false,
+                            "description": "Instead of `through`, and for one entry that is no \
+                                check: Sei waits for this, and wakes you when it happened or at \
+                                `until`. Look then at how it is. A run that failed still needs \
+                                somebody after that. Times are RFC 3339 in UTC",
+                            "required": ["condition", "until"],
+                            "properties": {
+                                "until": text("When you are woken at the latest"),
+                                "condition": { "type": "object", "required": ["kind"], "properties": {
+                                    "kind": { "type": "string",
+                                        "enum": ["time", "completed", "event", "workflow"],
+                                        "description": "`completed`: the work of this entry is done" },
+                                    "at": text("time: when to wake you"),
+                                    "channel": text("event: its ID in `channels` of sei_board"),
+                                    "thread": text("event: exactly as there, such as owner/name#12"),
+                                    "event": text("event: exactly as there, such as \
+                                        check_run.completed, or pull_request.closed for a merge"),
+                                    "since": text("event: the earliest that counts"),
+                                    "flow": text("workflow: its `flow_id`"),
+                                } },
+                            } },
                         "through": text("If what you suggested or asked in this turn is what comes \
                             next for each of these: its `work_item_id` or `gate_id`. Then you \
                             need not say more") }),

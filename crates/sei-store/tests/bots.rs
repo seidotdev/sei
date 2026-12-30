@@ -9475,6 +9475,112 @@ mod durable_waits {
         assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
     }
 
+    /// The duty of a run that failed, and the turn that read it.
+    fn failed(s: &Space, bot: AgentId, task: WorkItemId, key: &str) -> (DelegatedSession, String) {
+        let run = s.start(task, key, s.sandbox(), None, true).unwrap();
+        s.ran(run, Outcome::Failed);
+        let (turn, duties) = s.woken_again(bot);
+        assert_eq!(duties.len(), 1);
+        (turn, duties[0].clone())
+    }
+
+    fn hands(s: &Space, turn: &DelegatedSession, duty: &str, condition: WaitFor) -> String {
+        let id = turn.physical_session_id;
+        block_on(s.pool.hand_off_wait(id, duty.into(), until(condition))).unwrap()
+    }
+
+    #[test]
+    fn waiting_does_not_make_a_failed_run_good() {
+        let s = space();
+        let (bot, task, _) = led(&s);
+        let (turn, duty) = failed(&s, bot, task, "one");
+        let at = "2020-01-01T00:00:00Z".into();
+        let wait = hands(&s, &turn, &duty, WaitFor::Time { at });
+        s.end(&turn, Outcome::Succeeded);
+        let (turn, woken) = s.woken_again(bot);
+        assert_eq!(woken, [wait.as_str()]);
+        let id = turn.physical_session_id;
+        block_on(s.pool.dealt_with(id, vec![wait.clone()], None)).unwrap();
+        s.says(&turn, "I waited, and nothing more can be done.");
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(s.duty(&wait), settled_by("escalation", task));
+    }
+
+    #[test]
+    fn what_a_stopped_wait_was_for_comes_back_to_whoever_leads_it() {
+        let s = space();
+        let (bot, task, _) = led(&s);
+        let channel = block_on(s.pool.connect_channel(&ChannelDraft {
+            kind: "github".into(),
+            credential: "repo".into(),
+            project_id: s.a,
+            bot_id: Some(bot),
+            allow: vec!["ann".into()],
+        }))
+        .unwrap()
+        .channel_id;
+        let (turn, duty) = failed(&s, bot, task, "one");
+        let ci = WaitFor::Event {
+            channel: channel.clone(),
+            thread: "acme/api#1".into(),
+            event: "check_run.completed".into(),
+            since: "2026-12-22T08:00:00Z".into(),
+        };
+        let wait = hands(&s, &turn, &duty, ci);
+        s.end(&turn, Outcome::Succeeded);
+        assert!(block_on(s.pool.next_wake()).unwrap().unwrap() > 0);
+
+        block_on(s.pool.disconnect_channel(channel.parse().unwrap())).unwrap();
+        assert!(block_on(s.pool.next_wake()).unwrap().unwrap() < 1000);
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        let wakes: Vec<_> = wakes.iter().map(|w| (w.lead, w.duty_id.as_str())).collect();
+        assert_eq!(wakes, [(bot, duty.as_str())]);
+        assert_eq!(s.duty(&duty), ("awaiting_fulfillment".into(), None, None));
+        assert_eq!(s.duty(&wait).0, "cancelled");
+        // Once.
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_card_about_a_stopped_wait_can_be_put_away() {
+        let s = space();
+        s.coordinator();
+        let goal = s.goal("docs");
+        let phone = paired(&s, 'V');
+        let origin = WaitOrigin::Owner(Some(phone));
+        let at = "2020-01-01T00:00:00Z".into();
+        let wait = until(WaitFor::Time { at });
+        let id = block_on(s.pool.follow_up("remind", goal, origin, wait)).unwrap();
+        block_on(s.pool.wake_leads()).unwrap();
+        let late =
+            "UPDATE coordination_duties SET deadline_at='2020-01-01T00:00:00.000Z',left_ms=NULL";
+        s.db().execute(late, []).unwrap();
+        block_on(s.pool.due_steps(false)).unwrap();
+        assert_eq!(s.duty(&id).0, "escalated");
+        let lost = sei_types::schema::RevocationReason::LostDevice;
+        block_on(s.pool.revoke_device(phone, lost)).unwrap();
+        let gate: String = (s.db())
+            .query_row(
+                "SELECT id FROM gates WHERE payload_json->>'$.duty_id'=?",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let says = |approve| {
+            let answer = GateAnswer {
+                idempotency_key: format!("{approve}"),
+                gate_id: gate.parse().unwrap(),
+                approve,
+                note: None,
+                choice: None,
+            };
+            block_on(s.pool.resolve_gate(&StoreCaller::Host, &answer))
+        };
+        assert!(why(says(true)).contains("may not see"));
+        says(false).unwrap();
+        assert_eq!(s.duty(&id).0, "cancelled");
+    }
+
     #[test]
     fn retries_keep_the_receipt_but_new_requests_share_only_a_live_watch() {
         let s = space();
