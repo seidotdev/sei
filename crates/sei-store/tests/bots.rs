@@ -3014,6 +3014,31 @@ fn unknown_sender_intake_spawns_zero_process_and_creates_tainted_draft() {
 }
 
 #[test]
+fn no_channel_can_be_given_to_sei_itself() {
+    let s = space();
+    let all = block_on(s.pool.bots(None)).unwrap();
+    let id = |role| all.iter().find(|bot| bot.role == role).unwrap().id;
+    let connect = |bot_id| {
+        block_on(s.pool.connect_channel(&ChannelDraft {
+            kind: "telegram".into(),
+            credential: "chat".into(),
+            project_id: s.a,
+            bot_id,
+            allow: Vec::new(),
+        }))
+    };
+    let sei = Some(id(BotRole::SpaceCoordinator));
+    assert!(why(connect(sei)).contains("@sei"));
+    assert!(block_on(s.pool.channels()).unwrap().is_empty());
+
+    // Nor does a channel that is there already pass to it.
+    let bot = connect(None).unwrap().bot_id;
+    assert!(bot.is_some() && bot != sei);
+    assert!(why(connect(sei)).contains("@sei"));
+    assert_eq!(block_on(s.pool.channels()).unwrap()[0].bot_id, bot);
+}
+
+#[test]
 fn what_a_stranger_wrote_never_gets_into_a_bots_conversation() {
     let s = space();
     let bot = s.create(&draft("desk", &[s.a])).unwrap().id;

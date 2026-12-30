@@ -142,6 +142,13 @@ fn connect(tx: &Transaction<'_>, new: &ChannelDraft) -> Result<ChannelView> {
             )
             .optional()?,
     };
+    // It may work everywhere, so its scope would let it through.
+    let everywhere = "SELECT 1 FROM agents WHERE id=? AND bot_role='space_coordinator'";
+    if tx.prepare_cached(everywhere)?.exists([&bot])? {
+        return Err(StoreError::CannotRun(
+            "@sei takes in no channel; name another Bot of that project, or none for its coordinator",
+        ));
+    }
     let bot = match bot {
         Some(bot) if bots::allows(tx, &bot, &project)? => Some(bot),
         _ => None,
