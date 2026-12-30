@@ -483,6 +483,8 @@ pub enum PurgeTarget {
     /// Everything a Session itself wrote, archived or not. What forks of it still read stays,
     /// unless `shared` says that it goes there too.
     Session { session: AgentId, shared: bool },
+    /// Every version of a file of a Bot, or of one that Bots share.
+    File { bot: Option<AgentId>, path: String },
 }
 
 /// One sealed archive, as its record names it.
@@ -553,6 +555,14 @@ pub enum PurgeScope {
         readers: Vec<AgentId>,
         blobs: Vec<String>,
     },
+    File {
+        bot: Option<AgentId>,
+        path: String,
+        /// The newest version when that was confirmed.
+        through: i64,
+        /// The Bots that may read it. Their harnesses were told it.
+        readers: Vec<AgentId>,
+    },
 }
 
 impl PurgeScope {
@@ -560,7 +570,8 @@ impl PurgeScope {
         match self {
             Self::Event { readers, .. }
             | Self::Seal { readers, .. }
-            | Self::Session { readers, .. } => readers,
+            | Self::Session { readers, .. }
+            | Self::File { readers, .. } => readers,
         }
     }
 
@@ -569,6 +580,7 @@ impl PurgeScope {
             Self::Event { copies, .. }
             | Self::Seal { copies, .. }
             | Self::Session { copies, .. } => copies,
+            Self::File { .. } => &[],
         }
     }
 
@@ -577,12 +589,13 @@ impl PurgeScope {
             Self::Event { blobs, .. } | Self::Seal { blobs, .. } | Self::Session { blobs, .. } => {
                 blobs
             }
+            Self::File { .. } => &[],
         }
     }
 
     pub fn seals(&self) -> &[PurgedSeal] {
         match self {
-            Self::Event { .. } => &[],
+            Self::Event { .. } | Self::File { .. } => &[],
             Self::Seal { seal, .. } => std::slice::from_ref(seal),
             Self::Session { seals, .. } => seals,
         }
@@ -594,7 +607,7 @@ pub struct PurgeReview {
     pub scope: PurgeScope,
     /// The confirmation must quote this digest. Any change to the scope needs a new review.
     pub scope_sha256: String,
-    /// How many events still have their text, without those in archives.
+    /// How many events still have their text, without those in archives. Of a file, how many versions.
     pub events: u64,
     /// How many snapshots of the code go with a Session.
     pub snapshots: u64,

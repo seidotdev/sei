@@ -70,7 +70,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `projects?` | Make a specialist. `projects` are IDs |
 | `bot.change` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
 | `bot.reset_context` | command | `automation.manage` * | `bot`, `reason`, `previous_seq` | Start its conversation over. `previous_seq` is the `context_reset_seq` you saw. `CONFLICT` while a turn is open or if it was started over meanwhile |
-| `bot.files` | query | `automation.manage` * | `bot?`, `path?`, `version?`, `history?` | The files of a Bot, or without one those that Bots share, and what of them goes before each turn. With `path` what one says, now or in an earlier `version`, or its `history` |
+| `bot.files` | query | `automation.manage` * | `bot?`, `path?`, `version?`, `history?`, `saved?`, `folder?` | The files of a Bot, or without one those that Bots share, and what of them goes before each turn. With `path` what one says, now or in an earlier `version`, or its `history`, or with `saved` what the folder has. With `folder` only where that folder is, and what of it was not taken over |
 | `bot.change_files` | command | `automation.manage` * | `bot?`, `path`, `change`, … | `change` is one of the rows below |
 | `bot.memory` | query | `automation.manage` * | `bot`, `version?`, `history?` | What a Bot keeps in mind, now or in an earlier `version` |
 | `bot.change_memory` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
@@ -229,6 +229,7 @@ A card has a `card_id`, a `title`, a `kind`, whether it `needs_you`, and its `op
 | `corpus.export` | command | `system.control` * | `format`, `project_id?`, `out` | Write conversations as examples. `format` is `sft`, `dpo` or `eval`, `out` a new folder on the machine of the Space |
 | `agent.purge` | command | `history.purge` * | `target`, `step`, … | Erase a Session for good, [in three steps](#erase-something-for-good) |
 | `diary.erase_event` | command | `history.purge` * | `event_id`, `step`, … | The same for one entry |
+| `bot.erase_file` | command | `history.purge` * | `bot?`, `path`, `step`, … | The same for a file of a Bot, or for a shared one |
 
 ### Erase something for good
 

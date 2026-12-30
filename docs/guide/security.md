@@ -33,7 +33,7 @@ API keys, OAuth tokens, and authorized provider subscriptions stay on your `sei 
 
 #### Purging
 
-A purge empties text for good. `sei diary erase-event <event-id>` empties one event that is not archived. `sei session purge <session-id>` empties everything a Session wrote itself, archived or not. An archived event can only go with its whole Session. The time, the order, the kind and a digest of each event stay.
+A purge empties text for good. `sei diary erase-event <event-id>` empties one event that is not archived. `sei session purge <session-id>` empties everything a Session wrote itself, archived or not. An archived event can only go with its whole Session. `sei bot files erase <bot>/<file>` empties [a file of a Bot](bots-and-sessions.md#edit-the-files-with-your-own-editor) in all its versions. The time, the order, the kind and a digest of each event stay.
 
 It takes three steps, and Sei never does one for you:
 

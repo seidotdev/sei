@@ -53,7 +53,11 @@ pub async fn run(
             return Ok(());
         }
         let word = if step.allow { "allow" } else { "purge" };
-        let end = &id[id.len().saturating_sub(6)..];
+        // The name of a file can have letters of more than one byte.
+        let end: String = id
+            .chars()
+            .skip(id.chars().count().saturating_sub(6))
+            .collect();
         eprint!("\nType `{word} {end}` to go on: ");
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
@@ -139,6 +143,17 @@ fn show(review: &Value, vendor: bool) {
         eprintln!(
             "A title made of it goes too, and so does what a run was given if this is its prompt: \
              that run cannot be retried."
+        );
+    } else if scope["kind"] == "file" {
+        eprintln!(
+            "This permanently empties {}, in all versions that have a text: {}.",
+            text(&scope["path"]),
+            review["events"]
+        );
+        eprintln!(
+            "A suggested change of it goes too, and its copy in the folder that `sei bot files \
+             folder` made. An editor may still have the text open: Sei asks you before it takes over \
+             what is saved there again."
         );
     } else {
         eprintln!(

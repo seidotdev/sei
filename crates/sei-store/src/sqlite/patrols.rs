@@ -144,6 +144,7 @@ pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static st
             ),
             (bots::PAUSED.0, bots::PAUSED.1),
             (bots::UNBOUND.0, bots::UNBOUND.1),
+            (bots::ROLELESS.0, bots::ROLELESS.1),
             (
                 "NOT EXISTS(SELECT 1 FROM agents a WHERE a.id=w.owner_agent_id AND a.deleted_at IS NULL AND a.model_config_json<>'{}')",
                 "the check has no Bot that can look; `sei bot set --harness` gives it one",

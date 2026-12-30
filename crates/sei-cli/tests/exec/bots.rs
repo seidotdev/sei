@@ -688,6 +688,94 @@ fn a_bot_goes_by_its_own_files_on_whatever_it_runs() {
     );
 }
 
+/// The editor here is a process of the same account, which is all that Sei can tell of whoever saves.
+#[test]
+fn what_you_save_with_any_editor_counts_and_what_was_erased_does_not_come_back() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    remote::configure(home, None);
+    allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let _up = resident(home, &home.join("turns.log"));
+    let good = |args: &[&str]| {
+        let (code, said, why) = remote::run(home, args);
+        assert_eq!(code, 0, "{args:?}: {why}");
+        said
+    };
+    let new = ["bot", "create", "reader", "--specialty", "Explains."];
+    good(&[&new[..], &["--projects", &project, "--harness", "codex"]].concat());
+    let (code, made, said) = remote::run(home, &["bot", "files", "folder"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("cannot tell who saved a file"), "{said}");
+    let own = Path::new(made.lines().next().unwrap()).join("bots/reader");
+    assert_eq!(
+        fs::read_to_string(own.join("SOUL.md")).unwrap(),
+        "Explains.\n"
+    );
+
+    // Saved the way editors do it: beside it first, then in its place.
+    let save = |name: &str, text: &str| {
+        let beside = own.join(format!(".{name}.swp"));
+        fs::write(&beside, text).unwrap();
+        fs::rename(beside, own.join(name)).unwrap();
+    };
+    let shows = |name: &str, text: &str| {
+        let file = format!("reader/{name}");
+        let (code, said, _) = remote::run(home, &["bot", "files", "show", &file]);
+        code == 0 && said.contains(text)
+    };
+    save("AGENTS.md", "Read three times.\r\n");
+    wait_for("the rules", || shows("AGENTS.md", "Read three times."));
+    good(&["bot", "send", "reader", "hello"]);
+    let id = known_id(&good(&["bot", "status", "reader", "--json"]));
+    let sent = home.join("space/bots").join(id).join("turns.log.sent");
+    let sent = fs::read_to_string(sent).unwrap();
+    assert!(sent.contains("Read three times."), "{sent}");
+
+    // Who may only look at projects gets none of it, and changes nothing.
+    let (phone, _) = remote::paired(home, "phone", &["--allow", "workspace.read"]);
+    for args in [
+        &["bot", "files", "folder"][..],
+        &["bot", "files", "delete", "reader/AGENTS.md"],
+        &["bot", "files", "erase", "reader/AGENTS.md"],
+    ] {
+        let (code, said, why) = remote::there(phone.path(), args);
+        assert_ne!(code, 0, "{said}{why}");
+        assert!(!said.contains(own.to_str().unwrap()), "{said}");
+    }
+
+    // Erased here, whatever an editor made of it, and no longer by itself from what one still has.
+    let name = "计划v2.md";
+    save(name, "Buy PLUMCAKE.");
+    wait_for("the plan", || shows(name, "PLUMCAKE"));
+    fs::write(own.join("计划v2 (conflict).md"), "PLUMCAKE").unwrap();
+    let file = format!("reader/{name}");
+    let erase = ["bot", "files", "erase", &file];
+    let grant = super::purging::permit(home, &erase, "allow 划v2.md");
+    let run = [&erase[..], &["--grant", &grant]].concat();
+    let (code, shown) = typing(command(home, "hang", &run), "purge 划v2.md\n");
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("is cleared"), "{shown}");
+    assert_eq!(holding(&home.join("space"), "PLUMCAKE"), [] as [PathBuf; 0]);
+    save(name, "Buy PLUMCAKE.");
+    let card = || -> Value {
+        let cards: Value = serde_json::from_str(&good(&["needs-you", "--json"])).unwrap();
+        cards["cards"][0].clone()
+    };
+    wait_for("the question", || card()["kind"] == "file");
+    assert!(!shows(name, "PLUMCAKE"));
+    let shown = good(&["feed", "list"]);
+    assert!(
+        shown.contains("was purged") && !shown.contains("PLUMCAKE"),
+        "{shown}"
+    );
+    assert!(good(&["bot", "files", "diff", &file]).contains("+ Buy PLUMCAKE."));
+    let card = card();
+    let [id, seen] = ["card_id", "version"].map(|key| card[key].as_str().unwrap());
+    good(&["feed", "respond", id, "keep", "--seen", seen]);
+    wait_for("the file to go", || !own.join(name).exists());
+    assert!(!shows(name, "PLUMCAKE"));
+}
+
 /// The device is known from its connection alone, so only this way shows that it is written down.
 #[test]
 fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {

@@ -112,6 +112,7 @@ pub(super) async fn instructions(
     bot: &BotView,
     role: String,
 ) -> Result<(String, Told), SeiError> {
+    bot_files::look(shared).await;
     let memory = shared.store.memory_for(bot.id).await?;
     let role = role + &bot_files::told(&shared.store.files(Some(bot.id)).await?);
     let told = Told {

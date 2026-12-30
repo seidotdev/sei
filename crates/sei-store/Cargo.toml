@@ -18,6 +18,7 @@ serde_json.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled", "backup", "functions", "serialize"] }
 sei-os = { path = "../sei-os" }
 sei-types = { path = "../sei-types" }
+diffy = "0.5.2"
 tempfile = "3"
 ulid = { workspace = true, features = ["std"] }
 thiserror.workspace = true

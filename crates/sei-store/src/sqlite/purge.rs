@@ -1,7 +1,7 @@
 //! Owner-confirmed permanent purge. Each purge first publishes an immutable out-of-database
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, failures, gates, inputs, origins,
+    Result, StoreError, StorePool, authorization, branch, failures, files, gates, inputs, origins,
     project, race, review, segment, session, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
@@ -402,6 +402,15 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             })
         }
         PurgeTarget::Session { session, shared } => whole(tx, *session, *shared),
+        PurgeTarget::File { bot, path } => {
+            let (through, _, readers) = files::all_of(tx, *bot, path)?;
+            Ok(PurgeScope::File {
+                bot: *bot,
+                path: path.clone(),
+                through,
+                readers,
+            })
+        }
     }
 }
 
@@ -424,6 +433,7 @@ fn present_readers(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<Agent
         PurgeScope::Session { ranges, .. } => {
             places.extend(ranges.iter().map(|range| (&range.segment, range.from)));
         }
+        PurgeScope::File { .. } => {}
     }
     let mut all = Vec::new();
     for (segment, from) in places {
@@ -461,6 +471,9 @@ fn review(tx: &Transaction<'_>, caller: &StoreCaller, target: &PurgeTarget) -> R
     authorize(tx, caller, scope.readers())?;
     let mut events = scope.copies().len() as u64;
     events += u64::from(matches!(scope, PurgeScope::Event { .. }));
+    if let PurgeTarget::File { bot, path } = target {
+        events = files::all_of(tx, *bot, path)?.1;
+    }
     if let PurgeScope::Session { ranges, .. } = &scope {
         for PurgedRange {
             segment,
@@ -570,6 +583,12 @@ fn is_of(target: &PurgeTarget, scope: &PurgeScope) -> bool {
                 agent, kept_for, ..
             },
         ) => session == agent && !(*shared && !kept_for.is_empty()),
+        (
+            PurgeTarget::File { bot, path },
+            PurgeScope::File {
+                bot: of, path: was, ..
+            },
+        ) => bot == of && path == was,
         _ => false,
     }
 }
@@ -772,7 +791,7 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
 /// still reads.
 fn snapshots(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<String>> {
     let (agent, ranges) = match scope {
-        PurgeScope::Event { .. } => return Ok(Vec::new()),
+        PurgeScope::Event { .. } | PurgeScope::File { .. } => return Ok(Vec::new()),
         PurgeScope::Seal { agent, .. } => (agent, &[][..]),
         PurgeScope::Session { agent, ranges, .. } => (agent, &ranges[..]),
     };
@@ -977,6 +996,16 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             }
             invalidate_bindings(tx, readers)?;
         }
+        PurgeScope::File {
+            bot,
+            path,
+            through,
+            readers,
+        } => {
+            let bot = bot.map(|id| id.to_string());
+            files::erase(tx, bot.as_deref(), path, *through)?;
+            invalidate_bindings(tx, readers)?;
+        }
     }
     super::attachments::forget(tx, manifest.scope.blobs())?;
     // Answers to commands are kept for a day, and some say what a Session is about.
@@ -1002,6 +1031,12 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
         // An archive has a record of its own.
         PurgeScope::Seal { .. } => Ok(()),
         PurgeScope::Session { agent, .. } => leave_trace(tx, agent, "session_purged"),
+        PurgeScope::File { bot: None, .. } => Ok(()),
+        PurgeScope::File {
+            bot: Some(bot),
+            path,
+            ..
+        } => leave_trace(tx, bot, &format!("file_erased {path}")),
     }
 }
 
@@ -1377,6 +1412,7 @@ impl StorePool {
             return Ok(true);
         }
         let home = self.path.parent().unwrap();
+        self.wipe_folder()?;
         let mut blocked = false;
         for (_, manifest) in &pending {
             for PurgedSeal {

@@ -242,6 +242,15 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         sei_store::FileStore::answer_rules(&store, id, take).await?;
         return Ok(json!({ "card_id": id, "changed": take }));
     }
+    if card.kind == "file" {
+        let store = match device(view) {
+            None => view.store.clone(),
+            Some(device) => asking(view, device, "bot.change_files").await?,
+        };
+        store.answer_saved(id, choice)?;
+        bot_files::look(&view.shared).await;
+        return Ok(json!({ "card_id": id, "did": choice }));
+    }
     if card.kind == "notes" {
         let store = match device(view) {
             None => view.store.clone(),
@@ -296,7 +305,7 @@ fn more(card: &FeedCard, choice: &str) -> Option<&'static str> {
     let hears = card.details["schedule"]["hears"][0].as_str();
     match choice {
         "deliver" => Some("work_item.deliver"),
-        _ if card.kind == "rules" => Some("bot.change_files"),
+        _ if matches!(card.kind.as_str(), "rules" | "file") => Some("bot.change_files"),
         _ if card.kind == "notes" => Some("bot.tidy_memory"),
         "holds" | "wrong" if card.kind == "doubt" => Some("result.judge"),
         "resume" if card.kind == "check" => Some("work_item.resume"),

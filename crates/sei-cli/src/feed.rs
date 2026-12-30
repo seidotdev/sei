@@ -198,7 +198,7 @@ fn quote(text: &str) {
 }
 
 /// The lines from the first that differs to the last, as they are and as they would be.
-fn differs(now: &str, wanted: &str) {
+pub fn differs(now: &str, wanted: &str) {
     let (now, wanted): (Vec<_>, Vec<_>) = (now.lines().collect(), wanted.lines().collect());
     let same =
         |pairs: &mut dyn Iterator<Item = (&&str, &&str)>| pairs.take_while(|(a, b)| a == b).count();
@@ -329,6 +329,17 @@ fn show(found: &Value) {
             let [now, wanted] =
                 ["now", "wanted"].map(|key| details[key].as_str().unwrap_or_default());
             differs(now, wanted);
+        }
+        if card["kind"] == "file" {
+            println!("    {}", text(details, "why"));
+            let gone = details["gone"].as_array().into_iter().flatten();
+            for path in gone.filter_map(serde_json::Value::as_str) {
+                println!("    - {}", line(path));
+            }
+            if details["gone"][0].is_null() {
+                println!("    {}", text(details, "file"));
+                println!("    sei bot files diff {}", text(details, "name"));
+            }
         }
         if details["again"] == true {
             println!("    Sei started it over by itself already, and it failed again.");

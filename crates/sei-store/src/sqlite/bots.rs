@@ -55,6 +55,14 @@ pub(super) const UNBOUND: (&str, &str) = (
     "the Bot in charge of this Task no longer works in its project",
 );
 
+/// The Task `w` is in the charge of a Bot whose SOUL.md is gone.
+pub(super) const ROLELESS: (&str, &str) = (
+    "EXISTS(SELECT 1 FROM bot_notes n WHERE n.bot_id=w.owner_agent_id AND n.kind='specialty')
+       AND NOT EXISTS(SELECT 1 FROM bot_notes n WHERE n.bot_id=w.owner_agent_id AND n.kind='specialty' AND n.until_version IS NULL)",
+    "the Bot in charge of this Task has no SOUL.md any more, so nothing says what it is for; \
+     write or restore it with `sei bot files`",
+);
+
 pub(super) fn allows(db: &Connection, bot: &str, project: &str) -> Result<bool> {
     Ok(db.query_row(
         &format!(

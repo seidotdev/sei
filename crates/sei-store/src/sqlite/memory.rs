@@ -2,8 +2,8 @@
 //! change makes a new version, and the rows of the ones before stay. Only an erasure removes them,
 //! and then from every version.
 use super::{
-    Result, StoreError, StorePool, bots, feed, handoff, limits, pool::Accounts, project::NOW,
-    session,
+    Result, StoreError, StorePool, bots, feed, folder, handoff, limits, pool::Accounts,
+    project::NOW, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -15,6 +15,7 @@ use sei_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 
 const CHANGE: &str = "bot.memory";
 const FULL: &str = "there is no room for more notes; have them tidied up with `sei bot memory tidy`, \
@@ -259,6 +260,321 @@ fn change(
     has_room(tx, bot)?;
     session::receipt(tx, &caller, key, CHANGE, &digest, &id)?;
     at(tx, bot, None)
+}
+
+/// What comes before the notes of one project in the file of notes.
+const ONLY: &str = "## Only for the project ";
+/// Two notes with this part of their words in common can be one that was changed, in percent.
+const KIN: usize = 40;
+
+/// The projects as the file of notes names them. The ID is only there if the name does not do.
+fn headings(db: &Connection) -> Result<Vec<(ProjectId, String)>> {
+    let mut query = db.prepare_cached(
+        "SELECT id,title,(SELECT count(*) FROM projects o WHERE o.title=p.title) FROM projects p",
+    )?;
+    let rows = query.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut all = Vec::new();
+    for row in rows {
+        let (id, title, same) = row?;
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let heading = match same {
+            1 => format!("{ONLY}{title}"),
+            _ => format!("{ONLY}{title} ({id})"),
+        };
+        all.push((id.parse().map_err(|_| StoreError::Reconcile)?, heading));
+    }
+    Ok(all)
+}
+
+/// The notes of a topic, or those of none, as a file: first those for all, then those of a project.
+pub(super) fn listing(db: &Connection, notes: &[Note], topic: Option<&str>) -> Result<String> {
+    let mut of: BTreeMap<Option<ProjectId>, String> = BTreeMap::new();
+    for note in notes.iter().filter(|note| note.topic.as_deref() == topic) {
+        let text = format!("- {}\n", note.text.replace('\n', "\n  "));
+        of.entry(note.project_id).or_default().push_str(&text);
+    }
+    let mut all = of.remove(&None).unwrap_or_default();
+    let headings: HashMap<_, _> = match of.is_empty() {
+        true => HashMap::new(),
+        false => headings(db)?.into_iter().collect(),
+    };
+    for (project, notes) in of {
+        let heading = project.and_then(|id| headings.get(&id));
+        let heading = heading.ok_or(StoreError::Reconcile)?;
+        let before = if all.is_empty() { "" } else { "\n" };
+        all.push_str(&format!("{before}{heading}\n\n{notes}"));
+    }
+    Ok(all)
+}
+
+/// A note in the file, and the project that it is only for. That one has no such name: `Err`.
+type Said = (std::result::Result<Option<ProjectId>, String>, String);
+
+/// The notes that a text has, or why it is no list of notes.
+pub(super) fn listed(
+    db: &Connection,
+    text: &str,
+) -> Result<std::result::Result<Vec<Said>, String>> {
+    let headings = headings(db)?;
+    let mut of = Ok(None);
+    let mut all: Vec<Said> = Vec::new();
+    let mut open = false;
+    for line in text.lines().map(str::trim_end) {
+        let more = (line.strip_prefix("  ").or_else(|| line.strip_prefix('\t')))
+            .or_else(|| line.strip_prefix(' '));
+        let new = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
+        match (all.last_mut().filter(|_| open), more, new) {
+            (Some((_, note)), Some(more), _) => {
+                note.push('\n');
+                note.push_str(more);
+            }
+            (Some((_, note)), None, None) if line.is_empty() => note.push('\n'),
+            (_, None, Some(new)) => {
+                all.push((of.clone(), new.trim_start().to_owned()));
+                open = true;
+            }
+            _ if line.is_empty() || line == "-" => open = false,
+            _ if line.starts_with(ONLY) => {
+                let known = headings.iter().find(|(_, heading)| heading == line);
+                of = match known {
+                    Some((project, _)) => Ok(Some(*project)),
+                    None => Err(line[ONLY.len()..].to_owned()),
+                };
+                open = false;
+            }
+            _ => {
+                return Ok(Err(format!(
+                    "Sei keeps notes as a list, so each begins with `- ` and goes on indented; \
+                     this line does not: {}",
+                    line.chars().take(60).collect::<String>()
+                )));
+            }
+        }
+    }
+    for (_, note) in &mut all {
+        note.truncate(note.trim_end().len());
+    }
+    all.retain(|(_, note)| !note.is_empty());
+    Ok(Ok(all))
+}
+
+/// Without what editors take away at the ends of lines.
+pub(super) fn plain(text: &str) -> String {
+    let lines: Vec<&str> = text.trim().lines().map(str::trim_end).collect();
+    lines.join("\n")
+}
+
+/// Whether the text has just these notes, however they are ordered. A project may be called
+/// something else by now.
+pub(super) fn unchanged(
+    db: &Connection,
+    topic: Option<&str>,
+    notes: &[Note],
+    text: &str,
+) -> Result<bool> {
+    let Ok(said) = listed(db, text)? else {
+        return Ok(false);
+    };
+    let mut left: Vec<(Option<ProjectId>, String)> = (notes.iter())
+        .filter(|note| note.topic.as_deref() == topic)
+        .map(|note| (note.project_id, plain(&note.text)))
+        .collect();
+    for (of, text) in said {
+        let same = |(project, known): &(Option<ProjectId>, String)| {
+            *known == text
+                && match &of {
+                    Ok(of) => of == project,
+                    Err(_) => project.is_some(),
+                }
+        };
+        let Some(at) = left.iter().position(same) else {
+            return Ok(false);
+        };
+        left.swap_remove(at);
+    }
+    Ok(left.is_empty())
+}
+
+/// Take over what the owner made of the `base` notes in the file. One that says the same is still
+/// that one, whoever wrote it. Returns why not, if it cannot be told which ones were meant; `forced`
+/// is somebody who saw that.
+pub(super) fn edited(
+    tx: &Transaction<'_>,
+    bot: &str,
+    topic: Option<&str>,
+    base: &[Note],
+    text: &str,
+    forced: bool,
+    source: &Value,
+) -> Result<Option<&'static str>> {
+    if topic.is_some_and(|topic| !memory::topic_ok(topic)) {
+        return Err(StoreError::CannotRun(
+            "a topic is a few small letters, digits and hyphens, such as memory/releases.md",
+        ));
+    }
+    let mut said = Vec::new();
+    for (of, text) in listed(tx, text)?.map_err(StoreError::Refused)? {
+        let of = of.map_err(|name| {
+            StoreError::Refused(format!("there is no project with the name {name}"))
+        })?;
+        said.push((of, text));
+    }
+    let base: Vec<&Note> = (base.iter())
+        .filter(|note| note.topic.as_deref() == topic)
+        .collect();
+    let mut is: Vec<Option<usize>> = vec![None; said.len()];
+    for (at, note) in base.iter().enumerate() {
+        let plain = plain(&note.text);
+        let same = |n: &usize| is[*n].is_none() && said[*n] == (note.project_id, plain.clone());
+        if let Some(n) = (0..said.len()).find(same) {
+            is[n] = Some(at);
+        }
+    }
+    // What stands alone between the same two is the same note with other words.
+    let around = |all: &[Option<usize>], n: usize| {
+        let before = all[..n].iter().rev().find_map(|one| *one);
+        (before, all[n + 1..].iter().find_map(|one| *one))
+    };
+    let kept: Vec<Option<usize>> = (0..base.len())
+        .map(|at| is.contains(&Some(at)).then_some(at))
+        .collect();
+    let mut gone: Vec<usize> = (0..base.len()).filter(|at| kept[*at].is_none()).collect();
+    let mut new: Vec<usize> = (0..said.len()).filter(|n| is[*n].is_none()).collect();
+    let mut other = Vec::new();
+    for &at in &gone {
+        let place = around(&kept, at);
+        let here = |n: &&usize| around(&is, **n) == place;
+        let alone = gone.iter().filter(|o| around(&kept, **o) == place).count() == 1;
+        let found: Vec<usize> = new.iter().filter(here).copied().collect();
+        if let ([n], true) = (&found[..], alone)
+            && said[*n].0 == base[at].project_id
+        {
+            other.push((at, *n));
+        }
+    }
+    gone.retain(|at| !other.iter().any(|(old, _)| old == at));
+    new.retain(|n| !other.iter().any(|(_, now)| now == n));
+    for &at in &gone {
+        for &n in &new {
+            let (old, (project, text)) = (base[at], &said[n]);
+            let moved = old.project_id.is_some() && old.project_id != *project;
+            if moved && plain(&old.text) == *text {
+                return Err(StoreError::CannotRun(
+                    "a note that is only for one project cannot become one for others; write it anew \
+                     there in your own words",
+                ));
+            }
+            if !forced && memory::in_common(&old.text, text) >= KIN {
+                return Ok(Some("unclear"));
+            }
+        }
+    }
+    let live = at(tx, bot, None)?.notes;
+    let is_live = |note: &Note| live.iter().any(|one| one.id == note.id);
+    if other.iter().any(|(old, _)| !is_live(base[*old])) {
+        return Ok(Some("both"));
+    }
+    gone.retain(|at| is_live(base[*at]));
+    new.retain(|n| {
+        let (project, text) = &said[*n];
+        !(live.iter()).any(|one| {
+            one.topic.as_deref() == topic && one.project_id == *project && plain(&one.text) == *text
+        })
+    });
+    if other.is_empty() && gone.is_empty() && new.is_empty() {
+        return Ok(None);
+    }
+    let version = next(tx, bot)?;
+    for at in gone {
+        end(tx, base[at].id, version, "forgotten")?;
+    }
+    for (old, n) in &other {
+        end(tx, base[*old].id, version, "corrected")?;
+        let new = New {
+            kind: "note",
+            text: cleaned(&said[*n].1)?,
+            topic,
+            author: "owner",
+            source: &base[*old].source,
+            project: base[*old].project_id,
+        };
+        add(tx, bot, version, &new)?;
+    }
+    for n in new {
+        let (project, text) = &said[n];
+        known_project(tx, bot, *project)?;
+        let new = New {
+            kind: "note",
+            text: cleaned(text)?,
+            topic,
+            author: "owner",
+            source,
+            project: *project,
+        };
+        add(tx, bot, version, &new)?;
+    }
+    has_room(tx, bot)?;
+    Ok(None)
+}
+
+/// The Bot has none of these notes any more. Going back to a version brings them back.
+pub(super) fn forget_topic(tx: &Transaction<'_>, bot: &str, topic: Option<&str>) -> Result<()> {
+    let version = next(tx, bot)?;
+    tx.execute(
+        &format!(
+            "UPDATE bot_notes SET until_version=?,ended_why='forgotten',ended_at={NOW}
+             WHERE bot_id=? AND kind='note' AND topic IS ? AND until_version IS NULL"
+        ),
+        (version, bot, topic),
+    )?;
+    Ok(())
+}
+
+/// Nobody says any more what the Bot is for.
+pub(super) fn no_specialty(tx: &Transaction<'_>, bot: &str) -> Result<()> {
+    let version = next(tx, bot)?;
+    tx.execute(
+        &format!(
+            "UPDATE bot_notes SET until_version=?,ended_why='forgotten',ended_at={NOW}
+             WHERE bot_id=? AND kind='specialty' AND until_version IS NULL"
+        ),
+        (version, bot),
+    )?;
+    Ok(())
+}
+
+/// Nothing stays of what these files said up to this version. A note that was moved to another one
+/// belongs to that.
+pub(super) fn erase(tx: &Transaction<'_>, bot: &str, path: &str, through: i64) -> Result<()> {
+    if path == sei_types::files::SOUL {
+        // The empty rows say that there was one, so that nobody takes the Bot for one without a role.
+        tx.execute(
+            &format!(
+                "UPDATE bot_notes SET text='',source_json='{{}}',until_version=coalesce(until_version,?3+1),
+                   ended_why=coalesce(ended_why,'erased'),ended_at=coalesce(ended_at,{NOW})
+                 WHERE bot_id=?1 AND ?2 IS NOT NULL AND kind='specialty' AND from_version<=?3"
+            ),
+            (bot, path, through),
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM bot_notes WHERE bot_id=?1 AND kind='note' AND from_version<=?3 AND text IN (
+               SELECT text FROM bot_notes WHERE bot_id=?1 AND kind='note' AND from_version<=?3 AND ended_why IS NOT 'moved'
+                 AND CASE ?2 WHEN 'MEMORY.md' THEN topic IS NULL ELSE 'memory/'||topic||'.md'=?2 END)",
+            (bot, path, through),
+        )?;
+    }
+    tx.execute(
+        "UPDATE agents SET notes_version=max(notes_version,?2+1) WHERE id=?1",
+        (bot, through),
+    )?;
+    Ok(())
 }
 
 /// Say what the Bot is for from now on.
@@ -820,12 +1136,19 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
 
 /// Nothing stays of what came of this turn, or of a Session that such a turn read.
 pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> Result<()> {
-    tx.execute(
-        "DELETE FROM bot_notes WHERE kind='note' AND (source_json->>'$.turn'=?2 OR (?2 IS NULL AND bot_id=?1 AND author='bot')
+    let of = "kind='note' AND (source_json->>'$.turn'=?2 OR (?2 IS NULL AND bot_id=?1 AND author='bot')
            OR EXISTS(SELECT 1 FROM json_each(source_json,'$.tasks') t WHERE t.value IN (
-                SELECT id FROM work_items WHERE bound_agent_id=?1 UNION SELECT task_id FROM runs WHERE agent_id=?1)))",
-        (agent, turn),
-    )?;
+                SELECT id FROM work_items WHERE bound_agent_id=?1 UNION SELECT task_id FROM runs WHERE agent_id=?1)))";
+    let files: Vec<(String, String)> = tx
+        .prepare_cached(&format!(
+            "SELECT DISTINCT bot_id,coalesce('memory/'||topic||'.md','MEMORY.md') FROM bot_notes WHERE {of}"
+        ))?
+        .query_map((agent, turn), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (bot, path) in &files {
+        folder::purged(tx, Some(bot), path)?;
+    }
+    tx.execute(&format!("DELETE FROM bot_notes WHERE {of}"), (agent, turn))?;
     super::files::forget(tx, agent, turn)
 }
 

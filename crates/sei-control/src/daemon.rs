@@ -199,6 +199,8 @@ struct Shared {
     closing: tokio::sync::watch::Sender<bool>,
     /// Told of each emergency stop. Which work it holds is in the store.
     stops: tokio::sync::watch::Sender<()>,
+    /// What the last look at the folder with the files of Bots found.
+    folder: tokio::sync::Mutex<bot_files::Last>,
     /// The file this daemon's endpoint is, and a new listener when that had to be put back.
     endpoint: Mutex<(u64, u64)>,
     relisten: Mutex<Option<sei_os::net::UnixListener>>,
@@ -501,7 +503,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "worker.drain"
         | "worker.list"
         | "worker.remove" => (SystemControl, About::Space),
-        "agent.purge" | "diary.erase_event" => (HistoryPurge, About::Space),
+        "agent.purge" | "bot.erase_file" | "diary.erase_event" => (HistoryPurge, About::Space),
         _ => return None,
     })
 }
@@ -1031,6 +1033,7 @@ pub async fn run(
         brake: Default::default(),
         closing: Default::default(),
         stops: Default::default(),
+        folder: Default::default(),
         endpoint: Mutex::new(endpoint),
         relisten: Mutex::default(),
         generation,
@@ -1122,6 +1125,7 @@ pub async fn run(
     tokio::pin!(grace);
     let sweeping = tokio::spawn(sweep(shared.clone()));
     let braking = tokio::spawn(brake(shared.clone(), floor));
+    let looking = tokio::spawn(bot_files::watch(shared.clone()));
     let observing = tokio::spawn(observe::run(shared.clone()));
     let telling = tokio::spawn(push::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
@@ -1172,6 +1176,7 @@ pub async fn run(
     // store closes. A turn left to the successor is only let go of, between two of its requests.
     sweeping.abort();
     braking.abort();
+    looking.abort();
     observing.abort();
     telling.abort();
     waking.abort();
@@ -3340,7 +3345,9 @@ async fn handle(
         "channel.cancel" => channels::cancel(shared, params).await,
         "gate.list" => tasks::gates(shared, params).await,
         "gate.resolve" => tasks::answer(shared, params, key).await,
-        "diary.erase_event" | "agent.purge" => purge::ask(shared, method, params).await,
+        "diary.erase_event" | "agent.purge" | "bot.erase_file" => {
+            purge::ask(shared, method, params).await
+        }
         "project.register" => {
             let path = params["path"]
                 .as_str()
@@ -4827,6 +4834,7 @@ mod tests {
             ("plugin.allow", Permission::PluginManage),
             ("tools.add", Permission::SystemControl),
             ("agent.purge", Permission::HistoryPurge),
+            ("bot.erase_file", Permission::HistoryPurge),
             ("device.pair_create", Permission::AccessDelegate),
             ("surface.open", Permission::TerminalWrite),
         ] {

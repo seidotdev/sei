@@ -223,6 +223,19 @@ pub struct FileView {
     pub read_by: Vec<String>,
 }
 
+/// The folder in which the owner edits the files with any editor.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct FolderView {
+    /// None: there is no such folder.
+    pub path: Option<String>,
+    /// Folders that did not belong to this state of the Space. Sei does not read them.
+    pub aside: Vec<String>,
+    /// So many files there wait for an answer of the owner.
+    pub waits: usize,
+    /// What Sei cannot read as a file of a Bot.
+    pub odd: Vec<LeftOut>,
+}
+
 /// All files of one Bot, or the shared ones.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Files {

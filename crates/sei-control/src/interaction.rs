@@ -407,6 +407,7 @@ const COMMANDS: &[&str] = &[
     "bot.change_files",
     "bot.change_memory",
     "bot.create",
+    "bot.erase_file",
     "bot.reset_context",
     "bot.tidy_memory",
     "channel.cancel",

@@ -385,7 +385,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
     let (wrong, fallen) = (inputs::wrong("w"), inputs::fallen("w"));
-    let all: [(Check, &str, &'static str); 25] = [
+    let all: [(Check, &str, &'static str); 26] = [
         (
             Start,
             "w.kind<>'task'",
@@ -424,6 +424,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         (Act, bots::PAUSED.0, bots::PAUSED.1),
         (Act, feed::HELD.0, feed::HELD.1),
         (Start, bots::UNBOUND.0, bots::UNBOUND.1),
+        (Start, bots::ROLELESS.0, bots::ROLELESS.1),
         (Act, origins::GONE.0, origins::GONE.1),
         (Act, &not_ready, "the Task is not ready"),
         (Start, handed::TOO_EARLY.0, handed::TOO_EARLY.1),

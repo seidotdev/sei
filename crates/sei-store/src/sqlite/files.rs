@@ -1,6 +1,6 @@
 //! The Markdown files of Bots: every version of them, who may read a shared one, and what a Bot
 //! would like its owner to change.
-use super::{Result, StoreError, StorePool, bots, feed, memory, project::NOW, session};
+use super::{Result, StoreError, StorePool, bots, feed, folder, memory, project::NOW, session};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     files::{
@@ -8,7 +8,6 @@ use sei_types::{
         SHARED, SOUL, TOPICS,
     },
     id::{AgentId, PhysicalSessionId},
-    memory::Memory,
     sanitize::canonical_content_sha256,
     schema::BotRole,
     store::{FeedCard, FileStore, StoreCaller, StoreResult},
@@ -17,7 +16,7 @@ use serde_json::{Value, json};
 
 const CHANGE: &str = "bot.files";
 const NONE: StoreError = StoreError::CannotRun("there is no such file");
-const CHANGED: StoreError =
+pub(super) const CHANGED: StoreError =
     StoreError::CannotRun("it was changed since you looked at it; look at it again");
 
 /// Whose file it is, if it is there to have.
@@ -35,14 +34,11 @@ fn owner<'a>(db: &Connection, bot: Option<&'a str>, path: &str) -> Result<Option
     }
 }
 
-/// Notes as a file, for reading.
-fn notes(memory: &Memory, topic: Option<&str>) -> String {
-    let notes = memory.notes.iter();
-    let notes = notes.filter(|note| note.topic.as_deref() == topic);
-    notes
-        .map(|note| format!("- {}\n", note.text.replace('\n', "\n  ")))
-        .collect()
-}
+/// Every version of SOUL.md. It is gone from the one on in which nothing followed another.
+const SOULS: &str = "WITH souls AS (
+    SELECT from_version AS version,nullif(text,'') AS text,made_at,source_json FROM bot_notes WHERE bot_id=?1 AND ?2 IS NOT NULL AND kind='specialty'
+    UNION ALL SELECT until_version,NULL,ended_at,'{}' FROM bot_notes n WHERE bot_id=?1 AND kind='specialty' AND until_version IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM bot_notes m WHERE m.bot_id=n.bot_id AND m.kind='specialty' AND m.from_version=n.until_version))";
 
 fn missing(path: &str) -> BotFile {
     BotFile {
@@ -55,13 +51,18 @@ fn missing(path: &str) -> BotFile {
 }
 
 /// The file as it is now, or as it was in a version. Without any there is version 0.
-fn at(db: &Connection, bot: Option<&str>, path: &str, version: Option<i64>) -> Result<BotFile> {
+pub(super) fn at(
+    db: &Connection,
+    bot: Option<&str>,
+    path: &str,
+    version: Option<i64>,
+) -> Result<BotFile> {
     if path == MEMORY || path.starts_with(TOPICS) {
         let memory = memory::at(db, bot.unwrap_or_default(), version)?;
         let topic = path
             .strip_prefix(TOPICS)
             .and_then(|p| p.strip_suffix(".md"));
-        let text = notes(&memory, topic);
+        let text = memory::listing(db, &memory.notes, topic)?;
         return Ok(BotFile {
             version: memory.version,
             text: Some(text).filter(|text| topic.is_none() || !text.is_empty()),
@@ -69,10 +70,9 @@ fn at(db: &Connection, bot: Option<&str>, path: &str, version: Option<i64>) -> R
         });
     }
     let sql = match path {
-        SOUL => {
-            "SELECT from_version,text,made_at,source_json FROM bot_notes
-             WHERE bot_id=?1 AND ?2 IS NOT NULL AND kind='specialty' AND (?3 IS NULL OR from_version=?3) ORDER BY from_version DESC LIMIT 1"
-        }
+        SOUL => &format!(
+            "{SOULS} SELECT version,text,made_at,source_json FROM souls WHERE ?3 IS NULL OR version=?3 ORDER BY version DESC LIMIT 1"
+        ),
         _ => {
             "SELECT version,text,made_at,source_json FROM bot_files
              WHERE coalesce(bot_id,'')=coalesce(?1,'') AND path=?2 AND (?3 IS NULL OR version=?3) ORDER BY version DESC LIMIT 1"
@@ -165,7 +165,7 @@ fn rules(db: &Connection, bot: &str) -> Result<Rules> {
 }
 
 /// The newest version of each file that is not deleted.
-fn newest(db: &Connection, bot: Option<&str>) -> Result<Vec<(String, i64, String)>> {
+pub(super) fn newest(db: &Connection, bot: Option<&str>) -> Result<Vec<(String, i64, String)>> {
     let mut query = db.prepare_cached(
         "SELECT path,version,text FROM bot_files f WHERE coalesce(bot_id,'')=coalesce(?,'') AND text IS NOT NULL
            AND version=(SELECT max(version) FROM bot_files n WHERE coalesce(n.bot_id,'')=coalesce(f.bot_id,'') AND n.path=f.path)
@@ -215,9 +215,10 @@ fn list(db: &Connection, bot: Option<&str>) -> Result<Files> {
             &soul.text.unwrap_or_default(),
         ));
     }
-    all.push(view(MEMORY.into(), memory.version, &notes(&memory, None)));
+    let text = memory::listing(db, &memory.notes, None)?;
+    all.push(view(MEMORY.into(), memory.version, &text));
     for topic in memory.topics().keys() {
-        let text = notes(&memory, Some(topic));
+        let text = memory::listing(db, &memory.notes, Some(topic))?;
         all.push(view(format!("{TOPICS}{topic}.md"), memory.version, &text));
     }
     let mut query =
@@ -240,7 +241,7 @@ fn list(db: &Connection, bot: Option<&str>) -> Result<Files> {
     })
 }
 
-fn write(
+pub(super) fn write(
     tx: &Transaction<'_>,
     bot: Option<&str>,
     path: &str,
@@ -264,9 +265,9 @@ fn write(
                 "what this Bot is for is fixed; say in AGENTS.md how it works",
             ));
         }
-        let text = text.ok_or(StoreError::CannotRun(
-            "a Bot needs to know what it is for; write something else",
-        ))?;
+        let Some(text) = text else {
+            return memory::no_specialty(tx, bot);
+        };
         if text.len() > bots::TEXT {
             return Err(StoreError::CannotRun("that is too long for SOUL.md"));
         }
@@ -334,8 +335,16 @@ fn change(
     };
     match change {
         FileChange::Write { text, base } => {
-            looked_at(*base)?;
-            write(tx, whose, path, Some(text), &json!({}))?;
+            // Changes in other places of the file fit together.
+            let text = match (looked_at(*base), &now.text) {
+                (Ok(()), _) => text.clone(),
+                (Err(_), Some(newest)) if *base > 0 => at(tx, whose, path, Some(*base))?
+                    .text
+                    .and_then(|then| diffy::merge(&then, newest, text).ok())
+                    .ok_or(CHANGED)?,
+                (changed, _) => return changed.and(Err(CHANGED)),
+            };
+            write(tx, whose, path, Some(&text), &json!({}))?;
         }
         FileChange::Delete { base } => {
             looked_at(*base)?;
@@ -490,6 +499,85 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     Ok(cards)
 }
 
+/// Whoever may read the file now, and the newest version of it. What was in it in any version goes.
+pub(super) fn all_of(
+    db: &Connection,
+    bot: Option<AgentId>,
+    path: &str,
+) -> Result<(i64, u64, Vec<AgentId>)> {
+    let id = bot.map(|id| id.to_string());
+    let whose = owner(db, id.as_deref(), path)?;
+    let (through, there): (Option<i64>, i64) = if of_notes(path) || path == SOUL {
+        let bot = whose.unwrap_or_default();
+        let sql = "SELECT count(*) FROM bot_notes WHERE bot_id=?1 AND text<>'' AND CASE ?2 WHEN 'SOUL.md' THEN kind='specialty'
+             WHEN 'MEMORY.md' THEN kind='note' AND topic IS NULL ELSE kind='note' AND 'memory/'||topic||'.md'=?2 END";
+        let there = db.query_row(sql, (bot, path), |r| r.get(0))?;
+        (Some(memory::version(db, bot)?), there)
+    } else {
+        let sql = "SELECT max(version),count(text) FROM bot_files WHERE coalesce(bot_id,'')=coalesce(?1,'') AND path=?2";
+        db.query_row(sql, (whose, path), |r| Ok((r.get(0)?, r.get(1)?)))?
+    };
+    let through = through.filter(|_| there > 0).ok_or(NONE)?;
+    let readers = match bot {
+        Some(bot) => vec![bot],
+        // shortcut: not the Bots that could read it once and no longer can; record every reader if
+        // somebody needs their harnesses' records found too.
+        None => {
+            let mut query =
+                db.prepare_cached("SELECT bot_id FROM bot_file_shares WHERE path=? ORDER BY 1")?;
+            let rows = query.query_map([path], |r| r.get::<_, String>(0))?;
+            let mut readers = Vec::new();
+            for id in rows {
+                readers.push(id?.parse().map_err(|_| StoreError::Reconcile)?);
+            }
+            readers
+        }
+    };
+    Ok((through, there.unsigned_abs(), readers))
+}
+
+fn of_notes(path: &str) -> bool {
+    path == MEMORY || path.starts_with(TOPICS)
+}
+
+/// Nothing stays of the file up to this version, but that there were so many.
+pub(super) fn erase(
+    tx: &Transaction<'_>,
+    bot: Option<&str>,
+    path: &str,
+    through: i64,
+) -> Result<()> {
+    if of_notes(path) || path == SOUL {
+        let bot = bot.ok_or(StoreError::Reconcile)?;
+        memory::erase(tx, bot, path, through)?;
+    } else {
+        tx.execute(
+            "UPDATE bot_files SET text=NULL,source_json='{}' WHERE coalesce(bot_id,'')=coalesce(?,'') AND path=? AND version<=?",
+            (bot, path, through),
+        )?;
+        // Whoever looked at the last one cannot write over it any more.
+        tx.execute(
+            &format!(
+                "INSERT INTO bot_files(bot_id,path,version,text,source_json,made_at) SELECT ?1,?2,?3+1,NULL,'{{}}',{NOW}
+                 WHERE NOT EXISTS(SELECT 1 FROM bot_files WHERE coalesce(bot_id,'')=coalesce(?1,'') AND path=?2 AND version>?3)
+                   AND (?1 IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=?1))"
+            ),
+            (bot, path, through),
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM bot_rule_wishes WHERE bot_id=? AND path=?",
+        (bot, path),
+    )?;
+    // Each answer has the file as it was then.
+    tx.execute(
+        "UPDATE rpc_idempotency_receipts SET response_json=NULL
+         WHERE kind='rpc' AND state='completed' AND method IN ('bot.change_files','bot.change_memory')",
+        [],
+    )?;
+    folder::purged(tx, bot, path)
+}
+
 /// Nothing stays of what a Bot suggested in this turn. What its owner took over is the owner's.
 pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> Result<()> {
     tx.execute(
@@ -531,7 +619,7 @@ impl FileStore for StorePool {
                 ));
             }
             let sql = match path.as_str() {
-                SOUL => "SELECT from_version FROM bot_notes WHERE bot_id=?1 AND ?2 IS NOT NULL AND kind='specialty' ORDER BY 1",
+                SOUL => &format!("{SOULS} SELECT version FROM souls ORDER BY 1"),
                 _ => "SELECT version FROM bot_files WHERE coalesce(bot_id,'')=coalesce(?1,'') AND path=?2 ORDER BY 1",
             };
             let mut query = db.prepare_cached(sql)?;

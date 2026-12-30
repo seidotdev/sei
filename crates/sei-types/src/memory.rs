@@ -238,10 +238,16 @@ fn words(text: &str) -> HashSet<String> {
 
 /// Whether two notes say the same, going by their words.
 pub fn alike(one: &str, other: &str) -> bool {
+    in_common(one, other) >= SAME
+}
+
+/// What part of their words two texts have in common, in percent.
+pub fn in_common(one: &str, other: &str) -> usize {
     let (one, other) = (words(one), words(other));
     let both = one.intersection(&other).count();
-    let all = one.len() + other.len() - both;
-    all > 0 && both * 100 >= all * SAME
+    (both * 100)
+        .checked_div(one.len() + other.len() - both)
+        .unwrap_or(0)
 }
 
 /// What a model may wish for when it tidies up. None of them changes a word.

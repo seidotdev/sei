@@ -129,6 +129,21 @@ Files that several Bots use are named `shared/…` and belong to none. A Bot rea
 
 A file that you once took over with `sei bot memory import` stays what it is: Sei does not read it again.
 
+### Edit the files with your own editor
+
+`sei bot files folder` makes a folder with the files of all Bots and prints where it is. The files of a Bot are in `bots/<bot>/`, and those that Bots share are in `shared/`. Edit them with anything that saves plain Markdown.
+
+- **What you save counts by itself.** Sei looks every few seconds, and before each turn of a Bot. The Bot goes by the new text from its next turn on. What changes elsewhere, for example from a paired device, is put into the folder. `sei bot files history` lists every version, and you can go back to each one.
+- **Changes on both sides are put together** if they are in different places of a file. Otherwise your save stays in the folder, the text that counted before still counts, and a `file` card in `sei feed` asks which one you want. `sei bot files diff <bot>/<file>` shows the difference.
+- **An editor can still have an old text.** If you save one that lacks what Sei put there since, Sei asks first.
+- **Notes stay plain.** `MEMORY.md` is a list, and the notes for one project stand under a heading of their own. A note that you leave as it is keeps who wrote it. One that you change is yours from then on. Sei never makes a note of one project count for all.
+- **A file that you delete is deleted**, and you can restore it. An empty file does not count. If several are gone at once, Sei asks first. Without a `SOUL.md`, a Bot starts no new work.
+- **To stop, delete the whole folder.** The files stay in Sei. After you restore the Space from a backup, the folder from before is set aside and never read.
+
+**Sei cannot tell who saved a file.** Any program that runs under your account can change this folder, also an agent that works without a sandbox. An agent in a sandbox cannot reach it, and a paired device needs `automation.manage`. Whatever the files say, they allow nothing.
+
+`sei bot files erase <bot>/<file>` empties every version of a file for good, in [the same steps as every purge](security.md#purging). It also removes the file from the folder, with the copies that editors made beside it. An editor may still have the text open, so from then on Sei asks before it takes over anything new from this Bot's part of the folder, until you say that it need not.
+
 ## Memory & Task-Local Learnings
 
 - **Versioned Working Memory**: Each Bot's persona (`SOUL`) and working memory (`MEMORY`) are versioned, token-budgeted, and included in Space backups. Only the Space Owner (or an approved proposal) can modify a Bot's `SOUL`, while [tidying up at night](../cli/commands.md#what-a-bot-keeps) keeps notes short without dropping rules that the owner wrote.

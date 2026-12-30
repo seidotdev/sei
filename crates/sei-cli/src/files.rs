@@ -46,6 +46,27 @@ pub enum Files {
         #[arg(value_name = "BOT/FILE")]
         file: String,
     },
+    /// Make a folder in which you edit all these files with any editor. What you save there counts
+    /// by itself. Without a change, say where it is and what of it Sei did not take over.
+    Folder {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what is different: in the folder from what Sei has, or with `--at` now from a version.
+    Diff {
+        #[arg(value_name = "BOT/FILE")]
+        file: String,
+        #[arg(long = "at", value_name = "N")]
+        version: Option<i64>,
+    },
+    /// Permanently empty every version of a file. Without an option it only shows what would go,
+    /// and what it cannot reach.
+    Erase {
+        #[arg(value_name = "BOT/FILE")]
+        file: String,
+        #[command(flatten)]
+        step: crate::purge::Step,
+    },
     /// Let a Bot read a shared file: always the newest version, or with `--only` just one. A skill
     /// is always shared in one version.
     Share {
@@ -225,6 +246,62 @@ pub async fn run(home: &Path, action: Files) -> Done {
                 None,
             )
             .await
+        }
+        Files::Folder { json } => {
+            let mut found = get(home, json!({ "folder": true })).await?;
+            if found["path"].is_null() {
+                by_a_person().map_err(fail)?;
+                let made = json!({ "change": "folder" });
+                (call(home, "bot.change_files", made, Some(new_key())).await).map_err(fail)?;
+                found = get(home, json!({ "folder": true })).await?;
+            }
+            if json {
+                println!("{found}");
+                return Ok(());
+            }
+            println!("{}", text(&found, "path"));
+            eprintln!(
+                "What you save there counts from the next turn of the Bot on. Sei cannot tell who \
+                 saved a file: any program of your account can, also an agent that runs without a \
+                 sandbox. To stop, delete the whole folder; the files stay in Sei."
+            );
+            if found["waits"] != 0 {
+                println!("{} files wait for you: see `sei feed list`", found["waits"]);
+            }
+            for one in all(&found["odd"]) {
+                println!("not read: {}: {}", text(one, "path"), text(one, "why"));
+            }
+            for one in all(&found["aside"]).filter_map(Value::as_str) {
+                println!("not of this state of the Space, so not read: {}", line(one));
+            }
+            if found["failed"].is_string() {
+                println!("it could not be read: {}", text(&found, "failed"));
+            }
+            Ok(())
+        }
+        Files::Diff { file, version } => {
+            let params = named(home, &file).await?;
+            let mut other = params.clone();
+            match version {
+                Some(version) => other["version"] = json!(version),
+                None => other["saved"] = json!(true),
+            }
+            let now = get(home, params).await?;
+            let other = get(home, other).await?;
+            let [now, other] = [&now, &other].map(|of| of["text"].as_str());
+            if version.is_none() && other.is_none() {
+                return Err((1, format!("{} is not in the folder", line(&file))));
+            }
+            let [now, other] = [now, other].map(Option::unwrap_or_default);
+            match version {
+                Some(_) => crate::feed::differs(other, now),
+                None => crate::feed::differs(now, other),
+            }
+            Ok(())
+        }
+        Files::Erase { file, step } => {
+            let params = named(home, &file).await?;
+            crate::purge::run(home, "bot.erase_file", params, &file, step).await
         }
         Files::Delete { file } => change(home, &file, json!({ "change": "delete" }), None).await,
         Files::Share { file, bot, only } => {

@@ -318,6 +318,31 @@ fn sandbox_starts_nothing_that_would_need_what_is_outside() {
     assert!(home.join("demo/.git/HEAD").exists());
 }
 
+#[test]
+fn sandbox_does_not_reach_the_files_of_bots() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let at = sandbox(home, &project);
+    let made = sei(home, "hang", &["bot", "files", "folder"]);
+    let folder = PathBuf::from(text(&made.stdout).lines().next().unwrap());
+    let rules = folder.join("shared/style.md");
+    fs::create_dir_all(folder.join("shared")).unwrap();
+    fs::write(&rules, "Mine.\n").unwrap();
+    let try_it = format!("echo theirs > {}", rules.display());
+    let add = format!("echo theirs > {}", rules.with_file_name("new.md").display());
+    let (_, came) = inside(
+        home,
+        &at,
+        "claude",
+        &json!([sh(try_it), sh(add), sh("echo x > own.txt")]),
+    );
+    let came = &came["answers"];
+    assert_eq!(came[2]["status"], 0, "{came}");
+    assert!(came[0]["status"] != 0 && came[1]["status"] != 0, "{came}");
+    assert_eq!(fs::read_to_string(&rules).unwrap(), "Mine.\n");
+    assert!(!rules.with_file_name("new.md").exists());
+}
+
 /// What a device may prompt cannot reach further than the device itself.
 #[test]
 fn sandbox_lets_a_device_of_one_project_have_something_run_and_nothing_else_does() {

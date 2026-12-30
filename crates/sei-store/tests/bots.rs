@@ -13597,3 +13597,558 @@ mod routes {
         assert_eq!(wants(&s, bot, "later", None).granted, []);
     }
 }
+
+mod folder {
+    use super::*;
+    use sei_store::sqlite::Looked;
+    use std::{path::PathBuf, time::Duration};
+
+    const NOW: Duration = Duration::ZERO;
+
+    impl Space {
+        fn folder(&self) -> PathBuf {
+            self._dir.path().join("space/files")
+        }
+
+        /// An editor saves the file whole, some time ago.
+        fn saved(&self, path: &str, text: &str) {
+            let at = self.folder().join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            put_file(&at, text);
+            let file = std::fs::File::options().append(true).open(&at).unwrap();
+            let then = std::time::SystemTime::now() - Duration::from_secs(5);
+            file.set_modified(then).unwrap();
+        }
+
+        fn lies(&self, path: &str) -> Option<String> {
+            std::fs::read_to_string(self.folder().join(path)).ok()
+        }
+
+        fn looks_there(&self, gone_after: Duration) -> Looked {
+            let clean = |text: &str| text.replace("hunter2", "[hidden]");
+            let looked = self
+                .pool
+                .look_at_folder(&mut None, &clean, gone_after)
+                .unwrap();
+            looked.unwrap()
+        }
+
+        /// Until nothing changes any more.
+        fn syncs(&self) {
+            while self.looks_there(NOW).again {}
+            self.looks_there(NOW);
+        }
+
+        fn has(&self, bot: AgentId, path: &str) -> Option<String> {
+            block_on(self.pool.file(Some(bot), path, None))
+                .unwrap()
+                .text
+                .filter(|text| !text.is_empty())
+        }
+
+        fn waits(&self) -> Vec<FeedCard> {
+            let all = self.cards().into_iter();
+            all.filter(|card| card.kind == "file").collect()
+        }
+
+        /// The one card there is, and its answer.
+        #[track_caller]
+        fn answers(&self, starts: &str, choice: &str) {
+            let cards = self.waits();
+            assert_eq!(cards.len(), 1, "{cards:#?}");
+            let why = cards[0].details["why"].as_str().unwrap();
+            assert!(why.starts_with(starts), "{why}");
+            assert!(cards[0].options.iter().any(|option| option.id == choice));
+            self.pool.answer_saved(&cards[0].card_id, choice).unwrap();
+            self.syncs();
+        }
+
+        fn erases_file(&self, bot: AgentId, path: &str) {
+            let target = PurgeTarget::File {
+                bot: Some(bot),
+                path: path.into(),
+            };
+            self.erases_of(&[bot], target).unwrap();
+            assert!(block_on(self.pool.collect_purges()).unwrap());
+        }
+
+        fn notes_of(&self, bot: AgentId) -> Vec<(String, String, bool)> {
+            let memory = block_on(self.pool.memory(bot, None)).unwrap();
+            let notes = memory.notes.into_iter();
+            notes
+                .map(|note| (note.text, note.author, note.project_id.is_some()))
+                .collect()
+        }
+    }
+
+    fn note(text: &str, author: &str, only: bool) -> (String, String, bool) {
+        (text.into(), author.into(), only)
+    }
+
+    const MINE: &str = "bots/tester/AGENTS.md";
+    const LINES: &str = "One\ntwo\nthree\nfour\nfive\n";
+
+    /// A Bot whose AGENTS.md lies in the folder.
+    fn started() -> (Space, AgentId) {
+        let s = space();
+        let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+        s.puts(Some(bot), "AGENTS.md", LINES).unwrap();
+        assert!(
+            s.pool
+                .look_at_folder(&mut None, &str::to_owned, NOW)
+                .unwrap()
+                .is_none()
+        );
+        s.pool.make_folder().unwrap();
+        s.syncs();
+        assert_eq!(s.lies(MINE).unwrap(), LINES);
+        (s, bot)
+    }
+
+    #[test]
+    fn what_an_editor_saves_counts_and_what_changes_here_lies_there() {
+        let (s, bot) = started();
+        let soul = "bots/tester/SOUL.md";
+        assert_eq!(s.lies(soul).unwrap(), "Keeps the tests honest.\n");
+        let shared = s.folder().join("shared/style.md");
+        s.saved("shared/style.md", "Tabs. The password is hunter2.\r\n");
+        s.saved(
+            MINE,
+            "\u{feff}One\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n",
+        );
+        s.saved("bots/tester/skills/release/SKILL.md", "Tag it.");
+        s.saved(soul, "Keeps the docs honest.");
+        // What editors leave beside a file is none.
+        for junk in [".AGENTS.md.swp", "AGENTS.md~", "4913.tmp", "#x.md#"] {
+            s.saved(&format!("bots/tester/{junk}"), "junk");
+        }
+        s.saved("bots/tester/picture.png", "no");
+        s.saved("bots/tester/empty.md", " \n");
+        let looked = s.looks_there(NOW);
+        let odd: Vec<_> = looked.odd.iter().map(|one| one.path.as_str()).collect();
+        assert_eq!(odd.len(), 2, "{odd:?}");
+        s.syncs();
+        assert_eq!(s.has(bot, "AGENTS.md").unwrap(), format!("{LINES}six\n"));
+        assert_eq!(s.has(bot, "skills/release/SKILL.md").unwrap(), "Tag it.");
+        assert_eq!(s.view(bot).specialty.unwrap(), "Keeps the docs honest.");
+        let style = block_on(s.pool.file(None, "shared/style.md", None)).unwrap();
+        assert_eq!(style.text.unwrap(), "Tabs. The password is [hidden].\n");
+        assert!(!std::fs::read_to_string(shared).unwrap().contains("hunter2"));
+        assert_eq!(block_on(s.pool.files(Some(bot))).unwrap().files.len(), 4);
+        assert!(s.waits().is_empty());
+
+        // One that was saved just now may not be whole.
+        let half = "One\n";
+        put_file(&s.folder().join(MINE), half);
+        assert!(s.looks_there(NOW).again);
+        assert_eq!(s.has(bot, "AGENTS.md").unwrap(), format!("{LINES}six\n"));
+        s.saved(MINE, half);
+        s.syncs();
+        assert_eq!(s.has(bot, "AGENTS.md").unwrap(), half);
+        // It says nothing new about itself, and every version is there.
+        let versions = || block_on(s.pool.file_history(Some(bot), "AGENTS.md")).unwrap();
+        assert_eq!(versions().len(), 3);
+        s.syncs();
+        s.does(
+            Some(bot),
+            "AGENTS.md",
+            FileChange::Restore {
+                version: 1,
+                base: 3,
+            },
+        )
+        .unwrap();
+        s.syncs();
+        assert_eq!(s.lies(MINE).unwrap(), LINES);
+        assert_eq!(versions().len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_leads_nowhere() {
+        let (s, bot) = started();
+        let out = s._dir.path().join("outside");
+        std::fs::create_dir(&out).unwrap();
+        put_file(&out.join("AGENTS.md"), "Outside");
+        let own = s.folder().join("bots/tester");
+        std::os::unix::fs::symlink(&out, own.join("more")).unwrap();
+        std::os::unix::fs::symlink(out.join("AGENTS.md"), own.join("x.md")).unwrap();
+        s.syncs();
+        assert_eq!(block_on(s.pool.files(Some(bot))).unwrap().files.len(), 3);
+        // Nor is anything put there through one.
+        std::fs::remove_dir_all(&own).unwrap();
+        std::os::unix::fs::symlink(&out, &own).unwrap();
+        s.looks_there(NOW);
+        assert_eq!(s.has(bot, "AGENTS.md").unwrap(), LINES);
+        let there = std::fs::read_to_string(out.join("AGENTS.md")).unwrap();
+        assert_eq!(there, "Outside");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn changes_on_both_sides_are_put_together_or_wait() {
+        let (s, bot) = started();
+        // A device changes the last line while the editor has the first.
+        s.puts(Some(bot), "AGENTS.md", "One\ntwo\nthree\nfour\nFIVE\n")
+            .unwrap();
+        s.saved(MINE, "ONE\ntwo\nthree\nfour\nfive\n");
+        s.syncs();
+        let both = "ONE\ntwo\nthree\nfour\nFIVE\n";
+        assert_eq!(s.has(bot, "AGENTS.md").unwrap(), both);
+        assert_eq!(s.lies(MINE).unwrap(), both);
+        // The editor never loaded that, and is saved once more: FIVE would be gone.
+        s.saved(MINE, "ONE!\ntwo\nthree\nfour\nfive\n");
+        s.syncs();
+        assert_eq!(s.has(bot, "AGENTS.md").unwrap(), both);
+        assert!(s.lies(MINE).unwrap().starts_with("ONE!"));
+        s.answers("Sei had put a newer version", "keep");
+        assert_eq!(s.lies(MINE).unwrap(), both);
+        // After it was loaded, all is as usual.
+        s.saved(MINE, "ONE\nand a half\ntwo\nthree\nfour\nFIVE\n");
+        s.syncs();
+        assert!(s.has(bot, "AGENTS.md").unwrap().contains("and a half"));
+
+        // The same line: nothing is lost, and the owner says which counts.
+        let base = block_on(s.pool.file(Some(bot), "AGENTS.md", None)).unwrap();
+        let text = "Here\nand a half\ntwo\nthree\nfour\nFIVE\n".to_owned();
+        let base = base.version;
+        s.does(Some(bot), "AGENTS.md", FileChange::Write { text, base })
+            .unwrap();
+        let there = "There\nand a half\ntwo\nthree\nfour\nFIVE\n";
+        s.saved(MINE, there);
+        s.syncs();
+        assert!(s.has(bot, "AGENTS.md").unwrap().starts_with("Here"));
+        assert_eq!(s.lies(MINE).unwrap(), there);
+        // An answer is only for what was looked at.
+        let seen = s.waits().remove(0).card_id;
+        s.saved(MINE, &there.replace("There", "There!"));
+        s.syncs();
+        let late = s.pool.answer_saved(&seen, "take").map_err(Into::into);
+        assert!(why(late).contains("changed since"));
+        s.answers("It was changed in Sei too", "take");
+        assert!(s.has(bot, "AGENTS.md").unwrap().starts_with("There!"));
+
+        // Two devices are put together too, but not over the same line.
+        let write = |text: &str, base| -> Answer<i64> {
+            let text = text.to_owned();
+            let done = s.does(Some(bot), "style.md", FileChange::Write { text, base })?;
+            Ok(done.version)
+        };
+        write("a\nb\nc\nd\n", 0).unwrap();
+        write("A\nb\nc\nd\n", 1).unwrap();
+        assert_eq!(write("a\nb\nc\nD\n", 1).unwrap(), 3);
+        assert_eq!(s.has(bot, "style.md").unwrap(), "A\nb\nc\nD\n");
+        assert!(why(write("x\nb\nc\nd\n", 1)).contains("changed since"));
+    }
+
+    #[test]
+    fn notes_keep_who_wrote_them_and_what_they_are_for() {
+        let (s, bot) = started();
+        let turn = s.turn(bot, "talk", true);
+        for (text, project) in [
+            ("The build takes nine minutes on the old runner", None),
+            ("Releases go out on Tuesday", None),
+            ("The schema is in db/schema.sql", Some(s.a)),
+        ] {
+            s.notes(&turn, text, project, None).unwrap();
+        }
+        s.end(&turn, Outcome::Succeeded);
+        s.syncs();
+        let memory = "bots/tester/MEMORY.md";
+        let all = "- The build takes nine minutes on the old runner\n- Releases go out on Tuesday\n\n\
+                   ## Only for the project alpha\n\n- The schema is in db/schema.sql\n";
+        assert_eq!(s.lies(memory).unwrap(), all);
+        // In another order they are the same notes.
+        let version = || block_on(s.pool.memory(bot, None)).unwrap().version;
+        let before = version();
+        s.saved(
+            memory,
+            &all.replace("- Releases go out on Tuesday\n", "")
+                .replace("- The build", "- Releases go out on Tuesday\n- The build"),
+        );
+        s.syncs();
+        assert_eq!(version(), before);
+        // One changed, one new. Those that say the same are still the Bot's.
+        s.saved(
+            memory,
+            "* The build takes four minutes on the new runner\n* Releases go out on Tuesday\n\n\
+             ## Only for the project alpha\n\n* The schema is in db/schema.sql\n* Ask before a\n  migration\n",
+        );
+        s.syncs();
+        let known = [
+            note("Releases go out on Tuesday", "bot", false),
+            note("The schema is in db/schema.sql", "bot", true),
+            note(
+                "The build takes four minutes on the new runner",
+                "owner",
+                false,
+            ),
+            note("Ask before a\nmigration", "owner", true),
+        ];
+        assert_eq!(s.notes_of(bot), known);
+        // The changed one still goes with the turn that it came of.
+        let sources: i64 = (s.db())
+            .query_row(
+                "SELECT count(*) FROM bot_notes WHERE until_version IS NULL AND source_json->>'$.turn' IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sources, 3);
+
+        // What is only for one project does not become a note for all.
+        let general = "- Releases go out on Tuesday\n- The build takes four minutes on the new runner\n\
+                       - The schema is in db/schema.sql\n- Ask before a\n  migration\n";
+        s.saved(memory, general);
+        s.syncs();
+        assert_eq!(s.notes_of(bot), known);
+        s.answers("a note that is only for one project", "keep");
+        // Two that were changed and moved: nobody can tell which is which.
+        s.saved(
+            memory,
+            "- The new runner takes three minutes for the build\n- Releases never go out on Friday\n\n\
+             ## Only for the project alpha\n\n- The schema is in db/schema.sql\n- Ask before a\n  migration\n",
+        );
+        s.syncs();
+        assert_eq!(s.notes_of(bot), known);
+        s.answers("Sei cannot tell which", "take");
+        assert_eq!(s.notes_of(bot).len(), 4);
+
+        // The Bot notes something while the editor has an older version.
+        let before = s.lies(memory).unwrap();
+        let turn = s.turn(bot, "more", true);
+        s.notes(&turn, "The staging host is called hopper", None, None)
+            .unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        s.saved(memory, &format!("- Be brief\n{before}"));
+        s.syncs();
+        let now = s.lies(memory).unwrap();
+        assert!(now.contains("Be brief") && now.contains("hopper"));
+        s.saved(memory, &format!("- Be very brief\n{before}"));
+        s.syncs();
+        assert!(s.lies(memory).unwrap().contains("very") && s.waits().len() == 1);
+        assert!(
+            s.notes_of(bot)
+                .iter()
+                .any(|(text, ..)| text.contains("hopper"))
+        );
+        s.answers("Sei had put a newer version", "keep");
+        s.saved(memory, &format!("{now}\nNo list\n"));
+        s.syncs();
+        s.answers("Sei keeps notes as a list", "keep");
+
+        // Without the file nothing of it is told, and going back brings it back.
+        s.saved(
+            "bots/tester/memory/hosts.md",
+            "- hopper is the staging host\n",
+        );
+        s.syncs();
+        let version = version();
+        std::fs::remove_file(s.folder().join(memory)).unwrap();
+        s.syncs();
+        assert_eq!(
+            s.notes_of(bot),
+            [note("hopper is the staging host", "owner", false)]
+        );
+        s.writes(bot, "back", MemoryChange::Restore { version })
+            .unwrap();
+        s.syncs();
+        assert_eq!(s.lies(memory).unwrap(), now);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_deleted_and_many_at_once_are_not() {
+        let (s, bot) = started();
+        for path in ["a.md", "b.md"] {
+            s.saved(&format!("bots/tester/{path}"), path);
+        }
+        s.syncs();
+        let own = s.folder().join("bots/tester");
+        std::fs::remove_file(own.join("a.md")).unwrap();
+        // Editors do that for a moment.
+        assert!(s.looks_there(Duration::from_secs(60)).again);
+        assert_eq!(s.has(bot, "a.md").unwrap(), "a.md");
+        s.syncs();
+        assert_eq!(s.has(bot, "a.md"), None);
+        let restore = FileChange::Restore {
+            version: 1,
+            base: 2,
+        };
+        s.does(Some(bot), "a.md", restore).unwrap();
+        s.syncs();
+        assert_eq!(s.lies("bots/tester/a.md").unwrap(), "a.md\n");
+
+        for path in ["a.md", "b.md", "AGENTS.md"] {
+            std::fs::remove_file(own.join(path)).unwrap();
+        }
+        s.syncs();
+        assert_eq!(s.has(bot, "AGENTS.md").unwrap(), LINES);
+        s.answers("They were taken away at once", "keep");
+        assert_eq!(s.lies(MINE).unwrap(), LINES);
+        std::fs::remove_dir_all(&own).unwrap();
+        s.syncs();
+        assert_eq!(s.lies(MINE).unwrap(), LINES);
+        assert!(s.waits().is_empty());
+
+        // Nothing says what it is for, so nothing new begins until something does.
+        let lead = |key: &str| {
+            let id = s.add(&task(&s, key));
+            let lead = "UPDATE work_items SET owner_agent_id=? WHERE id=?";
+            (s.db().execute(lead, [bot.to_string(), id.to_string()])).unwrap();
+            id
+        };
+        let first = lead("first");
+        std::fs::remove_file(own.join("SOUL.md")).unwrap();
+        s.syncs();
+        assert_eq!(s.view(bot).specialty, None);
+        assert!(why(s.run(first, "no")).contains("no SOUL.md"));
+        let soul = block_on(s.pool.file_history(Some(bot), "SOUL.md")).unwrap();
+        let gone: Vec<_> = soul.iter().map(|file| file.text.is_none()).collect();
+        assert_eq!(gone, [false, true]);
+        let restore = FileChange::Restore {
+            version: soul[0].version,
+            base: soul[1].version,
+        };
+        s.does(Some(bot), "SOUL.md", restore).unwrap();
+        s.run(first, "yes").unwrap();
+    }
+
+    #[test]
+    fn what_was_erased_does_not_come_back_from_the_folder() {
+        let (s, bot) = started();
+        let own = s.folder().join("bots/tester");
+        s.saved("bots/tester/style.md", "Say the secret word.\nBe brief.\n");
+        s.syncs();
+        let old = s._dir.path().join("old");
+        sei_os::fs::home(&old).unwrap();
+        s.pool.backup(&old.join("sei.db")).unwrap();
+        for left in ["style (conflicted copy).md", ".style.md.swp", "style.md~"] {
+            put_file(&own.join(left), "Say the secret word.");
+        }
+        let turn = s.turn(bot, "wish", true);
+        block_on((s.pool).suggest_rules(turn.physical_session_id, "AGENTS.md", "x", "y")).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        s.erases_file(bot, "style.md");
+        let there = || {
+            let mut all: Vec<_> = (std::fs::read_dir(&own).unwrap())
+                .map(|one| one.unwrap().file_name().into_string().unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(there(), ["AGENTS.md", "SOUL.md"]);
+        let held = |s: &Space, what: &str| {
+            let db = s.db();
+            let mut all: Vec<String> = Vec::new();
+            for table in ["bot_files", "bot_notes", "bot_folder", "bot_rule_wishes"] {
+                let mut query = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+                let n = query.column_count();
+                let rows = query
+                    .query_map([], |r| {
+                        Ok((0..n)
+                            .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                            .collect::<String>())
+                    })
+                    .unwrap();
+                all.extend(rows.map(Result::unwrap));
+            }
+            all.iter().any(|row| {
+                row.contains(what) || row.contains(&format!("{:?}", what.as_bytes())[1..20])
+            })
+        };
+        assert!(!held(&s, "secret word"));
+        s.syncs();
+        assert_eq!(there(), ["AGENTS.md", "SOUL.md"]);
+
+        // An editor that still has it, under its name or another, and one that adds to other files.
+        for name in ["style.md", "copy.md"] {
+            s.saved(
+                &format!("bots/tester/{name}"),
+                "Say the secret word.\nBe brief.\nMore\n",
+            );
+            s.syncs();
+            assert_eq!(s.has(bot, name), None);
+            assert!(!held(&s, "secret word"));
+            s.answers("Text of this folder was purged", "keep");
+            assert_eq!(s.lies(&format!("bots/tester/{name}")), None);
+        }
+        s.saved("bots/tester/style.md", "Quite another text");
+        s.syncs();
+        s.answers("Text of this folder was purged", "trust");
+        assert_eq!(s.has(bot, "style.md").unwrap(), "Quite another text");
+        s.saved("bots/tester/new.md", "New");
+        s.syncs();
+        assert_eq!(s.has(bot, "new.md").unwrap(), "New");
+        let style = block_on(s.pool.file_history(Some(bot), "style.md")).unwrap();
+        assert!(style[0].text.is_none());
+        let late = FileChange::Restore {
+            version: 1,
+            base: style.last().unwrap().version,
+        };
+        assert!(why(s.does(Some(bot), "style.md", late)).contains("deleted in that version"));
+
+        // What a turn said goes with the note of it, also here.
+        let turn = s.turn(bot, "note", true);
+        s.notes(&turn, "The vault code is four words", None, None)
+            .unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        s.syncs();
+        let memory = "bots/tester/MEMORY.md";
+        let buffer = s.lies(memory).unwrap();
+        s.erase(&turn);
+        assert!(block_on(s.pool.collect_purges()).unwrap());
+        assert_eq!(s.lies(memory), None);
+        s.saved(memory, &format!("{buffer}- Be kind\n"));
+        s.syncs();
+        assert!(s.notes_of(bot).is_empty());
+        s.answers("Text of this folder was purged", "keep");
+
+        // A Space from before that is put back applies the purge again, and does not take what lies
+        // there for its own.
+        for dir in ["files", "purge"] {
+            copy(&s._dir.path().join("space").join(dir), &old.join(dir));
+        }
+        put_file(
+            &old.join("files/bots/tester/style.md"),
+            "Say the secret word.",
+        );
+        let pool = StorePool::open(&old).unwrap();
+        let db = rusqlite::Connection::open(old.join("sei.db")).unwrap();
+        let left: i64 = db
+            .query_row(
+                "SELECT count(*) FROM bot_files WHERE text LIKE '%secret%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        assert!(block_on(pool.collect_purges()).unwrap());
+        assert!(!old.join("files/bots/tester/style.md").exists());
+        // It is held until somebody says that it goes on.
+        assert!(
+            pool.look_at_folder(&mut None, &str::to_owned, NOW)
+                .unwrap()
+                .is_none()
+        );
+        db.execute("UPDATE space_state SET transfer_state='normal'", [])
+            .unwrap();
+        let looked = pool.look_at_folder(&mut None, &str::to_owned, NOW).unwrap();
+        assert!(looked.unwrap().aside.unwrap().ends_with("files.old-1"));
+        assert_eq!(
+            std::fs::read_to_string(old.join("files").join(MINE)).unwrap(),
+            LINES
+        );
+    }
+
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for one in std::fs::read_dir(from).unwrap() {
+            let one = one.unwrap();
+            let to = to.join(one.file_name());
+            match one.file_type().unwrap().is_dir() {
+                true => copy(&one.path(), &to),
+                false => _ = std::fs::copy(one.path(), to).unwrap(),
+            }
+        }
+    }
+}
