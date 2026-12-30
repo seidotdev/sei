@@ -843,6 +843,9 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
     )?;
     duties::ended(tx, run, outcome)?;
     race::ended(tx, &task)?;
+    if outcome == "failed" && failures::confirmed(tx, &task)? {
+        patrols::fared(tx, &task, patrols::Fate::Wrong)?;
+    }
     graph::settle(tx, &task)?;
     Ok(RunState {
         run_id: run.to_owned(),

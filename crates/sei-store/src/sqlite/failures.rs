@@ -126,6 +126,11 @@ fn all(db: &Connection, task: &str) -> Result<Vec<Failure>> {
     Ok(found)
 }
 
+/// Whether a check or a reviewer found the work wrong as it is now.
+pub(super) fn confirmed(db: &Connection, task: &str) -> Result<bool> {
+    Ok(all(db, task)?.iter().any(|it| it.not_told.is_none()))
+}
+
 /// What the next try of the Task is told, if anything.
 pub(super) fn tell(db: &Connection, task: &str) -> Result<Option<String>> {
     let mut text = String::new();

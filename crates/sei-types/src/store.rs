@@ -2012,6 +2012,8 @@ pub struct Finding {
     pub objective: Option<String>,
     pub done_when: Option<String>,
     pub subject: Option<Subject>,
+    /// Harm is done if nobody hears of it soon.
+    pub urgent: bool,
 }
 
 /// A look of a check that the daemon takes, because others write what is read.
@@ -2038,6 +2040,20 @@ pub enum RoundEnd {
     /// It was not looked at, since nothing could be suggested.
     Full,
     Failed(String),
+    /// It says nothing about the check: the quota was used up, or the machine slept meanwhile.
+    NotNow(String),
+}
+
+impl From<String> for RoundEnd {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<&str> for RoundEnd {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.into())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2046,6 +2062,35 @@ pub struct CheckView {
     pub last: Option<LastRound>,
     /// Until when what it suggests may start without being approved.
     pub starts_until: Option<String>,
+    pub record: CheckRecord,
+}
+
+/// How the suggestions of a check fared since it says what it says now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckRecord {
+    pub since: Option<String>,
+    #[serde(flatten)]
+    pub now: CheckCounts,
+    /// What it said before had these, the latest first.
+    pub before: Vec<CheckCounts>,
+    /// It still looks, but suggests nothing, since the user turned down several in a row.
+    pub quiet: bool,
+    /// What it suggests was allowed to start by itself, but several of those in a row were wrong.
+    pub asks_again: bool,
+    /// Several in a row were good, so the user may want to let them start by themselves.
+    pub offer: bool,
+}
+
+/// A suggestion that several checks came upon counts for each of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckCounts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    pub suggested: u32,
+    pub approved: u32,
+    pub refused: u32,
+    /// Approved, and then accepted or found good by its check.
+    pub accepted: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2057,6 +2102,8 @@ pub struct LastRound {
     pub tasks: Vec<String>,
     /// So many more were found while the Goal had no place for a suggestion.
     pub left_out: u32,
+    /// What it would have suggested if it were not quiet.
+    pub held: Vec<String>,
     pub failed: Option<String>,
     /// More came up meanwhile, so there is another look after this one.
     pub again: bool,
@@ -2255,6 +2302,8 @@ pub struct GoalView {
     /// What is left of its budget, and not set aside for one of its open Tasks. That much can go to
     /// another Goal.
     pub spare_microusd: Option<i64>,
+    /// Suggestions of checks that nobody did anything about for two weeks.
+    pub set_aside: i64,
     /// It goes on until a person ends it.
     pub ongoing: bool,
     /// It has an end, and nothing happened for it in the last 7 days.

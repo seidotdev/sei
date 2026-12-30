@@ -74,8 +74,7 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
             "UPDATE work_items SET review=1 WHERE id=?1 AND EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=?1)",
             [id],
         )?;
-        // What a check may start by itself was permitted for what it looked for until now.
-        patrols::revoke(tx, id, "what it says was changed")?;
+        patrols::reworded(tx, id)?;
         duties::changed(tx, id, "what it says")?;
     }
     if ends {

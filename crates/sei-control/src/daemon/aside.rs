@@ -5,7 +5,9 @@ use super::*;
 use crate::interaction::invalid;
 use crate::worker::{Ended, Runtime, TurnHost};
 use sei_store::{StopStore, TimelineStore};
-use sei_types::store::{BotView, DelegatedSession, DiaryQuery, SessionSummary, SliceReader, Usage};
+use sei_types::store::{
+    BotView, Cause, DelegatedSession, DiaryQuery, SessionSummary, SliceReader, Usage,
+};
 use std::num::{NonZeroU32, NonZeroU64};
 
 /// How much of the conversation the model is shown, newest first, in bytes.
@@ -169,10 +171,11 @@ pub(super) async fn alone(
     }
     let why = end["reason"].as_str();
     let why = why.unwrap_or("it was stopped before it answered");
-    Some(Err(error(
-        ErrorCode::Conflict,
-        &format!("no answer: {why}"),
-    )))
+    let code = match serde_json::from_value(report["cause"].clone()) {
+        Ok(Cause::RateLimited | Cause::QuotaUsedUp) => ErrorCode::RateLimited,
+        _ => ErrorCode::Conflict,
+    };
+    Some(Err(error(code, &format!("no answer: {why}"))))
 }
 
 pub(super) struct Asked {

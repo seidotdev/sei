@@ -3965,6 +3965,7 @@ fn finding(title: &str, about: Option<[&str; 3]>) -> Finding {
             version: version.into(),
             action: action.into(),
         }),
+        urgent: false,
     }
 }
 
@@ -4241,6 +4242,249 @@ fn what_was_refused_is_named_in_its_next_version_and_never_starts_by_itself() {
         (&json!("Fix it"), &json!("v1.4"), &json!("v1.5"))
     );
     assert!(again["at"].is_string() && of("Rename it").is_null());
+}
+
+/// A Goal with a check that found so many things, each a draft now or begun.
+fn suggests(s: &Space, check: WorkItemId, names: &[&str]) -> Vec<WorkItemId> {
+    let key = format!("look {}", names.concat());
+    s.set(&key, check, WorkItemChange::Look).unwrap();
+    let all: Vec<_> = (names.iter())
+        .map(|name| finding(name, Some([name, "1", "fix"])))
+        .collect();
+    s.found(&all);
+    let of = |id: &String| id.parse().unwrap();
+    s.looked(check).tasks.iter().map(of).collect()
+}
+
+fn less(s: &Space) -> Vec<FeedCard> {
+    let all = s.cards().into_iter();
+    all.filter(|card| card.kind == "check").collect()
+}
+
+#[test]
+fn a_check_that_is_told_no_again_and_again_suggests_nothing_more_until_the_user_says_so() {
+    let s = space();
+    s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Releases", &["svc:repo:/releases"]);
+    let other = s.check(goal, "Issues", &["svc:repo:/issues"]);
+    let record = |of| view_of(&s, of).check.unwrap().record;
+    let no = |task: WorkItemId| {
+        let key = format!("no {task}");
+        s.set(&key, task, WorkItemChange::Cancel).unwrap();
+        // The answer comes twice.
+        s.set(&key, task, WorkItemChange::Cancel).unwrap();
+    };
+    let four = suggests(&s, check, &["a", "b", "c", "d"]);
+    // The other one came upon the first of them too.
+    suggests(&s, other, &["a"]);
+    // Nobody answered this one, and that is no answer.
+    let ignored = suggests(&s, check, &["ignored"])[0];
+    four.iter().copied().for_each(no);
+    assert_eq!(
+        (record(check).now.refused, record(other).now.refused),
+        (4, 1)
+    );
+    assert!(!record(check).quiet && less(&s).is_empty());
+    // One that is approved starts the count over.
+    let good = suggests(&s, check, &["good"])[0];
+    s.set("yes", good, WorkItemChange::Approve).unwrap();
+    suggests(&s, check, &["e", "f", "g", "h"])
+        .into_iter()
+        .for_each(no);
+    assert!(!record(check).quiet);
+    no(suggests(&s, check, &["i"])[0]);
+    assert!(record(check).quiet && !record(other).quiet);
+    let counts = record(check).now;
+    assert_eq!(
+        (
+            counts.suggested,
+            counts.approved,
+            counts.refused,
+            counts.accepted
+        ),
+        (11, 1, 9, 0)
+    );
+
+    // The user hears of it once, and nothing waits for them.
+    let told = less(&s);
+    assert_eq!(told.len(), 1);
+    assert!(!told[0].needs_you);
+    s.set("seen", check, WorkItemChange::Seen).unwrap();
+    assert!(less(&s).is_empty());
+    // It still looks, and says what it found, but only what cannot wait is suggested.
+    s.set("quiet", check, WorkItemChange::Look).unwrap();
+    let now = Finding {
+        urgent: true,
+        ..finding("Open hole", Some(["hole", "1", "fix"]))
+    };
+    s.found(&[finding("Typo", Some(["typo", "1", "fix"])), now]);
+    let last = s.looked(check);
+    assert_eq!(
+        (last.held.as_slice(), last.tasks.len()),
+        (["Typo".into()].as_slice(), 1)
+    );
+    assert_eq!(
+        view_of(&s, last.tasks[0].parse().unwrap()).title,
+        "Open hole"
+    );
+    assert_eq!(view_of(&s, ignored).plan_status, "draft");
+
+    s.set("on", check, WorkItemChange::Resume).unwrap();
+    assert!(!record(check).quiet);
+    suggests(&s, check, &["j", "k", "l", "m"])
+        .into_iter()
+        .for_each(no);
+    assert!(!record(check).quiet, "it counts from nothing again");
+    let nothing = why(s.set("on again", check, WorkItemChange::Resume));
+    assert!(nothing.contains("nothing of it was stopped"), "{nothing}");
+}
+
+#[test]
+fn a_check_whose_work_was_good_is_offered_more_and_loses_it_when_that_goes_wrong() {
+    let s = space();
+    s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Releases", &["svc:repo:/releases"]);
+    let record = || view_of(&s, check).check.unwrap().record;
+    let starts = || view_of(&s, check).check.unwrap().starts_until.is_some();
+    let done = |task: WorkItemId| {
+        let key = format!("done {task}");
+        s.set(&format!("yes {task}"), task, WorkItemChange::Approve)
+            .unwrap();
+        s.runs(task, &key, Outcome::Succeeded);
+        if s.is(task) == "open" {
+            s.set(&key, task, WorkItemChange::Complete).unwrap();
+        }
+    };
+    suggests(&s, check, &["a", "b", "c", "d"])
+        .into_iter()
+        .for_each(done);
+    assert!(!record().offer);
+    done(suggests(&s, check, &["e"])[0]);
+    assert_eq!((record().now.accepted, record().offer), (5, true));
+    assert!(!starts(), "nothing is allowed by itself");
+    assert!(less(&s).is_empty(), "and it is no card");
+    s.set("no", check, WorkItemChange::Allow { days: None })
+        .unwrap();
+    assert!(!record().offer, "it is asked once");
+    // Another text is another check, and what the last one did can still be read.
+    let says = WorkItemChange::Edit(Wording {
+        objective: Some("Are the examples right?".into()),
+        ..Wording::default()
+    });
+    s.set("reworded", check, says).unwrap();
+    let now = record();
+    assert_eq!((now.now.suggested, now.before[0].accepted), (0, 5));
+
+    s.set("yes", check, WorkItemChange::Allow { days: Some(30) })
+        .unwrap();
+    let begun = |name: &str| {
+        s.set(name, check, WorkItemChange::Look).unwrap();
+        s.found(&[finding(name, Some([name, "2", "fix"]))])[0]
+    };
+    let ends = |name: &str, outcome: Outcome, wrong: bool| {
+        let task = begun(name);
+        if wrong {
+            let review = Review {
+                version: "1".into(),
+                verdict: Verdict::Continue,
+                reviewer: None,
+                independence: None,
+                fallback: None,
+                findings: vec![format!("{name} is wrong")],
+                at: String::new(),
+            };
+            block_on(s.pool.reviewed(task, &review)).unwrap();
+        }
+        s.runs(task, name, outcome);
+        // It gives back its place.
+        s.set(&format!("end {name}"), task, WorkItemChange::Cancel)
+            .unwrap();
+    };
+    // A service that is down, a limit, a stop: none of it says that the work was wrong.
+    for (i, outcome) in [Outcome::Failed, Outcome::TimedOut, Outcome::Interrupted]
+        .into_iter()
+        .enumerate()
+    {
+        ends(&format!("down {i}"), outcome, false);
+    }
+    ends("w1", Outcome::Failed, true);
+    ends("w2", Outcome::Failed, true);
+    assert!(starts() && !record().asks_again);
+    ends("w3", Outcome::Failed, true);
+    assert!(!starts() && record().asks_again);
+    let told = less(&s);
+    assert!(told.len() == 1 && !told[0].needs_you);
+    let waits = suggests(&s, check, &["waits"])[0];
+    assert_eq!(view_of(&s, waits).plan_status, "draft");
+    // It was held back, not withdrawn.
+    s.set("on", check, WorkItemChange::Resume).unwrap();
+    assert!(starts() && !record().asks_again && less(&s).is_empty());
+    assert_eq!(view_of(&s, waits).plan_status, "draft");
+    begun("again");
+}
+
+#[test]
+fn a_suggestion_that_nobody_answers_gives_up_its_place_and_can_be_taken_up_again() {
+    let s = space();
+    s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Releases", &["svc:repo:/releases"]);
+    let old = suggests(&s, check, &["a", "b", "c"]);
+    let own = s.add(&WorkItemDraft {
+        goal_id: Some(goal),
+        draft: true,
+        ..task(&s, "Mine")
+    });
+    s.db()
+        .execute(
+            "UPDATE work_items SET updated_at='2026-01-01T00:00:00.000Z',work_refs_json=CASE id WHEN ?1 THEN json_set(work_refs_json,'$.urgent',json('true')) ELSE work_refs_json END WHERE plan_status='draft'",
+            [old[2].to_string()],
+        )
+        .unwrap();
+    suggests(&s, check, &["new"]);
+    let is = |task| s.is(task);
+    assert_eq!(
+        [old[0], old[1], old[2], own].map(is),
+        ["parked", "parked", "open", "open"]
+    );
+    let of = || {
+        let all = block_on(s.pool.goals()).unwrap();
+        (all[0].drafts, all[0].set_aside)
+    };
+    assert_eq!(of(), (3, 2));
+    assert_eq!(view_of(&s, check).check.unwrap().record.now.refused, 0);
+    // The same again does not become a second one.
+    suggests(&s, check, &["a"]);
+    assert_eq!(of(), (3, 2));
+    s.set("back", old[0], WorkItemChange::Resume).unwrap();
+    assert_eq!((is(old[0]), of()), ("open".into(), (4, 1)));
+    s.set("yes", old[1], WorkItemChange::Approve).unwrap();
+    assert_eq!((is(old[1]), of()), ("open".into(), (4, 0)));
+}
+
+#[test]
+fn a_look_that_the_quota_or_sleep_cut_short_does_not_count_against_the_check() {
+    let s = space();
+    s.coordinator();
+    let check = s.check(s.goal("Docs"), "Releases", &["svc:repo:/releases"]);
+    let ends = |key: &str, end: RoundEnd| {
+        s.set(key, check, WorkItemChange::Look).unwrap();
+        let round = block_on(s.pool.rounds()).unwrap().remove(0);
+        block_on(s.pool.round_over(&round.duty_id, Default::default(), end)).unwrap();
+    };
+    for i in 0..4 {
+        ends(&format!("f{i}"), RoundEnd::Failed("500".into()));
+    }
+    ends("limit", RoundEnd::NotNow("the quota is used up".into()));
+    assert_eq!(
+        s.looked(check).failed.as_deref(),
+        Some("the quota is used up")
+    );
+    assert!(less(&s).is_empty());
+    ends("f5", RoundEnd::Failed("500".into()));
+    assert_eq!(less(&s).len(), 1, "it did not start the count over either");
 }
 
 #[test]

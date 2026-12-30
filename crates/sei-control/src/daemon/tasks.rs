@@ -257,6 +257,7 @@ pub(super) async fn change(
         "work_item.cancel" => WorkItemChange::Cancel,
         "work_item.look" => WorkItemChange::Look,
         "work_item.end" => WorkItemChange::End,
+        "work_item.resume" => WorkItemChange::Resume,
         "work_item.edit" => {
             let (new, redacted) = wording(shared, params, id).await?;
             cut = redacted;
@@ -900,6 +901,19 @@ fn asleep(wall: Duration, awake: Option<Duration>) -> Duration {
     (over.filter(|over| *over > Duration::from_secs(4))).unwrap_or_default()
 }
 
+/// A moment on both clocks.
+pub(super) fn moment() -> (SystemTime, Option<Duration>) {
+    (SystemTime::now(), awake())
+}
+
+/// How long the machine slept since then.
+pub(super) fn slept_since(from: (SystemTime, Option<Duration>)) -> Duration {
+    let ran = awake()
+        .zip(from.1)
+        .and_then(|(now, then)| now.checked_sub(then));
+    asleep(from.0.elapsed().unwrap_or_default(), ran)
+}
+
 /// Start what an earlier daemon `left`, then each step that rests when its time has come. However
 /// many rest, there is one timer, and nothing about them is kept here.
 pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
@@ -955,15 +969,12 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                 Some(Ok(rest)) => rest.min(sei_worker::session::SWEEP),
                 None => Duration::MAX,
             };
-            let from = (SystemTime::now(), awake());
+            let from = moment();
             let alarmed = tokio::select! {
                 () = tokio::time::sleep(sleep) => false,
                 () = shared.alarm.notified() => true,
             };
-            let ran = awake()
-                .zip(from.1)
-                .and_then(|(now, then)| now.checked_sub(then));
-            let rested = asleep(from.0.elapsed().unwrap_or_default(), ran);
+            let rested = slept_since(from);
             if !rested.is_zero() {
                 up = Some(SystemTime::now() + SETTLE);
             }

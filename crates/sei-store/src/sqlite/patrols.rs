@@ -14,8 +14,8 @@ use sei_types::{
     policy::OutboundGrant,
     sanitize::canonical_content_sha256,
     store::{
-        CheckStore, CheckView, FeedCard, Finding, LastRound, Noticed, Round, RoundEnd, StoreResult,
-        Subject, Timing,
+        CheckCounts, CheckRecord, CheckStore, CheckView, FeedCard, Finding, LastRound, Noticed,
+        Round, RoundEnd, StoreResult, Subject, Timing,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,20 @@ const MOST_DAYS: u32 = 90;
 const KNOWN: usize = 50;
 /// After so many failures in a row nobody looks any more until a person asks for it.
 const FAILURES: u32 = 5;
+/// After so many of its suggestions in a row that the user said no to, a check makes no more; after
+/// so many good ones the user is asked whether they start by themselves; and after so many of those
+/// that turned out wrong, each is asked about again.
+// shortcut: all three are guesses; measure them in real use before they are changed.
+const REFUSED: u32 = 5;
+const GOOD: u32 = 5;
+const WRONG: u32 = 3;
+/// A suggestion that nobody did anything about for so long gives up its place.
+// shortcut: a guess, as well.
+const STALE: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now','-14 days')";
+/// How many earlier records are kept.
+const BEFORE: usize = 10;
+pub(super) const QUIET: &str = "the user turned down what this check suggested several times in a row, so it suggests nothing for now. Say \
+    in your answer what you found; if harm is done before the user reads that, ask them with sei_report_conflict";
 const OPEN: &str =
     "duty_kind='patrol' AND status IN ('watching_batch','awaiting_fulfillment','escalated')";
 
@@ -45,6 +59,35 @@ struct Sources {
     failed: u32,
     #[serde(default)]
     why: Option<String>,
+    #[serde(default)]
+    record: Record,
+}
+
+/// How its suggestions fared, for as long as it says the same.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Record {
+    since: Option<String>,
+    /// So many in a row.
+    refused: u32,
+    good: u32,
+    wrong: u32,
+    quiet: bool,
+    /// What it suggests was allowed to start by itself, and Sei asks again.
+    back: bool,
+    /// The user knows of these.
+    told: bool,
+    no_offer: bool,
+    before: Vec<CheckCounts>,
+}
+
+/// What became of a suggestion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fate {
+    Approved,
+    Refused,
+    Good,
+    Wrong,
 }
 
 fn sources(db: &Connection, check: &str) -> Result<Sources> {
@@ -126,11 +169,206 @@ pub(super) fn begin(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> 
     }
 }
 
+/// What became of the suggestion `task` counts for each check that came upon it, once.
+pub(super) fn fared(tx: &Transaction<'_>, task: &str, fate: Fate) -> Result<()> {
+    let checks: Vec<(String, bool)> = tx
+        .prepare_cached(
+            "SELECT c.id,coalesce(w.work_refs_json->>'$.let'=c.id,0) FROM work_items w JOIN work_items c ON c.goal_id=w.goal_id AND c.execution_mode='wake_bot'
+             WHERE w.id=? AND w.parent_id IS NULL AND w.created_at>=coalesce(c.work_refs_json->>'$.record.since','')
+               AND EXISTS(SELECT 1 FROM coordination_duties d JOIN json_each(d.members_json) m WHERE d.work_item_id=c.id AND d.duty_kind='patrol' AND m.value=w.id)",
+        )?
+        .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let name = match fate {
+        Fate::Approved => "approved",
+        Fate::Refused => "refused",
+        Fate::Good => "good",
+        Fate::Wrong => "wrong",
+    };
+    let new = tx.execute(
+        "UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{}'),'$.fared',?2) WHERE id=?1 AND work_refs_json->>'$.fared' IS NOT ?2",
+        (task, name),
+    )?;
+    if new == 0 {
+        return Ok(());
+    }
+    for (check, by_itself) in checks {
+        let mut kept = sources(tx, &check)?;
+        let record = &mut kept.record;
+        match fate {
+            Fate::Approved => record.refused = 0,
+            Fate::Refused => {
+                record.refused += 1;
+                record.good = 0;
+                if record.refused >= REFUSED && !record.quiet {
+                    (record.quiet, record.told) = (true, false);
+                }
+            }
+            Fate::Good => {
+                record.good += 1;
+                if by_itself {
+                    record.wrong = 0;
+                }
+            }
+            Fate::Wrong => {
+                record.good = 0;
+                record.wrong += u32::from(by_itself);
+                if record.wrong >= WRONG {
+                    let held = tx.execute(
+                        &format!("UPDATE standing_grants SET suspended_at={NOW} WHERE scope=? AND revoked_at IS NULL AND suspended_at IS NULL"),
+                        [&check],
+                    )?;
+                    record.wrong = 0;
+                    if held > 0 {
+                        (record.back, record.told) = (true, false);
+                    }
+                }
+            }
+        }
+        keep(tx, &check, &kept)?;
+    }
+    Ok(())
+}
+
+fn counts(db: &Connection, check: &str, since: Option<&str>) -> Result<CheckCounts> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*),count(*) FILTER(WHERE w.plan_status NOT IN ('draft','rejected')),count(*) FILTER(WHERE w.plan_status='rejected'),
+               count(*) FILTER(WHERE w.lifecycle='completed')
+             FROM work_items w WHERE w.goal_id=(SELECT goal_id FROM work_items WHERE id=?1) AND w.created_at>=coalesce(?2,'')
+               AND EXISTS(SELECT 1 FROM coordination_duties d JOIN json_each(d.members_json) m WHERE d.work_item_id=?1 AND d.duty_kind='patrol' AND m.value=w.id)",
+        )?
+        .query_row((check, since), |r| {
+            Ok(CheckCounts {
+                until: None,
+                suggested: r.get(0)?,
+                approved: r.get(1)?,
+                refused: r.get(2)?,
+                accepted: r.get(3)?,
+            })
+        })?)
+}
+
+/// The check looks for something else now. What it may do by itself was permitted for what it
+/// looked for until now, and so was its record made. That one stays to be read.
+pub(super) fn reworded(tx: &Transaction<'_>, check: &str) -> Result<()> {
+    revoke(tx, check, "what it says was changed")?;
+    let is = tx
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND execution_mode='wake_bot'")?
+        .exists([check])?;
+    if !is {
+        return Ok(());
+    }
+    let now: String = tx.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
+    let mut kept = sources(tx, check)?;
+    let mut before = std::mem::take(&mut kept.record.before);
+    let was = counts(tx, check, kept.record.since.as_deref())?;
+    if was.suggested > 0 {
+        before.insert(
+            0,
+            CheckCounts {
+                until: Some(now.clone()),
+                ..was
+            },
+        );
+        before.truncate(BEFORE);
+    }
+    kept.record = Record {
+        since: Some(now),
+        before,
+        ..Record::default()
+    };
+    keep(tx, check, &kept)
+}
+
+/// The user knows that the check does less by itself now.
+pub(super) fn seen(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE work_items SET work_refs_json=json_set(work_refs_json,'$.record.told',json('true'))
+         WHERE id=? AND execution_mode='wake_bot' AND work_refs_json->'$.record' IS NOT NULL",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// What Sei held back or set aside by itself goes on. Returns whether there was any of that.
+pub(super) fn resume(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    let aside: Option<Option<String>> = tx
+        .query_row(
+            &format!("SELECT goal_id FROM work_items w WHERE id=? AND {ASIDE}"),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(goal) = aside {
+        if let Some(goal) = goal {
+            graph::open_goal(tx, &goal)?;
+            graph::has_place(tx, &goal, true)?;
+        }
+        unpark(tx, id)?;
+        return Ok(true);
+    }
+    let is = tx
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND execution_mode='wake_bot' AND lifecycle='open'")?
+        .exists([id])?;
+    let mut kept = sources(tx, id).ok().filter(|_| is).unwrap_or_default();
+    if !kept.record.quiet && !kept.record.back {
+        return Ok(false);
+    }
+    if kept.record.back {
+        // One that was withdrawn or has run out meanwhile is only given anew.
+        let held: Vec<String> = tx
+            .prepare_cached(&format!("SELECT id FROM standing_grants WHERE scope=? AND suspended_at IS NOT NULL AND revoked_at IS NULL AND expires_at>{NOW}"))?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for grant in held {
+            estop::restore(tx, &grant, None)?;
+        }
+    }
+    (kept.record.quiet, kept.record.back) = (false, false);
+    (kept.record.refused, kept.record.wrong) = (0, 0);
+    keep(tx, id, &kept)?;
+    Ok(true)
+}
+
+const ASIDE: &str = "w.lifecycle='parked' AND w.kind='task' AND w.plan_status='draft'";
+
+/// Whoever does something about a suggestion that was set aside takes it up again.
+pub(super) fn unpark(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE work_items AS w SET lifecycle='open',updated_at={NOW} WHERE id=? AND {ASIDE}"
+        ),
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Suggestions of checks that nobody did anything about give their places to new ones. None that
+/// is urgent, or that something waits for.
+fn set_aside(tx: &Transaction<'_>, check: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE work_items AS w SET lifecycle='parked',updated_at={NOW} WHERE w.goal_id=(SELECT goal_id FROM work_items WHERE id=?)
+               AND w.kind='task' AND w.plan_status='draft' AND w.lifecycle='open' AND w.parent_id IS NULL AND w.cancel_at IS NULL AND w.updated_at<{STALE}
+               AND w.work_refs_json->'$.urgent' IS NULL AND NOT EXISTS(SELECT 1 FROM work_item_edges e WHERE e.depends_on_id=w.id)
+               AND EXISTS(SELECT 1 FROM work_origins o JOIN work_items c ON c.id=o.ref AND c.execution_mode='wake_bot'
+                 WHERE o.work_item_id=w.id AND o.kind='work' AND o.began=1)"
+        ),
+        [check],
+    )?;
+    Ok(())
+}
+
 /// Somebody looks now. While they still do, they look once more after that.
 pub(super) fn look(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
     if let Some(why) = hinders(tx, check)? {
         return Err(StoreError::CannotRun(why));
     }
+    set_aside(tx, check)?;
     let busy = tx.execute(
         &format!(
             "UPDATE coordination_duties SET pending_recheck=1 WHERE work_item_id=? AND {OPEN}"
@@ -245,6 +483,8 @@ pub(super) enum Suggested {
     New(String),
     /// It was suggested before, whatever became of it.
     Known(String),
+    /// It would be new, but the check suggests nothing now.
+    Held,
 }
 
 /// Suggest work for the Goal of the check `of_check`, which found it in the round `duty`.
@@ -272,7 +512,15 @@ pub(super) fn suggest(
     };
     let suggested = match known {
         Some(known) => Suggested::Known(known),
+        None if !found.urgent && sources(tx, of_check)?.record.quiet => return Ok(Suggested::Held),
         None => {
+            let mut refs = serde_json::Map::new();
+            if let Some(subject) = &found.subject {
+                refs.insert("subject".into(), json!(subject));
+            }
+            if found.urgent {
+                refs.insert("urgent".into(), json!(true));
+            }
             graph::has_place(tx, &check.goal, true)?;
             let id: WorkItemId = new_id("wrk_");
             // A Bot's own turn has only what its user and Sei told it.
@@ -282,14 +530,16 @@ pub(super) fn suggest(
                  VALUES(?,'task',?,?,?,?,?,?,?,'draft',?,?,?,{NOW},{NOW})"),
                 (id.to_string(), origin, &check.lead, &check.goal, &check.project, &found.title,
                  &found.objective, &found.done_when, turn, same,
-                 found.subject.as_ref().map(|subject| json!({ "subject": subject }).to_string())),
+                 (!refs.is_empty()).then(|| json!(refs).to_string())),
             )?;
             super::results::begin(tx, &id.to_string())?;
             super::origins::made_for(tx, &id.to_string(), "work", Some(of_check))?;
             Suggested::New(id.to_string())
         }
     };
-    let (Suggested::New(id) | Suggested::Known(id)) = &suggested;
+    let (Suggested::New(id) | Suggested::Known(id)) = &suggested else {
+        return Ok(suggested);
+    };
     tx.execute(
         "UPDATE coordination_duties SET members_json=json_insert(coalesce(members_json,'[]'),'$[#]',?1)
          WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM json_each(members_json) WHERE value=?1)",
@@ -364,7 +614,13 @@ pub(super) fn approve_new(tx: &Transaction<'_>, check: &str, id: &str) -> Result
         return Ok(false);
     }
     match graph::approve(tx, id) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            tx.execute(
+                "UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{}'),'$.let',?) WHERE id=?",
+                (check, id),
+            )?;
+            Ok(true)
+        }
         // It waits for the user, as any other does.
         Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(false),
         Err(e) => Err(e),
@@ -386,6 +642,11 @@ pub(super) fn allow(
         return Err(StoreError::CannotRun(why));
     }
     revoke(tx, id, "replaced")?;
+    // Whoever answered this once is not asked again.
+    let mut kept = sources(tx, id)?;
+    kept.record.no_offer = days.is_none();
+    (kept.record.back, kept.record.wrong) = (false, 0);
+    keep(tx, id, &kept)?;
     let Some(days) = days else { return Ok(()) };
     if let Some(why) = hinders(tx, id)? {
         return Err(StoreError::CannotRun(why));
@@ -573,6 +834,7 @@ fn round_over(
         return Ok(Vec::new());
     };
     let (mut start, mut left_out, mut failed) = (Vec::new(), 0, None);
+    let mut held = Vec::new();
     // All of it is looked at once more: the user may have changed their mind since.
     match (hinders(tx, &check)?, end) {
         (Some(why), _) => failed = Some(why.to_owned()),
@@ -582,6 +844,7 @@ fn round_over(
             keep(tx, &check, &kept)?;
             failed = Some(why.clone());
         }
+        (None, RoundEnd::NotNow(why)) => failed = Some(why.clone()),
         (None, RoundEnd::Full) => left_out = 1,
         (None, RoundEnd::Found(found)) => {
             for finding in found {
@@ -592,6 +855,7 @@ fn round_over(
                         }
                     }
                     Ok(Suggested::Known(_)) => {}
+                    Ok(Suggested::Held) => held.push(&finding.title),
                     Err(StoreError::CannotRun(_)) => left_out += 1,
                     Err(e) => return Err(e),
                 }
@@ -609,7 +873,7 @@ fn round_over(
     }
     tx.execute(
         &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind='summary',fulfillment_ref=?,updated_at={NOW} WHERE id=?"),
-        (json!({ "left_out": left_out, "failed": failed }).to_string(), duty),
+        (json!({ "left_out": left_out, "failed": failed, "held": held }).to_string(), duty),
     )?;
     over(tx, duty)?;
     Ok(start)
@@ -642,6 +906,7 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
             at,
             tasks: tasks.unwrap_or_default(),
             left_out: how["left_out"].as_u64().unwrap_or_default() as u32,
+            held: serde_json::from_value(how["held"].clone()).unwrap_or_default(),
             failed: how["failed"].as_str().map(str::to_owned),
             again,
         }
@@ -651,14 +916,27 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
         [id],
         |r| r.get(0),
     )?;
+    let Sources { read, record, .. } = sources(db, id)?;
+    let starts_until = match led {
+        true => allowed(db, &of(db, id)?)?,
+        false => None,
+    };
     Ok(CheckView {
-        read: sources(db, id)?.read,
+        read,
         last,
-        starts_until: if led {
-            allowed(db, &of(db, id)?)?
-        } else {
-            None
+        record: CheckRecord {
+            now: counts(db, id, record.since.as_deref())?,
+            since: record.since,
+            before: record.before,
+            quiet: record.quiet,
+            asks_again: record.back,
+            offer: record.good >= GOOD
+                && !record.no_offer
+                && !record.quiet
+                && !record.back
+                && starts_until.is_none(),
         },
+        starts_until,
     })
 }
 
@@ -729,6 +1007,42 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
         })
     })?;
     all.extend(cards.collect::<rusqlite::Result<Vec<_>>>()?);
+    let mut query = db.prepare_cached(&format!(
+        "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.updated_at,coalesce(w.work_refs_json->>'$.record.quiet',0),coalesce(w.work_refs_json->>'$.record.back',0)
+         FROM work_items w JOIN work_items g ON g.id=w.goal_id
+         WHERE w.execution_mode='wake_bot' AND w.lifecycle='open' AND g.lifecycle='open' AND NOT {given_up} AND NOT {STOPPED}
+           AND 1 IN (w.work_refs_json->>'$.record.quiet',w.work_refs_json->>'$.record.back') AND w.work_refs_json->>'$.record.told'=0"
+    ))?;
+    let less = query.query_map([], |r| {
+        let (id, title): (String, String) = (r.get(0)?, r.get(1)?);
+        let (quiet, back): (bool, bool) = (r.get(5)?, r.get(6)?);
+        let mut why = Vec::new();
+        if quiet {
+            why.push(format!("You turned down {REFUSED} of its suggestions in a row, so it makes no more. It still looks."));
+        }
+        if back {
+            why.push(format!("{WRONG} in a row that it started by itself failed their check, so you are asked about each again."));
+        }
+        Ok(FeedCard {
+            card_id: id.clone(),
+            kind: "check".into(),
+            version: String::new(),
+            needs_you: false,
+            title: format!("A check does less by itself now: {title}"),
+            project_id: r.get(2)?,
+            work_item_id: Some(id),
+            session_id: None,
+            lead: r.get(3)?,
+            options: vec![
+                feed::option("seen", "Leave it so", None),
+                feed::option("resume", "Let it go on as before", None),
+            ],
+            details: json!({ "reason": why.join(" ") }),
+            blocks: 0,
+            created_at: r.get(4)?,
+        })
+    })?;
+    all.extend(less.collect::<rusqlite::Result<Vec<_>>>()?);
     Ok(all)
 }
 

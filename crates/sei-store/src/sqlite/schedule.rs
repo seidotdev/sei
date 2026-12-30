@@ -230,7 +230,9 @@ pub(super) fn resume(tx: &Transaction<'_>, task: &str, by: Option<DeviceId>) -> 
             |r| r.get(0),
         )
         .optional()?;
-    let kept = kept.ok_or(StoreError::CannotRun("its schedule was not stopped"))?;
+    let kept = kept.ok_or(StoreError::CannotRun(
+        "nothing of it was stopped or set aside",
+    ))?;
     let kept: Kept = serde_json::from_str(&kept)?;
     set(tx, task, Some(&kept.schedule), by)
 }

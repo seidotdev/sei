@@ -20,7 +20,7 @@ const LIMIT: i64 = 5;
 /// How many ways to approve drafts are tried before nothing is claimed about them.
 const TRIES: u32 = 256;
 /// A Task that is neither delivered nor given up. A patrol delivers nothing.
-pub(super) const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived') AND w.plan_status<>'rejected'";
+pub(super) const UNDONE: &str = "w.kind='task' AND w.execution_mode<>'wake_bot' AND w.lifecycle NOT IN ('completed','archived','parked') AND w.plan_status<>'rejected'";
 
 /// A Task that repeats and waits for its next time. It takes no place until then.
 const RESTS: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook' OR w.trigger_config_json->>'$.stopped' IS NOT NULL) AND w.trigger_kind<>'none' AND w.trigger_kind<>'once' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)";
@@ -785,6 +785,9 @@ pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
         [id],
     )?;
     duties::closed(tx, id)?;
+    if how.starts_with("lifecycle='completed'") {
+        patrols::fared(tx, id, patrols::Fate::Good)?;
+    }
     // What it was a part of may be done with it.
     let parent: Option<String> =
         tx.query_row("SELECT parent_id FROM work_items WHERE id=?", [id], |r| {
@@ -829,6 +832,13 @@ pub(super) fn change(
         if let Some(seen) = seen {
             super::feed::unchanged(tx, &id, seen)?;
         }
+        if let WorkItemChange::Approve
+        | WorkItemChange::Cancel
+        | WorkItemChange::Edit(_)
+        | WorkItemChange::Update { .. } = change
+        {
+            patrols::unpark(tx, &id)?;
+        }
         match change {
             WorkItemChange::Approve => {
                 if seen.is_none() {
@@ -838,11 +848,20 @@ pub(super) fn change(
                 }
                 approve(tx, &id)?;
                 inputs::approved(tx, &id)?;
+                patrols::fared(tx, &id, patrols::Fate::Approved)?;
             }
             WorkItemChange::Complete => complete(tx, &id, seen.is_some())?,
             WorkItemChange::Cancel => {
                 super::bots::turned_down(tx, &id)?;
                 cancel(tx, &id)?;
+                let refused = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM work_items WHERE id=? AND plan_status='rejected'",
+                    )?
+                    .exists([&id])?;
+                if refused {
+                    patrols::fared(tx, &id, patrols::Fate::Refused)?;
+                }
                 duties::changed(tx, &id, "it is cancelled")?;
             }
             WorkItemChange::Schedule(to) => {
@@ -860,8 +879,10 @@ pub(super) fn change(
                 duties::changed(tx, &id, "when it runs")?;
             }
             WorkItemChange::Resume => {
-                super::schedule::resume(tx, &id, device)?;
-                duties::changed(tx, &id, "when it runs")?;
+                if !patrols::resume(tx, &id)? {
+                    super::schedule::resume(tx, &id, device)?;
+                    duties::changed(tx, &id, "when it runs")?;
+                }
             }
             WorkItemChange::Look => patrols::look(tx, &id, "the user asked for it")?,
             WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days, device)?,
@@ -876,6 +897,7 @@ pub(super) fn change(
                     "UPDATE work_items SET notify_on_done=0 WHERE id=? AND lifecycle='completed'",
                     [&id],
                 )?;
+                patrols::seen(tx, &id)?;
             }
             WorkItemChange::Update {
                 depends_on,
@@ -963,6 +985,11 @@ fn goals(db: &Connection) -> Result<Vec<GoalView>> {
                 [&id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            let set_aside = db.query_row(
+                "SELECT count(*) FROM work_items WHERE goal_id=? AND kind='task' AND plan_status='draft' AND lifecycle='parked'",
+                [&id],
+                |r| r.get(0),
+            )?;
             let ongoing = super::race::load(db, &id)?.ongoing;
             let moved: bool = db.query_row(
                 &format!(
@@ -979,6 +1006,7 @@ fn goals(db: &Connection) -> Result<Vec<GoalView>> {
                 completed,
                 cost_microusd,
                 without_cost,
+                set_aside,
                 id,
                 title,
                 lifecycle,

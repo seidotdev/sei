@@ -285,6 +285,7 @@ fn more(card: &FeedCard, choice: &str) -> Option<&'static str> {
         "deliver" => Some("work_item.deliver"),
         _ if card.kind == "rules" => Some("bot.change_files"),
         "holds" | "wrong" if card.kind == "doubt" => Some("result.judge"),
+        "resume" if card.kind == "check" => Some("work_item.resume"),
         "resume" if hears.is_some() && hears != card.project_id.as_deref() => {
             Some("work_item.schedule")
         }

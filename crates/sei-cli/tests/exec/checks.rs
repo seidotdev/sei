@@ -163,6 +163,41 @@ fn a_check_reads_what_strangers_write_without_giving_them_a_say() {
     done(home, &["tasks", "allow", &check, "--off"]);
     assert!(of(home, &check)["check"]["starts_until"].is_null());
 
+    // Told no five times in a row, it only says what it found, until the user wants more.
+    let finds = |names: &[&str], urgent: bool| {
+        service.now_says(&format!(" and {names:?}"));
+        let fact = |name: &&str| json!({ "object": name, "version": "1", "says": "It is wrong" });
+        let task = |(i, name): (usize, &&str)| json!({ "fact": i, "action": "fix", "title": name, "objective": "Fix it", "done_when": "", "urgent": urgent });
+        let facts: Vec<_> = names.iter().map(fact).collect();
+        let tasks: Vec<_> = names.iter().enumerate().map(task).collect();
+        said("facts", &json!({ "facts": facts }));
+        said("tasks", &json!({ "tasks": tasks }));
+        look()
+    };
+    for names in [["One", "Two", "Three"].as_slice(), &["Four", "Five"]] {
+        for id in finds(names, false)["tasks"].as_array().unwrap() {
+            done(home, &["tasks", "cancel", id.as_str().unwrap()]);
+        }
+    }
+    let six = finds(&["Six"], false);
+    assert_eq!((&six["held"], &six["tasks"]), (&json!(["Six"]), &json!([])));
+    assert_eq!(finds(&["Hole"], true)["tasks"].as_array().unwrap().len(), 1);
+    let told = done(home, &["tasks", "board"]);
+    assert!(told.contains("turned down 5"), "{told}");
+    let cards = || -> Vec<Value> {
+        let feed: Value =
+            serde_json::from_str(&done(home, &["feed", "list", "--json", "--limit", "50"]))
+                .unwrap();
+        let cards = feed["cards"].as_array().unwrap().clone();
+        cards.into_iter().filter(|c| c["kind"] == "check").collect()
+    };
+    let card = cards().remove(0);
+    assert_eq!(card["needs_you"], false);
+    let [id, version] = ["card_id", "version"].map(|of| card[of].as_str().unwrap());
+    done(home, &["feed", "respond", id, "resume", "--seen", version]);
+    assert!(cards().is_empty());
+    assert_eq!(of(home, &check)["check"]["record"]["quiet"], false);
+
     // What is no answer to the question comes to nothing, and is read again the next time.
     service.now_says(" and still more");
     said("facts", &json!({ "facts": [], "run": "rm -rf" }));

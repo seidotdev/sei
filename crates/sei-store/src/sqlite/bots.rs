@@ -668,6 +668,7 @@ fn propose(
             objective: asked.objective.clone(),
             done_when: asked.done_when.clone(),
             subject: asked.subject.clone(),
+            urgent: false,
         };
         let its: String = tx.query_row(
             "SELECT project_id FROM work_items WHERE id=?",
@@ -680,6 +681,7 @@ fn propose(
             ));
         }
         let id = match patrols::suggest(tx, (&duty, &check), Some(&turn), &found)? {
+            patrols::Suggested::Held => return Err(StoreError::CannotRun(patrols::QUIET)),
             patrols::Suggested::Known(id) => id,
             patrols::Suggested::New(id) => {
                 patrols::approve_new(tx, &check, &id)?;

@@ -208,6 +208,10 @@ pub enum Tasks {
         #[arg(long)]
         off: bool,
     },
+    /// Let something go on that Sei stopped or set aside by itself: a check that suggests nothing
+    /// more or asks about each suggestion again, a suggestion that nobody answered for two weeks,
+    /// or a schedule.
+    Resume { task: String },
     /// Begin nothing new for a Goal: no check, no suggestion, no next time of a schedule. What was
     /// approved is still carried out.
     End { goal: String },
@@ -704,6 +708,11 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                         cost / 1e6
                     );
                 }
+                if let Some(n) = goal["set_aside"].as_u64().filter(|n| *n > 0) {
+                    println!(
+                        "    {n} suggestions set aside, since nobody answered them for two weeks; `sei tasks board` shows them as parked"
+                    );
+                }
                 if let Some(spare) = goal["spare_microusd"].as_f64() {
                     println!(
                         "    about ${:.2} of its budget is not set aside for a Task",
@@ -826,6 +835,10 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             by_a_person().map_err(fail)?;
             let params = json!({ "work_item_id": check, "days": days });
             change(home, "work_item.allow", params).await
+        }
+        Tasks::Resume { task } => {
+            by_a_person().map_err(fail)?;
+            change(home, "work_item.resume", json!({ "work_item_id": task })).await
         }
         Tasks::End { goal } => change(home, "work_item.end", json!({ "work_item_id": goal })).await,
         Tasks::Race {
@@ -1153,6 +1166,26 @@ fn looked(check: &Value, mut tell: impl FnMut(String)) {
         tell(format!(
             "at least {n} more was left for later: the Goal has no place for another suggestion"
         ));
+    }
+    for title in last["held"].as_array().into_iter().flatten() {
+        let title = line(title.as_str().unwrap_or_default());
+        tell(format!("found, and not suggested: {title}"));
+    }
+    let record = &check["record"];
+    if record["suggested"].as_u64().is_some_and(|n| n > 0) {
+        tell(format!(
+            "of {} suggestions you approved {} and turned down {}; {} were done well",
+            record["suggested"], record["approved"], record["refused"], record["accepted"]
+        ));
+    }
+    if record["quiet"] == true {
+        tell("suggests nothing more, since you turned down several in a row; `sei tasks resume` changes that".into());
+    }
+    if record["asks_again"] == true {
+        tell("asks about each suggestion again, since several that it started were wrong; `sei tasks resume` changes that".into());
+    }
+    if record["offer"] == true {
+        tell("the last ones were all good; `sei tasks allow` with `--days` lets them start without asking you, and with `--off` ends this question".into());
     }
     if let Some(until) = check["starts_until"].as_str() {
         tell(format!(
