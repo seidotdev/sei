@@ -186,6 +186,9 @@ fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str
     if new.line.is_empty() || new.operation_id.trim().is_empty() {
         return Err(StoreError::InvalidEvent);
     }
+    if let Some((card, seen)) = &new.by_card {
+        feed::unchanged(tx, card, seen)?;
+    }
     let project: String = tx.query_row(
         "SELECT project_id FROM work_items WHERE id=?",
         [new.task_id.to_string()],
@@ -206,7 +209,8 @@ fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str
     if state == "failed" && !new.unchecked {
         payload["elsewhere"] = json!(elsewhere);
     }
-    if let Some((card, _)) = &new.released_by {
+    if new.released {
+        let card = new.by_card.as_ref().map(|(card, _)| card);
         payload["released"] = json!({ "card": card, "passed": new.passed });
     }
     let digest = canonical_content_sha256(&json!([key, new.task_id, payload]))?;
@@ -233,9 +237,6 @@ fn begin(tx: &Transaction<'_>, new: &DeliveryIntent) -> Result<()> {
         return Err(StoreError::CannotRun(
             "what showed that its check passed is gone meanwhile; deliver it again",
         ));
-    }
-    if let Some((card, seen)) = &new.released_by {
-        feed::unchanged(tx, card, seen)?;
     }
     put(tx, new, "sending", None)
 }

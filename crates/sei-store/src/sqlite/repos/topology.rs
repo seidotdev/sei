@@ -1,7 +1,7 @@
 use crate::sqlite::{
     Result, StoreError,
     project::NOW,
-    schedule::{STOP_OF, STOPPED},
+    schedule::{self, STOPPED},
 };
 use rusqlite::{Transaction, params};
 use sei_types::{
@@ -113,8 +113,8 @@ pub(in crate::sqlite) fn revoke(
 /// said so is asked about again. Its answers in
 /// channels are looked at when they are about to go out.
 pub(in crate::sqlite) fn take_back(tx: &Transaction<'_>, device: &str) -> Result<()> {
+    schedule::stop(tx, schedule::OF_DEVICE, &[device])?;
     for sql in [
-        STOP_OF,
         // Nor does a check look once more because of what came up before.
         &format!(
             "UPDATE coordination_duties SET pending_recheck=0 WHERE duty_kind='patrol' AND pending_recheck=1

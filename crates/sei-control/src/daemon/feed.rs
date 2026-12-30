@@ -35,12 +35,18 @@ fn device(view: &View) -> Option<DeviceId> {
 pub(super) async fn cards(view: &View) -> Result<Vec<FeedCard>, SeiError> {
     let mut cards = view.store.cards(device(view)).await?;
     if let Some(device) = device(view) {
-        if (cards.iter()).any(|card| card.options.iter().any(|o| o.id == "deliver"))
-            && let Err(why) = delivering(view, device).await
-        {
-            let options = cards.iter_mut().flat_map(|card| &mut card.options);
-            for option in options.filter(|option| option.id == "deliver") {
-                option.refused.get_or_insert_with(|| why.message.clone());
+        for card in &mut cards {
+            for nth in 0..card.options.len() {
+                if let Some(method) = more(card, &card.options[nth].id)
+                    && let Err(why) = asking(view, device, method).await
+                {
+                    card.options[nth].refused.get_or_insert(why.message);
+                    if card.kind == "stopped" {
+                        // Nor does it learn which other project that is.
+                        card.options[nth].label = "Let it run by itself again".into();
+                        card.details["schedule"]["hears"] = Value::Null;
+                    }
+                }
             }
         }
         // It uses programs and variables of this machine, as `run.retry` does.
@@ -223,7 +229,7 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         if choice == "deliver" {
             let store = match device(view) {
                 None => view.store.clone(),
-                Some(device) => delivering(view, device).await?,
+                Some(device) => asking(view, device, "work_item.deliver").await?,
             };
             return deliveries::release(&view.shared, &store, (id, seen), key).await;
         }
@@ -256,12 +262,23 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
     Box::pin(handle(&view, method, &params, Some(key))).await
 }
 
-/// A store for a delivery that the device asks for, as if it had asked for it without a card.
-async fn delivering(view: &View, device: DeviceId) -> Result<StorePool, SeiError> {
+/// The request that a choice is as well, where to answer cards of the project is not enough.
+fn more(card: &FeedCard, choice: &str) -> Option<&'static str> {
+    let hears = card.details["schedule"]["hears"][0].as_str();
+    match choice {
+        "deliver" => Some("work_item.deliver"),
+        "resume" if hears.is_some() && hears != card.project_id.as_deref() => {
+            Some("work_item.schedule")
+        }
+        _ => None,
+    }
+}
+
+/// A store for what the device asks for, as if it had asked for it without a card.
+async fn asking(view: &View, device: DeviceId, method: &str) -> Result<StorePool, SeiError> {
     let mut params = json!({});
     let caller = Caller::Device(device);
-    let view = super::view(&view.shared, caller, "work_item.deliver", &mut params).await?;
-    Ok(view.store)
+    Ok((super::view(&view.shared, caller, method, &mut params).await?).store)
 }
 
 /// The request, with a store that checks in every transaction that the device may still do this.
@@ -322,9 +339,12 @@ async fn about_task(
         _ => return Err(closed()),
     };
     let runs = matches!(choice, "approve" | "resume");
-    let store = match &card {
-        Some(card) => acting(view, card, runs).await?.store,
-        None => view.store.clone(),
+    let store = match (&card, device(view)) {
+        (Some(card), Some(device)) if let Some(method) = more(card, choice) => {
+            asking(view, device, method).await?
+        }
+        (Some(card), _) => acting(view, card, runs).await?.store,
+        (None, _) => view.store.clone(),
     };
     let answered = store.answer_task(device(view), &key, task, &change, seen);
     let stuck = answered.await?;

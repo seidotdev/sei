@@ -2861,8 +2861,11 @@ pub struct DeliveryIntent {
     pub unchecked: bool,
     /// How they did, if that counts here or the user can say that it does.
     pub passed: Option<Passed>,
-    /// The user said so: the card where they did, and the version of it that they saw.
-    pub released_by: Option<(String, String)>,
+    /// The user said that it counts.
+    pub released: bool,
+    /// The card that this began at, and the version of it that they saw. Nothing comes of it once
+    /// that is not there any more.
+    pub by_card: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -4383,6 +4386,7 @@ pub trait FlowStore {
 pub trait ChannelStore {
     async fn connect_channel(&self, new: &ChannelDraft) -> StoreResult<ChannelView>;
     async fn disconnect_channel(&self, id: crate::id::ConnectorId) -> StoreResult<ChannelView>;
+    async fn channel(&self, id: crate::id::ConnectorId) -> StoreResult<ChannelView>;
     async fn channels(&self) -> StoreResult<Vec<ChannelView>>;
     async fn threads(&self) -> StoreResult<Vec<ThreadView>>;
     /// Whether the service can be reached now.

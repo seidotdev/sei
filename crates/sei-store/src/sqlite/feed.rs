@@ -302,7 +302,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 vec![start, option("reject", "Reject", None)],
             )
         } else if let Some(kept) = &row.stopped {
-            let (mut options, was) = super::schedule::stopped(kept, "Cancel the Task")?;
+            let (mut options, was) = super::schedule::stopped(db, kept, "Cancel the Task")?;
             schedule = was;
             if failed {
                 options.insert(0, retry);

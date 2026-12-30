@@ -36,13 +36,21 @@ pub(super) const GOES_ON: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='
     OR (w.trigger_kind<>'none' AND w.trigger_config_json->>'$.stopped' IS NOT NULL))";
 /// The Task `w` does not run by itself until somebody decides whether it still should.
 pub(super) const STOPPED: &str = "(w.lifecycle='open' AND w.trigger_kind<>'none' AND w.trigger_config_json->>'$.stopped' IS NOT NULL)";
-/// Stops all that the device `?1` had set and that would still come. What was to happen then is
-/// kept, and nothing else.
-pub(super) const STOP_OF: &str = "UPDATE work_items SET next_run_at=NULL,updated_at={NOW},
-    event_match_key=CASE WHEN event_match_key LIKE 'con_%' THEN NULL ELSE event_match_key END,
-    trigger_config_json=json_set(json_remove(trigger_config_json,'$.events','$.waits'),'$.stopped',{NOW})
-  WHERE lifecycle='open' AND trigger_kind<>'none' AND trigger_config_json->>'$.by'=?1
-    AND trigger_config_json->>'$.stopped' IS NULL AND (trigger_kind<>'once' OR next_run_at IS NOT NULL)";
+/// What the device `?1` had set.
+pub(super) const OF_DEVICE: &str = "trigger_config_json->>'$.by'=?1";
+/// What waits for events of the channel `?1`, and is not of the project `?2`.
+pub(super) const OF_OTHERS: &str =
+    "trigger_kind='webhook' AND event_match_key=?1 AND project_id IS NOT ?2";
+/// Stops all of `whose` that would still come. What was to happen then is kept, and nothing else.
+pub(super) fn stop(tx: &Transaction<'_>, whose: &str, of: &[&str]) -> Result<()> {
+    tx.execute(&format!("UPDATE work_items SET next_run_at=NULL,updated_at={NOW},
+        event_match_key=CASE WHEN event_match_key LIKE 'con_%' THEN NULL ELSE event_match_key END,
+        trigger_config_json=json_set(json_remove(trigger_config_json,'$.events','$.waits'),'$.stopped',{NOW})
+      WHERE lifecycle='open' AND trigger_kind<>'none' AND {whose}
+        AND trigger_config_json->>'$.stopped' IS NULL AND (trigger_kind<>'once' OR next_run_at IS NOT NULL)"),
+      rusqlite::params_from_iter(of))?;
+    Ok(())
+}
 /// What happened during a run, or while somebody talks to the Session, waits for the end of that.
 const FREE: &str = "(trigger_kind<>'webhook' OR (NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=work_items.id AND r.outcome IS NULL)
     AND NOT EXISTS(SELECT 1 FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id
@@ -80,7 +88,8 @@ struct Kept {
     /// The device that set it, unless it was set at the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     by: Option<DeviceId>,
-    /// Since when it waits for somebody to say that it goes on, because that device lost its access.
+    /// Since when it waits for somebody to say that it goes on, because that device lost its
+    /// access or its channel went to another project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<String>,
 }
@@ -171,8 +180,26 @@ impl Kept {
 const OVER: &str = "that time is already over";
 
 /// What can be said to a schedule that was stopped, which is `kept`, and what it was.
-pub(super) fn stopped(kept: &str, cancel: &str) -> Result<(Vec<CardOption>, Value)> {
+pub(super) fn stopped(
+    db: &Connection,
+    kept: &str,
+    cancel: &str,
+) -> Result<(Vec<CardOption>, Value)> {
     let kept: Kept = serde_json::from_str(kept)?;
+    let mut resume = "Let it run by itself again".to_owned();
+    // Who lets it go on says so of what that project hears.
+    let mut hears = Value::Null;
+    if let Timing::Event { channel, .. } = &kept.schedule.when {
+        let of = "SELECT p.title,json_array(p.id,c.filter_config_json->'$.since') FROM connectors c
+            JOIN projects p ON p.id=c.filter_config_json->>'$.project' WHERE c.id=?";
+        let of = db.query_row(of, [channel], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        if let Some((name, of)) = of.optional()? {
+            resume += &format!(" for what happens in {name}");
+            hears = serde_json::from_str(&of)?;
+        }
+    }
     let event = matches!(kept.schedule.when, Timing::Event { .. });
     let refused = match kept.after(Timestamp::now()) {
         Ok(None) if !event => Some(OVER),
@@ -180,18 +207,19 @@ pub(super) fn stopped(kept: &str, cancel: &str) -> Result<(Vec<CardOption>, Valu
         next => next.map(|_| None)?,
     };
     let options = vec![
-        feed::option("resume", "Let it run by itself again", refused),
+        feed::option("resume", &resume, refused),
         feed::option("off", "Take its schedule away", None),
         feed::option("cancel", cancel, None),
     ];
     let mut was = json!(kept.schedule);
     // It makes this another card than that of an earlier stop, whose answer must not count here.
     was["stopped_at"] = json!(kept.stopped);
+    was["hears"] = hears;
     Ok((options, was))
 }
 
 /// Why it was stopped, for a card.
-pub(super) const WHY: &str = "it does not run by itself any more, because the device that set when it does has no access any more";
+pub(super) const WHY: &str = "it does not run by itself any more, because the device that set when it does has no access any more, or its channel is for another project now";
 
 /// It goes on as it was before it was stopped, and `by` says so now.
 pub(super) fn resume(tx: &Transaction<'_>, task: &str, by: Option<DeviceId>) -> Result<()> {

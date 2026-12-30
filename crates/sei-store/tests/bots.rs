@@ -9355,7 +9355,8 @@ fn what_the_person_rejected_carries_nothing_further() {
         snapshot: of.snapshot,
         unchecked: true,
         passed: of.passed.clone(),
-        released_by: None,
+        released: false,
+        by_card: None,
     };
     let judge = |holds| {
         block_on(
@@ -9400,9 +9401,15 @@ fn what_the_person_rejected_carries_nothing_further() {
     let (offered, version) = offers("failed").unwrap();
     assert!(offered);
     let mut let_go = intent("let go");
-    let_go.released_by = Some(("failed".into(), version.clone()));
+    let_go.by_card = Some(("failed".into(), version.clone()));
     block_on(s.pool.delivery_seen("failed", &version)).unwrap();
-    assert!(block_on(s.pool.begin_delivery(&let_go)).is_err());
+    // Also if its check ran here once more, and however that ended.
+    for released in [true, false] {
+        (let_go.released, let_go.unchecked) = (released, released);
+        assert!(block_on(s.pool.begin_delivery(&let_go)).is_err());
+        assert!(block_on(s.pool.delivery_failed(&let_go, "no")).is_err());
+        assert!(offers("let go").is_none());
+    }
     // It has to be what passed, and where, as it was looked at.
     let mut other = intent("other");
     other.passed.as_mut().unwrap().environment = Some(there);
@@ -9697,17 +9704,86 @@ mod durable_waits {
         // on its way or came in the same moment.
         let before = s.as_now(id.parse().unwrap());
         assert_eq!(channel(&s, bot, s.b), id);
-        let late = happens("late", "late", "check_run.completed");
-        let late = block_on(s.pool.event(&before, &late)).unwrap();
-        assert_eq!((late, heard()), (EventFact::Ignored, vec![0]));
+        for late in ["late", "slow"] {
+            let late = happens(late, late, "check_run.completed");
+            let late = block_on(s.pool.event(&before, &late)).unwrap();
+            assert_eq!((late, heard()), (EventFact::Ignored, vec![0]));
+        }
         let work = s.suggests(bot, "k", true, Some(s.b), &[(s.b, "Task")]);
         let work = work.ready.unwrap();
         let owner = WaitOrigin::Owner(None);
         let wait = block_on(s.pool.follow_up("ci", work, owner, until(ci(&id)))).unwrap();
         assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        // Nor when that is told once more, as it was or by another name.
+        for (delivery, key) in [("late", "late"), ("again", "slow")] {
+            comes(&s, &id, delivery, key, &now());
+            assert_eq!(heard(), [0]);
+            assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        }
         comes(&s, &id, "two", "two", &now());
         assert_eq!(heard(), [1]);
         assert_eq!(block_on(s.pool.wake_leads()).unwrap()[0].duty_id, wait);
+    }
+
+    #[test]
+    fn a_channel_for_another_project_runs_nothing_of_the_one_before_until_somebody_says_so() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a, s.b])).unwrap().id;
+        let id = channel(&s, bot, s.a);
+        let runs = |key: &str, project| {
+            let task = s.add(&WorkItemDraft {
+                project_id: project,
+                ..task(&s, key)
+            });
+            let when = Timing::Event {
+                channel: id.clone(),
+                kinds: vec![],
+                matches: Default::default(),
+            };
+            let run = json!({});
+            let to = WorkItemChange::Schedule(Some(Schedule { when, run }));
+            block_on((s.pool).change_work_item(
+                &StoreCaller::Host,
+                &format!("{key} runs"),
+                task,
+                &to,
+            ))
+            .unwrap();
+            task
+        };
+        let told = |delivery: &str, key: &str| {
+            let to = s.as_now(id.parse().unwrap());
+            block_on(s.pool.event(&to, &happens(delivery, key, "push"))).unwrap()
+        };
+        let tell = |key: &str| told(key, key);
+        assert_eq!(tell("early"), EventFact::Ignored);
+        let (old, new) = (runs("old", s.a), runs("new", s.b));
+        assert_eq!(tell("one"), EventFact::Runs(2));
+        assert_eq!(channel(&s, bot, s.b), id);
+        assert_eq!(tell("two"), EventFact::Runs(1));
+        // It came of nothing there, and is of the project before all the same.
+        assert_eq!(told("early again", "early"), EventFact::Known);
+        let schedule = view_of(&s, old).schedule.unwrap();
+        assert!(schedule.next_run_at.is_none() && schedule.stopped_at.is_some());
+        let cards = block_on(s.pool.cards(None)).unwrap();
+        let card = cards.iter().find(|card| card.card_id == old.to_string());
+        let card = card.unwrap();
+        assert_eq!((card.kind.as_str(), card.needs_you), ("stopped", true));
+        let go_on = |key: &str, seen: &str| {
+            block_on((s.pool).answer_task(None, key, old, &WorkItemChange::Resume, seen))
+        };
+        // They said so of that project, and of no later one.
+        assert!(card.options[0].label.contains("in b"), "{card:?}");
+        channel(&s, bot, s.a);
+        channel(&s, bot, s.b);
+        assert!(go_on("late", &card.version).is_err());
+        let cards = block_on(s.pool.cards(None)).unwrap();
+        let card = cards.iter().find(|card| card.card_id == old.to_string());
+        go_on("now", &card.unwrap().version).unwrap();
+        // The other one was asked about as well, when the channel left its project for a while.
+        assert_eq!(tell("three"), EventFact::Runs(1));
+        assert!(view_of(&s, old).schedule.unwrap().next_run_at.is_some());
+        assert!(view_of(&s, new).schedule.unwrap().stopped_at.is_some());
     }
 
     #[test]
@@ -9756,7 +9832,7 @@ mod durable_waits {
         watch("later");
         assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
         // A service may call another one what Sei calls the first.
-        comes(&s, &id, "heard:same", "other", &now());
+        comes(&s, &id, "event:same", "other", &now());
         assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 1);
     }
 

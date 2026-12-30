@@ -1035,6 +1035,10 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
           'owner','2099-01-01T00:00:00.000Z'
         FROM connectors c JOIN work_items w ON w.owner_agent_id=c.owner_bot_id WHERE c.id=?1 AND w.id=?2";
     assert_eq!(db.execute(wait, [id, task]).unwrap(), 1);
+    // Just then the channel was for another project and is for this one again, as is kept already.
+    let moved = "UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',
+        (SELECT max(seq) FROM rpc_idempotency_receipts)) WHERE id=?";
+    assert_eq!(db.execute(moved, [id]).unwrap(), 1);
     let check = json!({ "action": "completed", "sender": { "login": "ci[bot]" }, "repository": { "full_name": "acme/api" },
         "check_run": { "name": "test", "conclusion": "success", "pull_requests": [{ "number": 42 }],
             "check_suite": { "head_branch": "fix" } } });
@@ -1046,6 +1050,61 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
     wait_for("the Bot to be woken", || {
         db.prepare(woken).unwrap().exists([]).unwrap()
     });
+}
+
+#[test]
+fn a_channel_that_goes_to_another_project_leaves_the_question_whether_its_tasks_go_on() {
+    let (dir, project, _service) = ready();
+    let home = dir.path();
+    let other = home.join("other");
+    git_repo(&other);
+    let other = add(home, &other);
+    let config = home.join("space/config.toml");
+    let with = "listen = \"127.0.0.1:0\"\n".to_owned() + &fs::read_to_string(&config).unwrap();
+    fs::write(&config, with).unwrap();
+    wait_for("the daemon to go", || daemon_gone(home));
+    done(home, &["daemon", "start"]);
+    let _up = Resident(home.to_owned());
+    let goes_to = |project: &str| {
+        let add = ["channel", "add", "repo", "--project", project];
+        done(home, &[&add[..], &["--allow", "ann"]].concat());
+    };
+    goes_to(&project);
+    let list = || parsed(home, &["channel", "list", "--json"])["channels"][0].clone();
+    wait_for("the address", || list()["address"].is_string());
+    let (id, address) = (list()["channel_id"].clone(), list()["address"].clone());
+    let (id, address) = (id.as_str().unwrap(), address.as_str().unwrap());
+    let new = ["tasks", "create", "--project", &project, "Look"];
+    let task = parsed(home, &new)["work_item_id"].clone();
+    let task = task.as_str().unwrap();
+    done(home, &["tasks", "schedule", task, "--on", id]);
+    let event = |delivery: &str| {
+        let body = json!({ "action": delivery, "sender": { "login": "ann" }, "repository": { "full_name": "acme/api" } });
+        assert_eq!(
+            post(address, "label", delivery, &body.to_string(), HOOK_KEY),
+            202
+        );
+        let board = parsed(home, &["tasks", "board", "--json"]);
+        let mut all = board.as_array().unwrap().iter();
+        let item = all.find(|item| item["id"] == task).unwrap();
+        item["schedule"]["next_run_at"].is_string()
+    };
+
+    goes_to(&other);
+    assert!(!event("one"), "that is for the other project");
+    let card = cards(home).into_iter().find(|card| card["card_id"] == task);
+    let card = card.unwrap();
+    assert_eq!(card["kind"], "stopped");
+    let label = card["options"][0]["label"].as_str().unwrap();
+    assert!(label.ends_with("for what happens in other"), "{label}");
+    // To answer cards is less than to say what a Task runs for.
+    let (phone, _) = remote::paired(home, "phone", &[]);
+    let go_on = ["feed", "respond", task, "resume", "--seen", seen(&card)];
+    let (code, _, why) = remote::there(phone.path(), &go_on);
+    assert!(code != 0 && why.contains("automation.manage"), "{why}");
+    assert!(!event("two"));
+    respond(home, &card, "resume");
+    assert!(event("three"));
 }
 
 #[test]

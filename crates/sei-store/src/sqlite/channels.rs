@@ -187,13 +187,17 @@ fn connect(tx: &Transaction<'_>, new: &ChannelDraft) -> Result<ChannelView> {
         "UPDATE connectors SET owner_bot_id=? WHERE id=?",
         (bot, id.to_string()),
     )?;
-    // What came before belongs to the project that it was for then.
-    tx.execute(
+    // What came before belongs to the project that it was for then, and so does what was to run
+    // for it. Whoever still wants that says so.
+    let moved = tx.execute(
         "UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',
            (SELECT coalesce(max(seq),0) FROM rpc_idempotency_receipts))
          WHERE id=? AND filter_config_json->>'$.project'<>?",
         (id.to_string(), &project),
     )?;
+    if moved > 0 {
+        schedule::stop(tx, schedule::OF_OTHERS, &[&id.to_string(), &project])?;
+    }
     note(tx, id, "project", &json!(project))?;
     note(tx, id, "allow", &json!(new.allow))?;
     note(tx, id, "off", &json!(false))?;
@@ -264,29 +268,38 @@ fn heard(
 fn event(tx: &Transaction<'_>, came: &ChannelView, new: &ChannelEvent) -> Result<EventFact> {
     let id = (came.channel_id.parse()).map_err(|_| StoreError::Reconcile)?;
     let channel = one(tx, id)?;
-    if (channel.project_id, channel.since) != (came.project_id, came.since) {
+    let here = (channel.project_id, channel.since) == (came.project_id, came.since);
+    if here && !channel.on {
         return Ok(EventFact::Ignored);
     }
-    let (fact, became) = taken(tx, id, channel, new)?;
-    if let Some(became) = became {
-        let text = |text: &str| short(text, 200).to_owned();
-        let view = EventView {
-            at: new.at.clone(),
-            kind: text(&new.kind),
-            thread: text(&new.thread),
-            sender: text(&new.sender),
-            became: became.into(),
-        };
-        let mut kept = json!(view);
-        // Whoever waits for it hears of what happened, and not of each time it was told.
-        if !first(tx, &ours(id), &format!("heard:{}", new.key), "")? {
-            kept["again"] = json!(true);
-        }
-        tx.execute(
-            "UPDATE rpc_idempotency_receipts SET response_json=? WHERE kind='webhook_replay' AND caller_key=? AND idempotency_key=?",
-            (kept.to_string(), id.to_string(), &new.delivery),
-        )?;
+    let digest = canonical_content_sha256(&new.body)?;
+    let known = !first(tx, &id.to_string(), &new.delivery, &digest)?;
+    // Whatever comes of it: another webhook that tells of the same, or another project that the
+    // channel is for by then, gets nothing new by that.
+    let again = !first(tx, &ours(id), &format!("event:{}", new.key), "")?;
+    if !here {
+        return Ok(EventFact::Ignored);
     }
+    if known {
+        return Ok(EventFact::Known);
+    }
+    let (fact, became) = taken(tx, id, channel, new, again)?;
+    let text = |text: &str| short(text, 200).to_owned();
+    let mut kept = json!(EventView {
+        at: new.at.clone(),
+        kind: text(&new.kind),
+        thread: text(&new.thread),
+        sender: text(&new.sender),
+        became: became.into(),
+    });
+    // Whoever waits for it hears of what happened, and not of each time it was told.
+    if again {
+        kept["again"] = json!(true);
+    }
+    tx.execute(
+        "UPDATE rpc_idempotency_receipts SET response_json=? WHERE kind='webhook_replay' AND caller_key=? AND idempotency_key=?",
+        (kept.to_string(), id.to_string(), &new.delivery),
+    )?;
     Ok(fact)
 }
 
@@ -296,18 +309,8 @@ fn taken(
     id: ConnectorId,
     channel: ChannelView,
     new: &ChannelEvent,
-) -> Result<(EventFact, Option<&'static str>)> {
-    if !channel.on {
-        return Ok((EventFact::Ignored, None));
-    }
-    if !first(
-        tx,
-        &id.to_string(),
-        &new.delivery,
-        &canonical_content_sha256(&new.body)?,
-    )? {
-        return Ok((EventFact::Known, None));
-    }
+    again: bool,
+) -> Result<(EventFact, &'static str)> {
     let (mut tasks, mut kind) = schedule::waiting(tx, &channel.channel_id, new)?;
     let fitting = tasks.len();
     if let Some(commit) = &new.pushed {
@@ -349,12 +352,11 @@ fn taken(
         () if !known && new.sender.ends_with("[bot]") => Some("bot"),
         () => None,
     };
-    if why.is_some() {
+    if let Some(why) = why {
         return Ok((EventFact::Ignored, why));
     }
-    let key = format!("event:{}", new.key);
-    if !first(tx, &ours(id), &key, "")? {
-        return Ok((EventFact::Known, Some("told_before")));
+    if again {
+        return Ok((EventFact::Known, "told_before"));
     }
     if !trusted {
         let said = new.said.as_deref().unwrap_or_default();
@@ -372,7 +374,7 @@ fn taken(
         };
         let made = intake(tx, id, &ours(id), &message)?;
         let became = made.map_or("too_many", |_| "suggested");
-        return Ok((EventFact::Suggested(made), Some(became)));
+        return Ok((EventFact::Suggested(made), became));
     }
     let bot = channel
         .bot_id
@@ -398,9 +400,9 @@ fn taken(
     }
     let (flows, full) = super::flows::happened(tx, &channel.channel_id, new)?;
     match tasks.len() + flows {
-        0 if full => Ok((EventFact::Ignored, Some("full"))),
-        0 => Ok((EventFact::Ignored, Some(unwanted))),
-        n => Ok((EventFact::Runs(n), Some("started"))),
+        0 if full => Ok((EventFact::Ignored, "full")),
+        0 => Ok((EventFact::Ignored, unwanted)),
+        n => Ok((EventFact::Runs(n), "started")),
     }
 }
 
@@ -870,6 +872,10 @@ impl ChannelStore for StorePool {
 
     async fn disconnect_channel(&self, id: ConnectorId) -> StoreResult<ChannelView> {
         self.queued(move |tx| disconnect(tx, id)).await
+    }
+
+    async fn channel(&self, id: ConnectorId) -> StoreResult<ChannelView> {
+        self.reading(move |db| one(db, id)).await
     }
 
     async fn channels(&self) -> StoreResult<Vec<ChannelView>> {

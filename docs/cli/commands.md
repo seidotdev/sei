@@ -812,7 +812,7 @@ Sei connects to all of them from here, so your machine needs no public address.
 
 | Command | Description |
 |---|---|
-| `sei channel add <credential> --project <project-id> [--bot <bot>] [--allow <sender-id>,<sender-id>]` | Take in messages from now on. Tasks made of them belong to the project, and its coordinator or the Bot you name is in charge of them. That Bot cannot be `@sei`: a channel that was given to it before takes in nothing until you add it again. `--allow` names your own IDs there. Add it again to change it, or after you replaced the key |
+| `sei channel add <credential> --project <project-id> [--bot <bot>] [--allow <sender-id>,<sender-id>]` | Take in messages from now on. Tasks made of them belong to the project, and its coordinator or the Bot you name is in charge of them. That Bot cannot be `@sei`: a channel that was given to it before takes in nothing until you add it again. `--allow` names your own IDs there. Add it again to change it, or after you replaced the key. If it goes to another project, that project gets nothing that came before, and Tasks of any other project that run for its [events](#events) stop. A `stopped` card asks whether each should go on |
 | `sei channel list [--json]` | Show each channel with its state, the address where it takes events, and the threads that somebody wrote in |
 | `sei channel reply <thread-id> "<text>"` | Answer in a thread. Exits `1` unless every part of it is known to have arrived |
 | `sei channel messages [<thread-id>] [--json]` | Show the answers, and what became of each part |

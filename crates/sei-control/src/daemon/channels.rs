@@ -38,8 +38,7 @@ const AT_ONCE: usize = 32;
 const A_MINUTE: u32 = 300;
 
 struct Running {
-    /// As it was when this started, so also for which project.
-    channel: ChannelView,
+    kind: String,
     /// Since when, and how many.
     told: (Instant, u32),
     stop: watch::Sender<bool>,
@@ -49,6 +48,8 @@ struct Running {
 #[derive(Default)]
 pub(super) struct Channels {
     running: Mutex<HashMap<ConnectorId, Running>>,
+    /// Held from what is kept to what runs, so that the last change is what runs.
+    changing: tokio::sync::Mutex<()>,
     /// Where it listens for what happened now, or why it does not.
     pub(super) bound: watch::Sender<Option<Result<SocketAddr, String>>>,
     listener: Mutex<Option<JoinHandle<()>>>,
@@ -105,7 +106,7 @@ pub(super) async fn start_all(shared: &Arc<Shared>) {
 /// Have a public address only while something may tell by it and nobody stopped everything.
 pub(super) async fn open(shared: &Shared) -> Result<(), SeiError> {
     use sei_store::StopStore;
-    let told = (shared.channels.running.lock().unwrap().values()).any(|c| tells(&c.channel.kind));
+    let told = (shared.channels.running.lock().unwrap().values()).any(|c| tells(&c.kind));
     let stopped =
         |stop: &sei_types::store::StopView| stop.scope == sei_types::store::StopScope::Space;
     let open = told && !shared.store.stops().await?.iter().any(stopped);
@@ -120,7 +121,7 @@ fn start(shared: &Arc<Shared>, channel: ChannelView) {
     };
     let mut running = shared.channels.running.lock().unwrap();
     let before = running.remove(&id);
-    let as_now = channel.clone();
+    let kind = channel.kind.clone();
     let (stop, stopped) = watch::channel(false);
     let shared = shared.clone();
     let task = tokio::spawn(async move {
@@ -132,7 +133,7 @@ fn start(shared: &Arc<Shared>, channel: ChannelView) {
     running.insert(
         id,
         Running {
-            channel: as_now,
+            kind,
             told: (Instant::now(), 0),
             stop,
             task,
@@ -225,11 +226,17 @@ async fn listen(shared: Arc<Shared>, at: SocketAddr) {
 async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCode, StatusCode> {
     let id = request.uri().path().strip_prefix("/hook/");
     let id: ConnectorId = (id.and_then(|id| id.parse().ok())).ok_or(StatusCode::NOT_FOUND)?;
-    let channel = {
-        let running = shared.channels.running.lock().unwrap();
-        let running = running.get(&id).filter(|c| tells(&c.channel.kind));
-        running.ok_or(StatusCode::NOT_FOUND)?.channel.clone()
-    };
+    // For which project it is, and with which key, changes in one step.
+    let changing = shared.channels.changing.lock().await;
+    let channel = shared.store.channel(id).await;
+    drop(changing);
+    let channel = channel.map_err(|e| match e.code {
+        ErrorCode::Conflict => StatusCode::NOT_FOUND,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
+    if !channel.on || !tells(&channel.kind) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let (kind, credential) = (&channel.kind, &channel.credential);
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -821,22 +828,26 @@ pub(super) async fn connect(shared: &Arc<Shared>, params: &Value) -> Result<Valu
         bot_id: bot,
         allow: allow.map_err(|_| invalid("allow lists the IDs of senders"))?,
     };
+    let changing = shared.channels.changing.lock().await;
     let channel = shared.store.connect_channel(&new).await?;
     // It may have been replaced where it is kept.
     shared.proxy.forget(credential).await;
     // It may be for another project now, or for another Bot.
     shared.alarm.notify_one();
     start(shared, channel.clone());
+    drop(changing);
     changed(shared).await?;
     Ok(json!(channel))
 }
 
 pub(super) async fn remove(shared: &Arc<Shared>, params: &Value) -> Result<Value, SeiError> {
     let id = channel_id(params)?;
+    let changing = shared.channels.changing.lock().await;
     let channel = shared.store.disconnect_channel(id).await?;
     // A Bot may have waited for something from there.
     shared.alarm.notify_one();
     let running = shared.channels.running.lock().unwrap().remove(&id);
+    drop(changing);
     if let Some(running) = running {
         end(running).await;
     }

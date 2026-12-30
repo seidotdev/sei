@@ -243,7 +243,8 @@ async fn round(
         snapshot: work.of.snapshot,
         unchecked: false,
         passed: None,
-        released_by: None,
+        released: false,
+        by_card: release.as_ref().map(|release| release.card.clone()),
     };
     let new = match joined {
         Together::Commit(new) if new == base => {
@@ -275,11 +276,11 @@ async fn round(
     let there = passed.as_ref().and_then(|p| p.environment.as_ref());
     let as_here = there.is_some() && git(|| Ok(here())).await?.as_ref() == there;
     let agreed = (release.as_ref())
-        .filter(|release| there.is_some() && passed.as_ref() == Some(&release.passed));
+        .is_some_and(|release| there.is_some() && passed.as_ref() == Some(&release.passed));
     let (again, first) = match (same, work.of.checked) {
         (true, true) if passed.is_none() || as_here => (None, String::new()),
-        (true, true) if let Some(release) = agreed => {
-            intent.released_by = Some(release.card.clone());
+        (true, true) if agreed => {
+            intent.released = true;
             (None, String::new())
         }
         (true, true) => (
@@ -356,7 +357,7 @@ async fn round(
     let _ = git(move || lines.show_line(&project, &to)).await;
     let mut told = told(&view, None, files);
     if work.of.check.is_some() {
-        let before = if intent.released_by.is_some() {
+        let before = if intent.released {
             RELEASED
         } else {
             SAME_FILES

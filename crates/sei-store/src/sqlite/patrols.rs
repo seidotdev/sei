@@ -679,7 +679,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut all = Vec::new();
     while let Some(r) = rows.next()? {
         let (id, kept): (String, String) = (r.get(0)?, r.get(5)?);
-        let (mut options, was) = schedule::stopped(&kept, "Cancel the check")?;
+        let (mut options, was) = schedule::stopped(db, &kept, "Cancel the check")?;
         let mut reason = schedule::WHY.to_owned();
         if let Some(why) = r.get::<_, Option<String>>(6)? {
             options.insert(0, feed::option("look", "Look again now", None));

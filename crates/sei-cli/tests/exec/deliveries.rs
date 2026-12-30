@@ -247,7 +247,14 @@ fn a_check_that_passed_on_another_machine_runs_again_here_and_only_the_user_can_
     let log = w.home.join("turns.log");
     let _up = configure(&w.home, &log, up, "listen = \"127.0.0.1:0\"\n");
     let marker = w.home.join("only there");
-    w.check = format!("test -e '{}'", marker.display());
+    let (hold, begun) = (w.home.join("hold"), w.home.join("begun"));
+    // Once `hold` is there, it says that it began and waits.
+    w.check = format!(
+        "if test -e '{0}'; then touch '{1}'; while test -e '{0}'; do sleep 0.1; done; fi; test -e '{2}'",
+        hold.display(),
+        begun.display(),
+        marker.display()
+    );
     let home = &w.home;
     let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
     db.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -311,6 +318,38 @@ fn a_check_that_passed_on_another_machine_runs_again_here_and_only_the_user_can_
     assert_eq!(code, 0, "{said}");
     assert_ne!(w.line(), line);
     assert!(w.cards().is_empty());
+
+    // When the branch moves meanwhile, the check runs here once more. Whoever puts the card away
+    // before that is over ends the delivery, however the check ends.
+    let mut last = task;
+    for passes in [true, false] {
+        let one = done("Late", "echo 4 >late", Some(&last), there);
+        let next = done("Next", &format!("echo {passes} >next"), Some(&last), there);
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(tasks(home, &["deliver", &one]).0, 1);
+        let card = w.cards().remove(0);
+        let (id, version) = (&card["card_id"], &card["version"]);
+        let (id, version) = (id.as_str().unwrap(), version.as_str().unwrap());
+        fs::write(&marker, "").unwrap();
+        answer(home, &["tasks", "deliver", &next]);
+        let line = w.line();
+        fs::write(&hold, "").unwrap();
+        std::thread::scope(|all| {
+            let respond = |choice| ["feed", "respond", id, choice, "--seen", version];
+            let late = all.spawn(move || sei(home, "hang", &respond("deliver")));
+            wait_for("the check", || begun.exists());
+            answer(home, &respond("seen"));
+            if !passes {
+                fs::remove_file(&marker).unwrap();
+            }
+            fs::remove_file(&hold).unwrap();
+            assert!(!late.join().unwrap().status.success());
+        });
+        fs::remove_file(&begun).unwrap();
+        assert_eq!(w.line(), line);
+        assert!(w.cards().is_empty());
+        last = next;
+    }
 }
 
 #[test]
