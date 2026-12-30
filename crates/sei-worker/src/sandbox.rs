@@ -187,7 +187,7 @@ impl Sandbox {
         self.dir.join("home")
     }
 
-    fn tmp(&self) -> PathBuf {
+    pub fn tmp(&self) -> PathBuf {
         self.dir.join("tmp")
     }
 

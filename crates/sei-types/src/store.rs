@@ -485,6 +485,11 @@ pub enum PurgeTarget {
     Session { session: AgentId, shared: bool },
     /// Every version of a file of a Bot, or of one that Bots share.
     File { bot: Option<AgentId>, path: String },
+    /// A version of a file in a project's library as `fil_…@2`, or all of them without that.
+    Library {
+        project: crate::id::ProjectId,
+        file: String,
+    },
 }
 
 /// One sealed archive, as its record names it.
@@ -563,6 +568,15 @@ pub enum PurgeScope {
         /// The Bots that may read it. Their harnesses were told it.
         readers: Vec<AgentId>,
     },
+    Library {
+        project: crate::id::ProjectId,
+        file: String,
+        path: String,
+        versions: Vec<i64>,
+        /// Who opened one of these.
+        readers: Vec<AgentId>,
+        blobs: Vec<String>,
+    },
 }
 
 impl PurgeScope {
@@ -571,7 +585,8 @@ impl PurgeScope {
             Self::Event { readers, .. }
             | Self::Seal { readers, .. }
             | Self::Session { readers, .. }
-            | Self::File { readers, .. } => readers,
+            | Self::File { readers, .. }
+            | Self::Library { readers, .. } => readers,
         }
     }
 
@@ -580,22 +595,23 @@ impl PurgeScope {
             Self::Event { copies, .. }
             | Self::Seal { copies, .. }
             | Self::Session { copies, .. } => copies,
-            Self::File { .. } => &[],
+            Self::File { .. } | Self::Library { .. } => &[],
         }
     }
 
     pub fn blobs(&self) -> &[String] {
         match self {
-            Self::Event { blobs, .. } | Self::Seal { blobs, .. } | Self::Session { blobs, .. } => {
-                blobs
-            }
+            Self::Event { blobs, .. }
+            | Self::Seal { blobs, .. }
+            | Self::Session { blobs, .. }
+            | Self::Library { blobs, .. } => blobs,
             Self::File { .. } => &[],
         }
     }
 
     pub fn seals(&self) -> &[PurgedSeal] {
         match self {
-            Self::Event { .. } | Self::File { .. } => &[],
+            Self::Event { .. } | Self::File { .. } | Self::Library { .. } => &[],
             Self::Seal { seal, .. } => std::slice::from_ref(seal),
             Self::Session { seals, .. } => seals,
         }
@@ -890,6 +906,9 @@ pub struct ProjectSettings {
     /// What other repositories on this machine belong to it, beside the folder of the project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<Repository>,
+    /// What everybody who works in it is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// One of the repositories that a project has here.
@@ -1805,6 +1824,81 @@ pub trait PushStore {
     async fn push_retire(&self, device: crate::id::DeviceId) -> StoreResult<bool>;
     /// The gateway does not know it any more either.
     async fn push_forget(&self, id: &str) -> StoreResult<()>;
+}
+
+/// How far the run of a Task knows what is noted about its project now.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GivenTo {
+    pub task: crate::id::WorkItemId,
+    /// `waiting` until its agent is told what is new, `told` while it takes the turn that it was told
+    /// in, and `answered` once it ended that one.
+    pub state: String,
+    /// The notes that it does not have.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<i64>,
+}
+
+/// What whoever works in a project is told of it.
+pub trait BriefStore {
+    /// For this running turn. `None` if it is of no project.
+    async fn brief(&self, turn: PhysicalSessionId) -> StoreResult<Option<crate::memory::Brief>>;
+    /// The agent of this running turn asks for it, and goes by it from then on.
+    async fn look_at_brief(&self, turn: PhysicalSessionId) -> StoreResult<crate::memory::Brief>;
+    async fn project_context(&self, id: crate::id::ProjectId) -> StoreResult<ProjectContext>;
+}
+
+/// What there is to know about a project, for its owner.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProjectContext {
+    pub instructions: Option<String>,
+    /// What counts now, with what it came of.
+    pub notes: Vec<crate::memory::Note>,
+    /// What counted before, and why it does not any more.
+    pub earlier: Vec<crate::memory::Note>,
+    pub given_to: Vec<GivenTo>,
+}
+
+/// The files that the user keeps with a project.
+pub trait LibraryStore {
+    /// All of them with all their versions, the newest first, also what is left of those that went.
+    async fn library(
+        &self,
+        project: crate::id::ProjectId,
+    ) -> StoreResult<Vec<crate::library::LibraryFile>>;
+    /// The version that `file` names, if it is kept.
+    async fn library_file(
+        &self,
+        project: crate::id::ProjectId,
+        file: &str,
+    ) -> StoreResult<Option<crate::library::LibraryFile>>;
+    /// Keep a new version, whose bytes are stored already. The same once more is the same version.
+    async fn add_to_library(
+        &self,
+        caller: &StoreCaller,
+        project: crate::id::ProjectId,
+        path: (&str, Option<&str>),
+        content: (&str, i64),
+    ) -> StoreResult<crate::library::LibraryFile>;
+    /// Take out one version, or all of them. What works from it waits until another is chosen.
+    async fn remove_from_library(
+        &self,
+        caller: &StoreCaller,
+        project: crate::id::ProjectId,
+        file: &str,
+    ) -> StoreResult<()>;
+    /// What the agent of this running turn may open.
+    async fn library_of_turn(
+        &self,
+        turn: PhysicalSessionId,
+        project: Option<crate::id::ProjectId>,
+    ) -> StoreResult<Vec<crate::library::LibraryFile>>;
+    /// It opens this version.
+    async fn open_from_library(
+        &self,
+        turn: PhysicalSessionId,
+        project: Option<crate::id::ProjectId>,
+        file: &str,
+    ) -> StoreResult<crate::library::LibraryFile>;
 }
 
 /// More repositories for work that is under way.
@@ -3344,7 +3438,7 @@ pub struct WorkInput {
     /// Nothing once it was erased.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// `current`, or `doubted`, `rejected`, `erased`, `unknown` or `not_readable`.
+    /// `current`, or `doubted`, `rejected`, `removed`, `erased`, `unknown` or `not_readable`.
     pub state: String,
     /// A person said that it has to be this version.
     pub fixed: bool,
@@ -5146,7 +5240,8 @@ pub struct NewFinding {
     /// The finding of the same Task that this is a new version of: exactly its newest version, so
     /// that nobody corrects one that they have not read.
     pub replaces: Option<String>,
-    /// The shared results that it builds on, and those it speaks against, by reference.
+    /// The shared results that it builds on, and those it speaks against, by reference. It can also
+    /// speak against a note about the project, by its name.
     pub based_on: Vec<String>,
     pub disputes: Vec<String>,
 }
@@ -5872,14 +5967,14 @@ pub trait MemoryStore {
         bot: AgentId,
         change: &crate::memory::MemoryChange,
     ) -> StoreResult<crate::memory::Memory>;
-    /// Keep what the Bot of this running turn wants to know later. `replaces` names an own note.
+    /// Keep what the Bot of this running turn wants to know later: what the user said, or what a
+    /// result of its Tasks shows. What it only takes to be so, and what is other than the user said,
+    /// the user is asked about.
     async fn remember(
         &self,
         turn: PhysicalSessionId,
-        text: &str,
-        project: Option<crate::id::ProjectId>,
-        replaces: Option<String>,
-    ) -> StoreResult<crate::memory::Note>;
+        wanted: crate::memory::Wanted,
+    ) -> StoreResult<crate::memory::Noted>;
     /// The Bot is told this at the start of a conversation. In one that goes on in `thread`, only
     /// what is new since its last turn there is returned, and nothing in front of a command.
     async fn tell(

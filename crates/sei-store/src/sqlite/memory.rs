@@ -2,13 +2,13 @@
 //! change makes a new version, and the rows of the ones before stay. Only an erasure removes them,
 //! and then from every version.
 use super::{
-    Result, StoreError, StorePool, bots, feed, folder, handoff, limits, pool::Accounts,
-    project::NOW, scope, session,
+    Result, StoreError, StorePool, bots, brief, feed, folder, handoff, limits, pool::Accounts,
+    project::NOW, results, scope, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
-    memory::{self, Done, Heard, Memory, MemoryChange, News, Note, Told, alike},
+    memory::{self, Done, Heard, Memory, MemoryChange, News, Note, Noted, Told, Wanted, alike},
     sanitize::canonical_content_sha256,
     store::{FeedCard, MemoryStore, OwnerSaid, StoreCaller, StoreResult, Tidied, Untidy, Within},
 };
@@ -25,7 +25,7 @@ const SUSPICIOUS: StoreError = StoreError::CannotRun(
 const FULL: &str = "there is no room for more notes; have them tidied up with `sei bot memory tidy`, \
      or forget some";
 
-const NOTE: &str = "n.id,n.text,n.topic,n.author,n.source_json,n.project_id,n.made_at,n.from_version,n.until_version,n.ended_why";
+const NOTE: &str = "n.id,n.text,n.topic,n.author,n.source_json,n.project_id,n.made_at,n.from_version,n.until_version,n.ended_why,n.private";
 
 fn note(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Note, String, Option<String>)> {
     let note = Note {
@@ -39,6 +39,7 @@ fn note(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Note, String, Option<String>
         from_version: r.get(7)?,
         until_version: r.get(8)?,
         ended_why: r.get(9)?,
+        private: r.get(10)?,
     };
     Ok((note, r.get(4)?, r.get(5)?))
 }
@@ -128,13 +129,14 @@ struct New<'a> {
     author: &'a str,
     source: &'a Value,
     project: Option<ProjectId>,
+    private: bool,
 }
 
 fn add(tx: &Transaction<'_>, bot: &str, version: i64, new: &New<'_>) -> Result<i64> {
     tx.execute(
         &format!(
-            "INSERT INTO bot_notes(bot_id,kind,text,topic,author,source_json,project_id,from_version,made_at)
-             VALUES(?,?,?,?,?,?,?,?,{NOW})"
+            "INSERT INTO bot_notes(bot_id,kind,text,topic,author,source_json,project_id,private,from_version,made_at)
+             VALUES(?,?,?,?,?,?,?,?,?,{NOW})"
         ),
         (
             bot,
@@ -144,6 +146,7 @@ fn add(tx: &Transaction<'_>, bot: &str, version: i64, new: &New<'_>) -> Result<i
             new.author,
             new.source.to_string(),
             new.project.map(|id| id.to_string()),
+            new.private,
             version,
         ),
     )?;
@@ -237,6 +240,7 @@ fn change(
                     author: "owner",
                     source: &new.source,
                     project: *project_id,
+                    private: false,
                 };
                 add(tx, bot, version, &new)?;
             }
@@ -253,6 +257,7 @@ fn change(
                 author: "owner",
                 source: &old.source,
                 project: old.project_id,
+                private: old.private,
             };
             add(tx, bot, version, &new)?;
         }
@@ -508,6 +513,7 @@ pub(super) fn edited(
             author: "owner",
             source: &base[*old].source,
             project: base[*old].project_id,
+            private: base[*old].private,
         };
         add(tx, bot, version, &new)?;
     }
@@ -521,6 +527,7 @@ pub(super) fn edited(
             author: "owner",
             source,
             project: *project,
+            private: false,
         };
         add(tx, bot, version, &new)?;
     }
@@ -605,6 +612,7 @@ pub(super) fn specialty(tx: &Transaction<'_>, bot: &str, text: &str, source: &Va
         author: "owner",
         source,
         project: None,
+        private: true,
     };
     add(tx, bot, version, &new).map(drop)
 }
@@ -612,8 +620,19 @@ pub(super) fn specialty(tx: &Transaction<'_>, bot: &str, text: &str, source: &Va
 fn restore(tx: &Transaction<'_>, bot: &str, now: &Memory, version: i64) -> Result<()> {
     let then = at(tx, bot, Some(version))?;
     let same = |one: &Note, other: &Note| {
-        (&one.text, &one.topic, &one.author, one.project_id)
-            == (&other.text, &other.topic, &other.author, other.project_id)
+        (
+            &one.text,
+            &one.topic,
+            &one.author,
+            one.project_id,
+            one.private,
+        ) == (
+            &other.text,
+            &other.topic,
+            &other.author,
+            other.project_id,
+            other.private,
+        )
     };
     if let Some(text) = &then.specialty {
         specialty(tx, bot, text, &json!({ "restored": version }))?;
@@ -633,11 +652,30 @@ fn restore(tx: &Transaction<'_>, bot: &str, now: &Memory, version: i64) -> Resul
                 author: &old.author,
                 source: &old.source,
                 project: old.project_id,
+                private: old.private,
             };
             add(tx, bot, next, &new)?;
         }
     }
     Ok(())
+}
+
+/// Every note there was.
+pub(super) fn history(db: &Connection, bot: &str) -> Result<Vec<Note>> {
+    let mut query = db.prepare(&format!(
+        "SELECT {NOTE} FROM bot_notes n WHERE n.bot_id=? ORDER BY n.id"
+    ))?;
+    let rows = query.query_map([bot], note)?;
+    rows.map(|row| {
+        let (note, source, project) = row?;
+        let project = project.map(|id| id.parse()).transpose();
+        Ok(Note {
+            source: serde_json::from_str(&source)?,
+            project_id: project.map_err(|_| StoreError::Reconcile)?,
+            ..note
+        })
+    })
+    .collect()
 }
 
 /// Not on record as the input is: an erasure of the note could not reach it there.
@@ -648,7 +686,14 @@ fn tell(
     now: &Told,
     input: &str,
 ) -> Result<Option<News>> {
-    let bot = bots::speaking(tx, turn)?;
+    let brief = brief::for_turn(tx, turn)?;
+    let agent = match brief {
+        Some(_) => {
+            let of = "SELECT agent_id FROM physical_sessions WHERE id=?";
+            tx.query_row(of, [turn], |r| r.get(0))?
+        }
+        None => bots::speaking(tx, turn)?,
+    };
     if thread.is_some() && handoff::is_command(input) {
         return Ok(None);
     }
@@ -664,7 +709,7 @@ fn tell(
             "SELECT told_json FROM physical_sessions p WHERE agent_id=? AND id<>? AND native_thread_id=? AND told_json IS NOT NULL
                AND EXISTS(SELECT 1 FROM timeline_events v WHERE v.physical_session_id=p.id AND v.kind='native.confirmed')
              ORDER BY rowid DESC LIMIT 1",
-            (&bot, turn, thread),
+            (&agent, turn, thread),
             |r| r.get(0),
         )
         .optional()?;
@@ -672,7 +717,10 @@ fn tell(
         Some(before) => serde_json::from_str(&before)?,
         // From before there were notes.
         None => Told {
-            role: now.role.clone(),
+            role: match brief {
+                Some(_) => brief::nothing()?,
+                None => now.role.clone(),
+            },
             notes: Vec::new(),
         },
     };
@@ -689,8 +737,13 @@ fn tell(
             news.gone.push(*id);
         }
     }
-    let within = scope::read(scope::of_turn(tx, turn)?.as_deref())?;
-    news.notes = told(tx, &bot, &within)?.notes;
+    news.notes = match brief {
+        Some(brief) => brief.notes,
+        None => {
+            let within = scope::read(scope::of_turn(tx, turn)?.as_deref())?;
+            told(tx, &agent, &within)?.notes
+        }
+    };
     (news.notes).retain(|note| now.notes.contains(&note.id) && !before.notes.contains(&note.id));
     Ok((news != News::default()).then_some(news))
 }
@@ -762,23 +815,55 @@ pub(super) fn wish(tx: &Transaction<'_>, turn: &str, text: &str) -> Result<()> {
     if known(tx, &bot, &all, text, None, None)?.is_some() {
         return Err(StoreError::CannotRun("you have a note that says so"));
     }
-    super::files::wish_note(tx, &bot, turn, text)
+    let wish = Wish {
+        turn: turn.to_owned(),
+        text: text.to_owned(),
+        ..Wish::default()
+    };
+    super::files::wish_note(tx, &bot, &wish)
 }
 
-/// The owner let the Bot note this for all of its projects.
-pub(super) fn for_all(tx: &Transaction<'_>, bot: &str, turn: &str, text: &str) -> Result<()> {
+/// A note that the owner decides about.
+#[derive(Default)]
+pub(super) struct Wish {
+    pub turn: String,
+    pub text: String,
+    /// Without one it is for all.
+    pub project: Option<ProjectId>,
+    pub private: bool,
+    /// The note that it takes the place of, or 0.
+    pub instead: i64,
+    pub result: Option<String>,
+}
+
+/// The owner lets the Bot note this.
+pub(super) fn granted(tx: &Transaction<'_>, bot: &str, wish: &Wish) -> Result<()> {
     let all = at(tx, bot, None)?;
-    if known(tx, bot, &all, text, None, None)?.is_some() {
+    let old = all.notes.iter().find(|note| note.id == wish.instead);
+    if wish.instead > 0 && old.is_none() {
+        return Err(super::files::CHANGED);
+    }
+    known_project(tx, bot, wish.project)?;
+    if known(tx, bot, &all, &wish.text, wish.project, old)?.is_some() {
         return Ok(());
     }
     let version = next(tx, bot)?;
+    if let Some(old) = old {
+        end(tx, old.id, version, "corrected")?;
+    }
+    let mut source = json!({ "turn": wish.turn, "approved": true });
+    if let Some(result) = &wish.result {
+        source["result"] = json!(result);
+        source["tasks"] = json!([results::of_task(tx, result)?]);
+    }
     let new = New {
         kind: "note",
-        text,
-        topic: None,
+        text: &wish.text,
+        topic: old.and_then(|old| old.topic.as_deref()),
         author: "bot",
-        source: &json!({ "turn": turn, "approved": true }),
-        project: None,
+        source: &source,
+        project: wish.project,
+        private: wish.private,
     };
     add(tx, bot, version, &new)?;
     has_room(tx, bot)
@@ -816,16 +901,10 @@ fn known(
     Ok(None)
 }
 
-fn remember(
-    tx: &Transaction<'_>,
-    turn: PhysicalSessionId,
-    text: &str,
-    project: Option<ProjectId>,
-    replaces: Option<&str>,
-) -> Result<Note> {
+fn remember(tx: &Transaction<'_>, turn: PhysicalSessionId, wanted: &Wanted) -> Result<Noted> {
     let turn = turn.to_string();
     let bot = bots::speaking(tx, &turn)?;
-    // Whatever else woke it, only what its owner says to it is worth keeping.
+    // Whatever else woke it, only what its owner says to it is worth keeping, or what a Task shows.
     let (people, others): (i64, i64) = tx.query_row(
         "SELECT count(*) FILTER(WHERE q.origin_device_id IS NOT NULL OR q.origin_local_uid IS NOT NULL),
                 count(*) FILTER(WHERE q.origin_device_id IS NULL AND q.origin_local_uid IS NULL)
@@ -833,29 +912,66 @@ fn remember(
         [&turn],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if people == 0 || others > 0 {
+    if wanted.from.is_none() && !wanted.guessed && (people == 0 || others > 0) {
         return Err(StoreError::CannotRun(
-            "you can only note something in a turn that your owner started",
+            "you can only note something in a turn that your owner started, or name in `from` the \
+             result of a Task of yours that shows it",
         ));
     }
-    let project = only_for(tx, &bot, &turn, project)?;
-    let (text, tasks) = may_note(tx, &bot, &turn, text, project)?;
+    let project = only_for(tx, &bot, &turn, wanted.project)?;
+    let (text, mut tasks) = may_note(tx, &bot, &turn, &wanted.text, project)?;
     let all = at(tx, &bot, None)?;
-    let old = match replaces {
+    let old = match &wanted.replaces {
         None => None,
         Some(name) => {
             let old = all.notes.iter().find(|note| note.name() == name.trim());
-            let old = old.ok_or(StoreError::CannotRun("you have no such note"))?;
-            if old.author != "bot" {
-                return Err(StoreError::CannotRun(
-                    "your owner wrote that note, so only your owner changes it",
-                ));
-            }
-            Some(old)
+            Some(old.ok_or(StoreError::CannotRun("you have no such note"))?)
         }
     };
+    let project = match old {
+        Some(old) if old.project_id.is_some() && old.project_id != project => {
+            return Err(StoreError::CannotRun(
+                "that note is for one project; name the same in `project`",
+            ));
+        }
+        _ => project,
+    };
+    let owners = old.is_some_and(|old| old.author != "bot");
+    let mut source = json!({ "turn": turn });
+    if let Some(result) = &wanted.from {
+        let named = old.map(Note::name);
+        let its = results::shows(tx, &bot, result, named.as_deref())?;
+        if project.is_none_or(|id| id.to_string() != its.project) {
+            return Err(StoreError::CannotRun(
+                "that is from work of one project, so name that one in `project`",
+            ));
+        }
+        source["result"] = json!(result);
+        if !tasks.contains(&its.task) {
+            tasks.push(its.task);
+        }
+    } else if owners && !wanted.guessed {
+        return Err(StoreError::CannotRun(
+            "your owner wrote that note, so only your owner changes it",
+        ));
+    }
+    source["tasks"] = json!(tasks);
     if let Some(same) = known(tx, &bot, &all, text, project, old)? {
-        return Ok(same);
+        return Ok(Noted::Kept(Box::new(same)));
+    }
+    // What a Task found does not count more than what the user said, and a guess counts nothing.
+    let said = old.is_some_and(|old| old.source["result"].is_null());
+    if wanted.guessed || (wanted.from.is_some() && said) {
+        let wish = Wish {
+            turn,
+            text: text.to_owned(),
+            project,
+            private: wanted.private,
+            instead: old.map_or(0, |old| old.id),
+            result: wanted.from.clone(),
+        };
+        super::files::wish_note(tx, &bot, &wish)?;
+        return Ok(Noted::Asked);
     }
     let version = next(tx, &bot)?;
     if let Some(old) = old {
@@ -870,13 +986,15 @@ fn remember(
             text,
             topic: old.and_then(|old| old.topic.as_deref()),
             author: "bot",
-            source: &json!({ "turn": turn, "tasks": tasks }),
+            source: &source,
             project,
+            private: wanted.private,
         },
     )?;
     has_room(tx, &bot)?;
     let mut now = at(tx, &bot, None)?.notes.into_iter();
-    now.find(|note| note.id == id).ok_or(StoreError::Conflict)
+    let kept = now.find(|note| note.id == id).ok_or(StoreError::Conflict)?;
+    Ok(Noted::Kept(Box::new(kept)))
 }
 
 /// How far it was tidied up.
@@ -1063,6 +1181,8 @@ fn hear(
             author: "bot",
             source: &source,
             project,
+            // It was said to the Bot, and nobody was told that others get to know it.
+            private: true,
         };
         add(tx, bot, version, &new)?;
         Ok(None)
@@ -1123,6 +1243,7 @@ fn tidy(
                     author: &old.author,
                     source: &old.source,
                     project: old.project_id,
+                    private: old.private,
                 };
                 add(tx, bot, version, &new)?;
                 moved += 1;
@@ -1272,21 +1393,36 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     Ok(cards.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Nothing stays of what came of this turn, or of a Session that such a turn read.
-pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> Result<()> {
-    let of = "kind='note' AND (source_json->>'$.turn'=?2 OR (?2 IS NULL AND bot_id=?1 AND author='bot')
+/// What came of the turn `?2`, or of a Session `?1` that such a turn read.
+const CAME: &str = "kind='note' AND (source_json->>'$.turn'=?2 OR (?2 IS NULL AND bot_id=?1 AND author='bot')
            OR EXISTS(SELECT 1 FROM json_each(source_json,'$.tasks') t WHERE t.value IN (
                 SELECT id FROM work_items WHERE bound_agent_id=?1 UNION SELECT task_id FROM runs WHERE agent_id=?1)))";
+
+/// The Sessions that were told what [`forget`] takes away.
+pub(super) fn told_that(
+    tx: &Transaction<'_>,
+    agent: &str,
+    turn: Option<&str>,
+) -> Result<Vec<AgentId>> {
+    let which = format!("n.id IN (SELECT id FROM bot_notes WHERE {CAME})");
+    brief::told_of(tx, &which, (agent, turn))
+}
+
+/// Nothing of that stays.
+pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> Result<()> {
     let files: Vec<(String, String)> = tx
         .prepare_cached(&format!(
-            "SELECT DISTINCT bot_id,coalesce('memory/'||topic||'.md','MEMORY.md') FROM bot_notes WHERE {of}"
+            "SELECT DISTINCT bot_id,coalesce('memory/'||topic||'.md','MEMORY.md') FROM bot_notes WHERE {CAME}"
         ))?
         .query_map((agent, turn), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (bot, path) in &files {
         folder::purged(tx, Some(bot), path)?;
     }
-    tx.execute(&format!("DELETE FROM bot_notes WHERE {of}"), (agent, turn))?;
+    tx.execute(
+        &format!("DELETE FROM bot_notes WHERE {CAME}"),
+        (agent, turn),
+    )?;
     super::files::forget(tx, agent, turn)
 }
 
@@ -1304,20 +1440,7 @@ impl MemoryStore for StorePool {
     async fn memory_history(&self, bot: AgentId) -> StoreResult<Vec<Note>> {
         self.reading(move |db| {
             version(db, &bot.to_string())?;
-            let mut query = db.prepare(&format!(
-                "SELECT {NOTE} FROM bot_notes n WHERE n.bot_id=? ORDER BY n.id"
-            ))?;
-            let rows = query.query_map([bot.to_string()], note)?;
-            rows.map(|row| {
-                let (note, source, project) = row?;
-                let project = project.map(|id| id.parse()).transpose();
-                Ok(Note {
-                    source: serde_json::from_str(&source)?,
-                    project_id: project.map_err(|_| StoreError::Reconcile)?,
-                    ..note
-                })
-            })
-            .collect()
+            history(db, &bot.to_string())
         })
         .await
     }
@@ -1334,16 +1457,8 @@ impl MemoryStore for StorePool {
             .await
     }
 
-    async fn remember(
-        &self,
-        turn: PhysicalSessionId,
-        text: &str,
-        project: Option<ProjectId>,
-        replaces: Option<String>,
-    ) -> StoreResult<Note> {
-        let text = text.to_owned();
-        self.queued(move |tx| remember(tx, turn, &text, project, replaces.as_deref()))
-            .await
+    async fn remember(&self, turn: PhysicalSessionId, wanted: Wanted) -> StoreResult<Noted> {
+        self.queued(move |tx| remember(tx, turn, &wanted)).await
     }
 
     async fn tell(

@@ -1,6 +1,8 @@
 //! The Markdown files of Bots: every version of them, who may read a shared one, and what a Bot
 //! would like its owner to change.
-use super::{Result, StoreError, StorePool, bots, feed, folder, memory, project::NOW, session};
+use super::{
+    Result, StoreError, StorePool, bots, brief, feed, folder, memory, project::NOW, session,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     files::{
@@ -433,25 +435,35 @@ fn wish(tx: &Transaction<'_>, turn: &str, path: &str, text: &str, why: &str) -> 
 }
 
 /// One at a time, so that the owner sees each as it is.
-pub(super) fn wish_note(tx: &Transaction<'_>, bot: &str, turn: &str, text: &str) -> Result<()> {
+pub(super) fn wish_note(tx: &Transaction<'_>, bot: &str, wish: &memory::Wish) -> Result<()> {
     let waits = tx
         .prepare_cached("SELECT text FROM bot_rule_wishes WHERE bot_id=? AND path=?")?
         .query_row((bot, MEMORY), |r| r.get::<_, String>(0))
         .optional()?;
     match waits {
-        Some(same) if same == text => return Ok(()),
+        Some(same) if same == wish.text => return Ok(()),
         Some(_) => {
             return Err(StoreError::CannotRun(
-                "the user has not decided yet about the last note that you wanted for all projects",
+                "the user has not decided yet about the last note that you asked them about",
             ));
         }
         None => {}
     }
     tx.execute(
         &format!(
-            "INSERT INTO bot_rule_wishes(id,bot_id,path,base,text,why,turn_id,made_at) VALUES(?,?,?,0,?,'',?,{NOW})"
+            "INSERT INTO bot_rule_wishes(id,bot_id,path,base,text,why,turn_id,project_id,private,result,made_at) VALUES(?,?,?,?,?,'',?,?,?,?,{NOW})"
         ),
-        (format!("rul_{}", ulid::Ulid::generate()), bot, MEMORY, text, turn),
+        (
+            format!("rul_{}", ulid::Ulid::generate()),
+            bot,
+            MEMORY,
+            wish.instead,
+            &wish.text,
+            &wish.turn,
+            wish.project.map(|id| id.to_string()),
+            wish.private,
+            &wish.result,
+        ),
     )?;
     Ok(())
 }
@@ -466,7 +478,19 @@ fn answer(tx: &Transaction<'_>, id: &str, take: bool) -> Result<()> {
     // A later suggestion for the same file has another ID.
     let (bot, path, base, text, turn) = wish.ok_or(CHANGED)?;
     if take && path == MEMORY {
-        memory::for_all(tx, &bot, &turn, &text)?;
+        let rest = "SELECT project_id,private,result FROM bot_rule_wishes WHERE id=?";
+        let (project, private, result): (Option<String>, bool, Option<String>) =
+            tx.query_row(rest, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let project = project.map(|id| id.parse()).transpose();
+        let wish = memory::Wish {
+            turn,
+            text,
+            project: project.map_err(|_| StoreError::Reconcile)?,
+            private,
+            instead: base,
+            result,
+        };
+        memory::granted(tx, &bot, &wish)?;
     } else if take {
         if at(tx, Some(&bot), &path, None)?.version != base {
             return Err(CHANGED);
@@ -486,7 +510,9 @@ fn answer(tx: &Transaction<'_>, id: &str, take: bool) -> Result<()> {
 /// What Bots would like changed in their rules.
 pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut query = db.prepare_cached(
-        "SELECT r.id,r.bot_id,r.path,r.base,r.text,r.why,r.made_at,a.title FROM bot_rule_wishes r JOIN agents a ON a.id=r.bot_id
+        "SELECT r.id,r.bot_id,r.path,r.base,r.text,r.why,r.made_at,a.title,r.project_id,r.private,r.result,
+           (SELECT text FROM bot_notes n WHERE n.id=r.base AND n.until_version IS NULL),(SELECT p.title FROM projects p WHERE p.id=r.project_id)
+         FROM bot_rule_wishes r JOIN agents a ON a.id=r.bot_id
          WHERE a.deleted_at IS NULL AND a.status<>'archived' ORDER BY r.made_at",
     )?;
     let rows = query.query_map([], |r| {
@@ -496,11 +522,38 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             r.get::<_, i64>(3)?,
             (r.get::<_, String>(4)?, r.get::<_, String>(5)?),
             (r.get::<_, String>(6)?, r.get::<_, String>(7)?),
+            (
+                (r.get::<_, Option<String>>(8)?, r.get::<_, bool>(9)?),
+                r.get::<_, Option<String>>(10)?,
+                (
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                ),
+            ),
         ))
     })?;
     let mut cards = Vec::new();
     for row in rows {
-        let ((card_id, bot), path, base, (text, why), (created_at, title)) = row?;
+        let ((card_id, bot), path, base, (text, why), (created_at, title), of) = row?;
+        let ((project, private), result, (now, name)) = of;
+        if let (MEMORY, Some(project)) = (path.as_str(), project) {
+            cards.push(guess(
+                Asks {
+                    card_id,
+                    bot,
+                    title,
+                    project,
+                    name,
+                    text,
+                    now,
+                    base,
+                    private,
+                    result,
+                },
+                created_at,
+            ));
+            continue;
+        }
         if path == MEMORY {
             cards.push(FeedCard {
                 card_id,
@@ -546,6 +599,57 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     Ok(cards)
 }
 
+/// A note about one project that nobody said, or that is other than what the user said.
+struct Asks {
+    card_id: String,
+    bot: String,
+    title: String,
+    project: String,
+    name: Option<String>,
+    text: String,
+    now: Option<String>,
+    base: i64,
+    private: bool,
+    result: Option<String>,
+}
+
+fn guess(asks: Asks, created_at: String) -> FeedCard {
+    let (title, name) = (asks.title, asks.name.unwrap_or_default());
+    let old = asks.base > 0 && asks.now.is_none();
+    let why = match (&asks.result, asks.base) {
+        (Some(_), 0) => "work on a Task showed it",
+        (Some(_), _) => "work on a Task showed something else than what you said before",
+        (None, _) => "nobody said so: it is what the Bot takes to be your wish",
+    };
+    let who = match asks.private {
+        true => "only the Bot goes by it then",
+        false => "whoever works on its Tasks in the project is told it then",
+    };
+    FeedCard {
+        card_id: asks.card_id,
+        kind: "rules".into(),
+        version: String::new(),
+        needs_you: true,
+        title: format!("{title} would like to go by this in {name} from now on"),
+        project_id: asks.project.parse().ok(),
+        work_item_id: None,
+        session_id: None,
+        lead: Some(asks.bot),
+        options: vec![
+            feed::option(
+                "approve",
+                "Go by it from now on",
+                old.then_some("the note that it would take the place of was changed since"),
+            ),
+            feed::option("decline", "Do not", None),
+        ],
+        details: json!({ "path": MEMORY, "why": format!("{why}; {who}"), "now": asks.now,
+            "wanted": asks.text, "result": asks.result }),
+        blocks: 0,
+        created_at,
+    }
+}
+
 /// Whoever may read the file now, and the newest version of it. What was in it in any version goes.
 pub(super) fn all_of(
     db: &Connection,
@@ -566,6 +670,12 @@ pub(super) fn all_of(
     };
     let through = through.filter(|_| there > 0).ok_or(NONE)?;
     let readers = match bot {
+        // And who was told its notes for work.
+        Some(bot) if of_notes(path) => {
+            let which = "n.bot_id=?1 AND n.from_version<=?3 AND CASE ?2 WHEN 'MEMORY.md' THEN n.topic IS NULL ELSE 'memory/'||n.topic||'.md'=?2 END";
+            let args = (bot.to_string(), path, through);
+            [vec![bot], brief::told_of(db, which, args)?].concat()
+        }
         Some(bot) => vec![bot],
         // shortcut: not the Bots that could read it once and no longer can; record every reader if
         // somebody needs their harnesses' records found too.

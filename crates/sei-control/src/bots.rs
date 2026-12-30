@@ -244,7 +244,20 @@ pub async fn answer(
             let replaces = asked["replaces"].as_str().map(str::trim);
             let replaces = replaces.filter(|name| !name.is_empty()).map(str::to_owned);
             let turn = session.physical_session_id;
-            Ok(note(&store.remember(turn, &text, project, replaces).await?))
+            let from = asked["from"].as_str().map(str::trim);
+            let wanted = sei_types::memory::Wanted {
+                text,
+                project,
+                replaces,
+                from: from.filter(|name| !name.is_empty()).map(str::to_owned),
+                private: asked["private"] == true,
+                guessed: asked["guessed"] == true,
+            };
+            Ok(match store.remember(turn, wanted).await? {
+                sei_types::memory::Noted::Kept(kept) => note(&kept),
+                sei_types::memory::Noted::Asked => json!({ "state": "asked",
+                    "note": "The user sees exactly this text and decides. Until then it does not count." }),
+            })
         }
         Some("sei_recall") => {
             let topic = asked["topic"].as_str().unwrap_or_default().trim();

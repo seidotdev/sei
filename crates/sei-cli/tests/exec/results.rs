@@ -126,11 +126,7 @@ fn work_is_based_on_the_version_that_was_named_until_a_doubt_about_it_is_settled
     good(&["tasks", "approve", &built]);
     assert_eq!(run(dir, &built, &[]).0, 0);
     let sent = || fs::read_to_string(log.with_extension("log.sent")).unwrap();
-    assert!(
-        sent().contains("Work from exactly these results"),
-        "{}",
-        sent()
-    );
+    assert!(sent().contains("Work from exactly these"), "{}", sent());
     assert!(sent().contains("> Wait 40 ms"), "{}", sent());
 
     let doubt = json!({ "result": result, "why": "The server counts in seconds." });

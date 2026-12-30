@@ -92,6 +92,53 @@ fn show(memory: &Value) {
     }
 }
 
+/// What there is to know about a project.
+pub fn context(all: &Value, history: bool) {
+    if let Some(said) = all["instructions"].as_str() {
+        println!("# To everybody who works in it\n\n{}\n", plain(said));
+    }
+    println!("# Notes\n");
+    let list = |name: &str| all[name].as_array().into_iter().flatten();
+    let earlier = list("earlier").filter(|_| history);
+    for note in list("notes").chain(earlier) {
+        let gone = match note["ended_why"].as_str() {
+            Some(why) => format!("  (no more: {why})"),
+            None => String::new(),
+        };
+        println!(
+            "n{}  {}  by {}  {}{gone}",
+            note["id"],
+            text(note, "made_at"),
+            text(note, "author"),
+            crate::line(text(note, "text")),
+        );
+        if let Some(result) = note["source"]["result"].as_str() {
+            println!("    from {}", crate::line(result));
+        }
+    }
+    for one in list("given_to") {
+        println!(
+            "    {}  {}",
+            text(one, "task"),
+            match text(one, "state") {
+                "waiting" => "is told what is new before it goes on",
+                "told" => "has all of it, and works",
+                _ => "has all of it, and answered",
+            }
+        );
+    }
+    println!("\n# What was found out and delivered\n");
+    for one in list("results") {
+        println!(
+            "{}  {}  {}  {}",
+            text(one, "result"),
+            text(one, "kind"),
+            text(one, "state"),
+            crate::line(text(one, "title"))
+        );
+    }
+}
+
 async fn change(home: &Path, bot: &str, params: Value) -> Done {
     by_a_person().map_err(fail)?;
     let mut params = params;

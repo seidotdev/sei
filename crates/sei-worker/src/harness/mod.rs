@@ -7,7 +7,7 @@ mod claude;
 mod codex;
 mod diary;
 pub use agui::{ASKS, PANEL, fits_answer};
-pub use diary::{CODE, SHARED};
+pub use diary::{CODE, LIBRARY, SHARED};
 pub mod installer;
 mod lines;
 mod pi;
@@ -1205,7 +1205,40 @@ struct Approvals {
     policy: Policy,
     cwd: PathBuf,
     state: Mutex<Asked>,
+    saved: Arc<Mutex<Saved>>,
     changed: Notify,
+}
+
+/// The files of the project's library that the running turn has here.
+#[derive(Default)]
+struct Saved {
+    open: bool,
+    /// Where they go, instead of the usual place for what is temporary.
+    within: Option<PathBuf>,
+    folder: Option<tempfile::TempDir>,
+}
+
+impl Saved {
+    fn folder(&mut self) -> io::Result<&Path> {
+        if self.folder.is_none() {
+            let mut new = tempfile::Builder::new();
+            new.prefix("library-");
+            self.folder = Some(match &self.within {
+                Some(within) => new.tempdir_in(within)?,
+                None => new.tempdir()?,
+            });
+        }
+        Ok(self.folder.as_ref().expect("just made").path())
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        // A harness may name it by where it really is.
+        let folder = self
+            .folder
+            .as_ref()
+            .and_then(|at| at.path().canonicalize().ok());
+        folder.is_some_and(|at| path.canonicalize().is_ok_and(|path| path.starts_with(at)))
+    }
 }
 
 #[derive(Default)]
@@ -1229,6 +1262,10 @@ impl Approvals {
     fn new(policy: Policy, cwd: PathBuf) -> Self {
         Self {
             policy,
+            saved: Arc::new(Mutex::new(Saved {
+                within: (Sandbox::of(&cwd).ok().flatten()).map(|sandbox| sandbox.tmp()),
+                ..Saved::default()
+            })),
             cwd,
             state: Mutex::default(),
             changed: Notify::new(),
@@ -1236,6 +1273,7 @@ impl Approvals {
     }
 
     fn open(&self, out: &mpsc::Sender<Out>, allow: Vec<String>) {
+        self.saved.lock().unwrap().open = true;
         *self.state.lock().unwrap() = Asked {
             open: true,
             out: Some(out.clone()),
@@ -1257,6 +1295,9 @@ impl Approvals {
         state.open = false;
         // The turn's reports end when nobody holds this any more.
         state.out = None;
+        // What was erased in the library is then not here either.
+        let mut saved = self.saved.lock().unwrap();
+        (saved.open, saved.folder) = (false, None);
     }
 
     /// Whether a turn is running that may still be given anything.
@@ -1305,6 +1346,7 @@ impl Approvals {
             return false;
         }
         let decision = match target {
+            Some((path, Access::Read)) if self.saved.lock().unwrap().has(path) => Decision::Allow,
             Some((path, access)) => self.policy.decide(path, access, subagent),
             None if self.policy.interactive => Decision::Ask,
             None => Decision::FailClosed,

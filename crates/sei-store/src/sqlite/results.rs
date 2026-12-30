@@ -2,7 +2,7 @@
 //! came of. Another one sees it only while the user shares it and lets this project's agents read;
 //! the search index only suggests what may match, and every answer is made from the rows here.
 use super::{
-    Result, StoreError, StorePool, bots, bots::IN_SCOPE, feed, inputs, project::NOW, ways,
+    Result, StoreError, StorePool, bots, bots::IN_SCOPE, brief, feed, inputs, project::NOW, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -96,6 +96,9 @@ pub(super) struct Entry {
     based_on: Vec<Cited>,
     #[serde(default)]
     disputes: Vec<Cited>,
+    /// The notes about the project, by their names, that it speaks against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    against_notes: Vec<String>,
 }
 
 impl Entry {
@@ -158,7 +161,13 @@ pub(super) fn found(db: &Connection, bot: &str) -> Result<Vec<(String, (String, 
             (all.iter()).any(|o| o.artifact_id == e.artifact_id && o.version > e.version)
         };
         let its = (all.iter().rev()).filter(|e| e.kind == "finding" && e.stands() && !newer(e));
-        found.extend(its.map(|e| (task.clone(), (e.reference(), e.title.clone()))));
+        found.extend(its.map(|e| {
+            let title = match e.against_notes.is_empty() {
+                true => e.title.clone(),
+                false => format!("Corrects {}: {}", e.against_notes.join(", "), e.title),
+            };
+            (task.clone(), (e.reference(), title))
+        }));
     }
     Ok(found)
 }
@@ -292,11 +301,21 @@ impl Board {
 /// The Task whose Session takes this turn, and its project. None for one that holds what somebody
 /// outside wrote, or that heard from such a one.
 pub(super) fn worker(db: &Connection, turn: &str) -> Result<Option<(String, String)>> {
+    let runs = "s.id=a.active_physical_session_id AND s.status='delivering' AND a.status='running'";
+    working(db, turn, runs)
+}
+
+/// The same for a turn that may be over.
+pub(super) fn worked(db: &Connection, turn: &str) -> Result<Option<String>> {
+    Ok(working(db, turn, "true")?.map(|(task, _)| task))
+}
+
+fn working(db: &Connection, turn: &str, when: &str) -> Result<Option<(String, String)>> {
     Ok(db
         .prepare_cached(&format!(
-            "SELECT w.id,w.project_id FROM agents a JOIN physical_sessions s ON s.id=a.active_physical_session_id
+            "SELECT w.id,w.project_id FROM agents a JOIN physical_sessions s ON s.agent_id=a.id
              JOIN work_items w ON w.bound_agent_id=a.id AND w.project_id IS NOT NULL
-             WHERE s.id=? AND s.status='delivering' AND a.kind='session' AND a.status='running' AND a.deleted_at IS NULL
+             WHERE s.id=? AND {when} AND a.kind='session' AND a.deleted_at IS NULL
                AND NOT {OUTSIDE} AND NOT {HEARD}
              ORDER BY w.active_agent_id IS a.id DESC,w.rowid DESC LIMIT 1"
         ))?
@@ -305,7 +324,7 @@ pub(super) fn worker(db: &Connection, turn: &str) -> Result<Option<(String, Stri
 }
 
 /// The project whose shared results this turn may read. `asked` is only a wish.
-fn readable(
+pub(super) fn readable(
     db: &Connection,
     turn: PhysicalSessionId,
     asked: Option<ProjectId>,
@@ -378,6 +397,7 @@ fn add(
     (title, summary): (&str, &str),
     replaces: Option<&str>,
     [based_on, disputes]: [Vec<Cited>; 2],
+    against_notes: Vec<String>,
 ) -> Result<Shared> {
     let mut entries = load(tx, task)?;
     let digest = canonical_content_sha256(&json!([title, summary]))?;
@@ -390,7 +410,11 @@ fn add(
     };
     // Asked again after a lost answer, or with nothing new to say.
     let same = |e: &&Entry| {
-        e.digest == digest && e.stands() && e.based_on == based_on && e.disputes == disputes
+        e.digest == digest
+            && e.stands()
+            && e.based_on == based_on
+            && e.disputes == disputes
+            && e.against_notes == against_notes
     };
     let again = match (before, replaces) {
         (Some(newest), Some(old)) => {
@@ -442,6 +466,7 @@ fn add(
         turn: turn.into(),
         based_on,
         disputes,
+        against_notes,
     };
     let result = entry.reference();
     entries.push(entry);
@@ -495,13 +520,24 @@ fn share(tx: &Transaction<'_>, turn: PhysicalSessionId, new: &NewFinding) -> Res
             "a finding has a title of up to 200 bytes and a summary of up to 2000",
         ));
     }
-    let cites = !(new.based_on.is_empty() && new.disputes.is_empty());
+    let (against, disputes): (Vec<String>, Vec<String>) =
+        (new.disputes.iter().cloned()).partition(|name| !name.starts_with("art_"));
+    if !against.is_empty() {
+        let known = brief::for_turn(tx, &turn)?.unwrap_or_default().notes;
+        // Who reads an old note does not know what it is now, so it cannot speak against that.
+        if (against.iter()).any(|name| !known.iter().any(|note| note.name() == *name)) {
+            return Err(StoreError::CannotRun(
+                "there is no such note about the project now; `sei_project_notes` shows those that count",
+            ));
+        }
+    }
+    let cites = !(new.based_on.is_empty() && disputes.is_empty());
     let cited = match cites {
         false => [Vec::new(), Vec::new()],
         true => {
             readable(tx, turn.parse().map_err(|_| StoreError::Reconcile)?, None)?;
             let board = Board::load(tx, &project, &ways::hidden(tx, &task)?)?;
-            [board.cite(&new.based_on)?, board.cite(&new.disputes)?]
+            [board.cite(&new.based_on)?, board.cite(&disputes)?]
         }
     };
     let replaces = new.replaces.as_deref();
@@ -512,7 +548,67 @@ fn share(tx: &Transaction<'_>, turn: PhysicalSessionId, new: &NewFinding) -> Res
         (title, summary),
         replaces,
         cited,
+        against,
     )
+}
+
+/// Where a result came of.
+pub(super) struct Its {
+    pub task: String,
+    pub project: String,
+}
+
+/// A Task of the Bot's shows this: the result stands, nobody outside wrote what it is about, and it is
+/// against exactly the note `instead` as that is now, if it is to take its place.
+pub(super) fn shows(
+    db: &Connection,
+    bot: &str,
+    result: &str,
+    instead: Option<&str>,
+) -> Result<Its> {
+    let none = StoreError::CannotRun(
+        "no open or finished Task of yours has that result, or it was rejected, erased or doubted, or \
+         somebody outside wrote a part of it",
+    );
+    let found: Option<(String, String)> = db
+        .prepare_cached(&format!(
+            "SELECT w.id,w.project_id FROM work_items w,json_each(w.artifacts_json) e WHERE w.owner_agent_id=?1 AND NOT {OUTSIDE}
+               AND w.project_id IS NOT NULL AND e.value->>'$.artifact_id'||'@'||(e.value->>'$.version')=?2 LIMIT 1"
+        ))?
+        .query_row((bot, result), |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((task, project)) = found else {
+        return Err(none);
+    };
+    let all = load(db, &task)?;
+    let entry = all
+        .iter()
+        .find(|e| e.reference() == result)
+        .ok_or(StoreError::Reconcile)?;
+    let newer = |o: &Entry| o.artifact_id == entry.artifact_id && o.version > entry.version;
+    if !entry.stands() || entry.doubt.is_some() || all.iter().any(newer) {
+        return Err(none);
+    }
+    if let Some(name) = instead
+        && !entry.against_notes.iter().any(|other| other == name)
+    {
+        return Err(StoreError::CannotRun(
+            "that result was not made about this note as it is now, so it may be older than the note; \
+             check it, or note it beside this one",
+        ));
+    }
+    Ok(Its { task, project })
+}
+
+/// The Task that a result is of.
+pub(super) fn of_task(db: &Connection, result: &str) -> Result<Option<String>> {
+    let id = result.split('@').next().unwrap_or_default();
+    Ok(db
+        .prepare_cached(
+            "SELECT w.id FROM work_items w,json_each(w.artifacts_json) e WHERE e.value->>'$.artifact_id'=? LIMIT 1",
+        )?
+        .query_row([id], |r| r.get(0))
+        .optional()?)
 }
 
 /// A Task or Goal is as open as its project when it is made.
@@ -573,6 +669,7 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
         (&title, &summary),
         before.as_deref(),
         [based_on, Vec::new()],
+        Vec::new(),
     )?;
     Ok(())
 }
@@ -605,6 +702,7 @@ pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
                 turn: String::new(),
                 based_on: Vec::new(),
                 disputes: Vec::new(),
+                against_notes: Vec::new(),
             };
         }
         save(tx, &task, &entries)?;

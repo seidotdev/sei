@@ -155,6 +155,16 @@ fn show(review: &Value, vendor: bool) {
              folder` made. An editor may still have the text open: Sei asks you before it takes over \
              what is saved there again."
         );
+    } else if scope["kind"] == "library" {
+        eprintln!(
+            "This permanently erases {} from the project's library, versions {}. Tasks that work from \
+             it wait until you choose something else for them.",
+            text(&scope["path"]),
+            all(&scope["versions"])
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     } else {
         eprintln!(
             "This permanently empties all that {} wrote itself: {} events and {} archives.",

@@ -1,8 +1,8 @@
 //! Owner-confirmed permanent purge. Each purge first publishes an immutable out-of-database
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, failures, files, gates, inputs, origins,
-    project, race, review, segment, session, steps,
+    Result, StoreError, StorePool, authorization, branch, failures, files, gates, inputs, library,
+    memory, origins, project, race, review, segment, session, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -302,6 +302,7 @@ fn whole(tx: &Transaction<'_>, session: AgentId, shared: bool) -> Result<PurgeSc
     for copy in &copies {
         add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
     }
+    add(&mut all, memory::told_that(tx, &me, None)?);
     Ok(PurgeScope::Session {
         agent: session,
         copies,
@@ -368,6 +369,9 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             for copy in &copies {
                 add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
             }
+            if let Some(turn) = &turn {
+                add(&mut all, memory::told_that(tx, &writer, Some(turn))?);
+            }
             Ok(PurgeScope::Event {
                 event_id: *event,
                 writer: parse(writer)?,
@@ -393,6 +397,7 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             for copy in &copies {
                 add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
             }
+            add(&mut all, memory::told_that(tx, &agent, None)?);
             Ok(PurgeScope::Seal {
                 agent: parse(agent)?,
                 copies,
@@ -409,6 +414,17 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
                 path: path.clone(),
                 through,
                 readers,
+            })
+        }
+        PurgeTarget::Library { project, file } => {
+            let (path, versions, readers, blobs) = library::all_of(tx, *project, file)?;
+            Ok(PurgeScope::Library {
+                project: *project,
+                file: file.clone(),
+                path,
+                versions,
+                readers,
+                blobs,
             })
         }
     }
@@ -433,7 +449,7 @@ fn present_readers(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<Agent
         PurgeScope::Session { ranges, .. } => {
             places.extend(ranges.iter().map(|range| (&range.segment, range.from)));
         }
-        PurgeScope::File { .. } => {}
+        PurgeScope::File { .. } | PurgeScope::Library { .. } => {}
     }
     let mut all = Vec::new();
     for (segment, from) in places {
@@ -473,6 +489,9 @@ fn review(tx: &Transaction<'_>, caller: &StoreCaller, target: &PurgeTarget) -> R
     events += u64::from(matches!(scope, PurgeScope::Event { .. }));
     if let PurgeTarget::File { bot, path } = target {
         events = files::all_of(tx, *bot, path)?.1;
+    }
+    if let PurgeScope::Library { versions, .. } = &scope {
+        events = versions.len() as u64;
     }
     if let PurgeScope::Session { ranges, .. } = &scope {
         for PurgedRange {
@@ -589,6 +608,14 @@ fn is_of(target: &PurgeTarget, scope: &PurgeScope) -> bool {
                 bot: of, path: was, ..
             },
         ) => bot == of && path == was,
+        (
+            PurgeTarget::Library { project, file },
+            PurgeScope::Library {
+                project: of,
+                file: was,
+                ..
+            },
+        ) => project == of && file == was,
         _ => false,
     }
 }
@@ -791,7 +818,9 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
 /// still reads.
 fn snapshots(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<String>> {
     let (agent, ranges) = match scope {
-        PurgeScope::Event { .. } | PurgeScope::File { .. } => return Ok(Vec::new()),
+        PurgeScope::Event { .. } | PurgeScope::File { .. } | PurgeScope::Library { .. } => {
+            return Ok(Vec::new());
+        }
         PurgeScope::Seal { agent, .. } => (agent, &[][..]),
         PurgeScope::Session { agent, ranges, .. } => (agent, &ranges[..]),
     };
@@ -972,6 +1001,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             readers,
             ..
         } => {
+            let told = memory::told_that(tx, &agent.to_string(), None)?;
             for seal in seals {
                 forget_archive(tx, *agent, seal)?;
             }
@@ -980,8 +1010,10 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             while empty_some(tx, ranges)? {}
             forget_session(tx, *agent)?;
             invalidate_bindings(tx, &more)?;
-            // Who was only given something to work from has a title of its own.
-            let given = |id: &AgentId| copies.iter().any(|copy| copy.writer == *id && id != agent);
+            // Who was only given something to work from, or told a note, has a title of its own.
+            let given = |id: &AgentId| {
+                id != agent && (copies.iter().any(|copy| copy.writer == *id) || told.contains(id))
+            };
             for reader in readers.iter().filter(|id| !given(id)) {
                 // A title is the first words of a prompt, and a fork has its source's.
                 tx.execute(
@@ -1004,6 +1036,15 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
         } => {
             let bot = bot.map(|id| id.to_string());
             files::erase(tx, bot.as_deref(), path, *through)?;
+            invalidate_bindings(tx, readers)?;
+        }
+        PurgeScope::Library {
+            file,
+            versions,
+            readers,
+            ..
+        } => {
+            library::erase(tx, file, versions)?;
             invalidate_bindings(tx, readers)?;
         }
     }
@@ -1031,7 +1072,7 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
         // An archive has a record of its own.
         PurgeScope::Seal { .. } => Ok(()),
         PurgeScope::Session { agent, .. } => leave_trace(tx, agent, "session_purged"),
-        PurgeScope::File { bot: None, .. } => Ok(()),
+        PurgeScope::File { bot: None, .. } | PurgeScope::Library { .. } => Ok(()),
         PurgeScope::File {
             bot: Some(bot),
             path,

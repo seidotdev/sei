@@ -18,7 +18,7 @@ use sei_types::{
         FlowId, ProjectId, QueueItemId, WorkItemId, WorkspaceId,
     },
     limit::{Reached, Window},
-    memory::{Memory, MemoryChange, NewNote, Note},
+    memory::{Memory, MemoryChange, NewNote, Note, Noted, Wanted},
     policy::OutboundGrant,
     schema::{
         ActorKind, BotRole, CheckoutKind, DiaryChannel, ProjectKind, QueueItemStatus, TrustRole,
@@ -376,7 +376,11 @@ impl Space {
     }
 
     fn ran(&self, run: RunStarted, outcome: Outcome) {
-        block_on(self.pool.claim_step(&run.session, "d")).unwrap();
+        self.stepped(&run.session, outcome);
+    }
+
+    fn stepped(&self, turn: &DelegatedSession, outcome: Outcome) {
+        block_on(self.pool.claim_step(turn, "d")).unwrap();
         let end = TurnSettlement {
             outcome,
             reason: "test".into(),
@@ -387,7 +391,7 @@ impl Space {
             usage: None,
             cause: None,
         };
-        block_on(self.pool.finish_step(&run.session, end, None)).unwrap();
+        block_on(self.pool.finish_step(turn, end, None)).unwrap();
     }
 
     fn set(&self, key: &str, task: WorkItemId, to: WorkItemChange) -> Answer<()> {
@@ -6398,7 +6402,20 @@ impl Space {
         project: Option<ProjectId>,
         replaces: Option<String>,
     ) -> Answer<Note> {
-        block_on((self.pool).remember(turn.physical_session_id, text, project, replaces))
+        let wanted = Wanted {
+            text: text.into(),
+            project,
+            replaces,
+            ..Wanted::default()
+        };
+        match self.wants_noted(turn, wanted)? {
+            Noted::Kept(note) => Ok(*note),
+            Noted::Asked => panic!("nobody is asked about this"),
+        }
+    }
+
+    fn wants_noted(&self, turn: &DelegatedSession, wanted: Wanted) -> Answer<Noted> {
+        block_on((self.pool).remember(turn.physical_session_id, wanted))
     }
 }
 
@@ -15064,6 +15081,7 @@ mod projects {
             goes_on_after_limit: false,
             quiet: true,
             repositories: Vec::new(),
+            instructions: None,
         };
         set(&to).unwrap();
         let title = to.title.trim().to_owned();
@@ -15293,5 +15311,455 @@ mod projects {
                 .unwrap()
         });
         assert_eq!(ended.count(), 1);
+    }
+}
+
+/// What whoever works in a project is told of it.
+mod context {
+    use super::*;
+    use sei_store::BriefStore;
+    use sei_types::memory::{Brief, News};
+
+    impl Space {
+        fn brief(&self, turn: &DelegatedSession) -> Brief {
+            block_on(self.pool.brief(turn.physical_session_id))
+                .unwrap()
+                .unwrap()
+        }
+
+        /// Its agent is told what counts now, in this thread.
+        fn is_told(&self, turn: &DelegatedSession, thread: Option<&str>) -> Option<News> {
+            let (id, told) = (turn.physical_session_id, self.brief(turn).told);
+            let thread = thread.map(str::to_owned);
+            block_on(MemoryStore::tell(&self.pool, id, thread, told, "go on")).unwrap()
+        }
+
+        fn everybody(&self, text: Option<&str>) {
+            let mut to = block_on(self.pool.project_settings(self.a)).unwrap();
+            to.instructions = text.map(str::to_owned);
+            block_on((self.pool).set_project_settings(&StoreCaller::Host, self.a, &to)).unwrap();
+        }
+
+        /// The owner notes this for the project.
+        fn rules_there(&self, bot: AgentId, text: &str) -> i64 {
+            let change = MemoryChange::Add {
+                notes: vec![NewNote {
+                    text: text.into(),
+                    source: json!({}),
+                }],
+                project_id: Some(self.a),
+            };
+            let key = ulid::Ulid::generate().to_string();
+            let memory = self.writes(bot, &key, change).unwrap();
+            memory.notes.last().unwrap().id
+        }
+
+        fn stands(&self) -> Vec<(String, Vec<i64>)> {
+            let all = block_on(self.pool.project_context(self.a)).unwrap();
+            let all = all.given_to.into_iter();
+            all.map(|one| (one.state, one.waiting)).collect()
+        }
+
+        /// A turn that no person started.
+        fn woken_there(&self, bot: AgentId) -> DelegatedSession {
+            let turn = self.turn(bot, "woken", false);
+            let sql = "UPDATE agent_queue_items SET origin_local_uid=NULL,origin_device_id=NULL WHERE agent_id=?";
+            self.db().execute(sql, [bot.to_string()]).unwrap();
+            turn
+        }
+
+        fn is_done(&self, task: WorkItemId) -> bool {
+            let sql = "SELECT outcome IS NOT NULL FROM runs WHERE task_id=?";
+            (self.db())
+                .query_row(sql, [task.to_string()], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn asked_to_note(&self) -> Vec<FeedCard> {
+            let all = self.cards().into_iter();
+            all.filter(|card| card.kind == "rules").collect()
+        }
+    }
+
+    fn texts(brief: &Brief) -> Vec<&str> {
+        brief.notes.iter().map(|note| note.text.as_str()).collect()
+    }
+
+    #[test]
+    fn what_counts_in_a_project_is_told_to_its_work_and_a_change_before_that_is_done() {
+        let s = space();
+        let lead = s.coordinator();
+        s.everybody(Some("Write British English."));
+        let old = s.rules_there(lead, "Keep Python 3.9.");
+        s.adds_note(lead, "The user likes short answers.");
+        let talk = s.turn(lead, "talk", true);
+        let quiet = Wanted {
+            text: "The client is about to leave.".into(),
+            project: Some(s.a),
+            private: true,
+            ..Wanted::default()
+        };
+        s.wants_noted(&talk, quiet).unwrap();
+        s.end(&talk, Outcome::Succeeded);
+
+        let (port, run) = s.at_work(&task(&s, "port"));
+        let brief = s.brief(&run.session);
+        assert_eq!(
+            brief.instructions.as_deref(),
+            Some("Write British English.")
+        );
+        assert_eq!(
+            texts(&brief),
+            ["Keep Python 3.9."],
+            "no more than is for them"
+        );
+        assert_eq!(s.is_told(&run.session, None), None);
+        assert_eq!(s.stands(), [("told".to_owned(), vec![])]);
+
+        let change = MemoryChange::Correct {
+            note: old,
+            text: "Python 3.9 is not needed any more.".into(),
+        };
+        let memory = s.writes(lead, "correct", change).unwrap();
+        let new = memory.notes.iter().map(|note| note.id).max().unwrap();
+        assert_eq!(s.stands(), [("waiting".to_owned(), vec![new])]);
+        let session = run.session.session_id;
+        s.ran(run, Outcome::Succeeded);
+        assert!(!s.is_done(port), "it goes by what does not count any more");
+        let (turn, prompt) = block_on(s.pool.open_step(session)).unwrap();
+        assert!(
+            prompt.contains("noted about the project changed"),
+            "{prompt}"
+        );
+        let brief = s.brief(&turn);
+        assert_eq!(texts(&brief), ["Python 3.9 is not needed any more."]);
+        s.is_told(&turn, None);
+        assert_eq!(s.stands(), [("told".to_owned(), vec![])]);
+        s.stepped(&turn, Outcome::Succeeded);
+        assert_eq!(s.due(), 0);
+        assert!(s.is_done(port));
+
+        // What is said to everybody counts in the same way, and what is asked for counts as told.
+        let (_, run) = s.at_work(&task(&s, "next"));
+        s.is_told(&run.session, None);
+        s.everybody(None);
+        assert_eq!(s.stands()[0].0, "waiting");
+        let seen = block_on(s.pool.look_at_brief(run.session.physical_session_id)).unwrap();
+        assert_eq!(seen.instructions, None);
+        assert_eq!(s.stands()[0].0, "told");
+        let ran = run.session.session_id;
+        s.ran(run, Outcome::Succeeded);
+        assert!(
+            block_on(s.pool.open_step(ran)).is_err(),
+            "nothing is left to say"
+        );
+    }
+
+    #[test]
+    fn a_result_changes_a_note_only_as_it_is_now_and_never_what_the_user_said() {
+        let s = space();
+        let lead = s.coordinator();
+        s.rules_there(lead, "Deploy on Fridays.");
+        let (_, run) = s.at_work(&task(&s, "look"));
+        s.is_told(&run.session, None);
+        let name = s.brief(&run.session).notes[0].name();
+        let against = |note: &str, title: &str| NewFinding {
+            disputes: vec![note.to_owned()],
+            ..noted(title)
+        };
+        let wrong = s.finds(&run.session, &against("n99#0000", "No"));
+        assert!(why(wrong).contains("no such note"));
+        let said = s
+            .finds(&run.session, &against(&name, "Friday is closed"))
+            .unwrap();
+
+        // Nobody spoke to it: it was only woken.
+        let turn = s.woken_there(lead);
+        let notes = |text: &str, replaces: Option<&str>, from: Option<&str>| {
+            let wanted = Wanted {
+                text: text.into(),
+                project: Some(s.a),
+                replaces: replaces.map(str::to_owned),
+                from: from.map(str::to_owned),
+                ..Wanted::default()
+            };
+            s.wants_noted(&turn, wanted)
+        };
+        assert!(why(notes("Just so.", None, None)).contains("your owner started"));
+        assert!(why(notes("Just so.", None, Some("art_x@1"))).contains("has that result"));
+        // The user said that, so the user is asked.
+        let asked = notes("Deploy on Mondays.", Some(&name), Some(&said.result)).unwrap();
+        assert_eq!(asked, Noted::Asked);
+        let texts = || -> Vec<String> {
+            let all = block_on(s.pool.project_context(s.a)).unwrap().notes;
+            all.into_iter().map(|note| note.text).collect()
+        };
+        assert_eq!(texts(), ["Deploy on Fridays."]);
+        let [card] = &s.asked_to_note()[..] else {
+            panic!("one card")
+        };
+        assert_eq!(card.details["now"], "Deploy on Fridays.");
+        assert_eq!(card.details["result"], json!(said.result));
+        block_on(s.pool.answer_rules(&card.card_id, true)).unwrap();
+        assert_eq!(texts(), ["Deploy on Mondays."]);
+
+        // What came of a result gives way to another one, if that is about it as it is now.
+        let kept = |noted: Noted| match noted {
+            Noted::Kept(note) => note,
+            Noted::Asked => panic!("nobody has to be asked"),
+        };
+        let first = s.finds(&run.session, &noted("The cache is cold")).unwrap();
+        let cold = kept(notes("The cache is cold.", None, Some(&first.result)).unwrap());
+        let late = s
+            .finds(&run.session, &against(&cold.name(), "It is warm"))
+            .unwrap();
+        let other = s
+            .finds(&run.session, &against(&cold.name(), "It is hot"))
+            .unwrap();
+        let hot = notes("The cache is hot.", Some(&cold.name()), Some(&other.result));
+        let hot = kept(hot.unwrap());
+        let refused = notes("The cache is warm.", Some(&hot.name()), Some(&late.result));
+        assert!(why(refused).contains("older than the note"));
+        assert_eq!(texts(), ["Deploy on Mondays.", "The cache is hot."]);
+        block_on((s.pool).judge_result(&StoreCaller::Host, &other.result, false)).unwrap();
+        assert!(why(notes("Hot.", None, Some(&other.result))).contains("was rejected"));
+
+        // A guess counts for nothing until the user says so.
+        let guess = Wanted {
+            text: "The user wants fewer comments.".into(),
+            project: Some(s.a),
+            guessed: true,
+            ..Wanted::default()
+        };
+        assert_eq!(s.wants_noted(&turn, guess).unwrap(), Noted::Asked);
+        let [card] = &s.asked_to_note()[..] else {
+            panic!("one card")
+        };
+        assert!(
+            card.details["why"]
+                .as_str()
+                .unwrap()
+                .contains("nobody said so")
+        );
+        block_on(s.pool.answer_rules(&card.card_id, false)).unwrap();
+        assert_eq!(texts().len(), 2);
+        s.end(&turn, Outcome::Succeeded);
+    }
+
+    #[test]
+    fn what_is_erased_goes_from_the_notes_and_from_who_was_told() {
+        let s = space();
+        let lead = s.coordinator();
+        let (_, run) = s.at_work(&task(&s, "look"));
+        s.is_told(&run.session, None);
+        s.says(&run.session, "The secret plan is X.");
+        let found = s.finds(&run.session, &noted("The plan is X")).unwrap();
+        let turn = s.woken_there(lead);
+        let wanted = Wanted {
+            text: "The plan is X.".into(),
+            project: Some(s.a),
+            from: Some(found.result),
+            ..Wanted::default()
+        };
+        s.wants_noted(&turn, wanted).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        let session = run.session.session_id;
+        s.ran(run, Outcome::Succeeded);
+        assert_eq!(s.due(), 0, "it knows what it said itself");
+        let (_, other) = s.at_work(&task(&s, "other"));
+        assert_eq!(texts(&s.brief(&other.session)), ["The plan is X."]);
+        s.is_told(&other.session, None);
+        let turn = other.session.clone();
+        s.ran(other, Outcome::Succeeded);
+        let target = PurgeTarget::Session {
+            session,
+            shared: false,
+        };
+        s.erases_of(&[session, turn.session_id], target).unwrap();
+        assert!(s.brief(&turn).notes.is_empty());
+        let context = block_on(s.pool.project_context(s.a)).unwrap();
+        assert!(
+            context.earlier.is_empty(),
+            "not even as what was: {context:?}"
+        );
+        let sql = "SELECT status FROM physical_sessions WHERE id=?";
+        let thread: String = (s.db())
+            .query_row(sql, [turn.physical_session_id.to_string()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            thread, "expired",
+            "it was told that, so it goes on in a new one"
+        );
+    }
+}
+
+mod library {
+    use super::*;
+    use sei_store::{BlobStore, LibraryStore};
+    use sei_types::library::LibraryFile;
+    use std::time::{Duration, SystemTime};
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    impl Space {
+        fn keeps(&self, project: ProjectId, path: &str, text: &str) -> Answer<LibraryFile> {
+            let blob = block_on(self.pool.put(text.as_bytes())).unwrap();
+            let blob: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
+            let what = (path, Some("/home/me/spec.md"));
+            let bytes = (&blob[..], text.len() as i64);
+            block_on((self.pool).add_to_library(&StoreCaller::Host, project, what, bytes))
+        }
+
+        fn takes_out(&self, file: &str) -> Answer<()> {
+            block_on((self.pool).remove_from_library(&StoreCaller::Host, self.a, file))
+        }
+
+        fn opens(&self, turn: &DelegatedSession, file: &str) -> Answer<LibraryFile> {
+            block_on((self.pool).open_from_library(turn.physical_session_id, None, file))
+        }
+
+        fn sees(&self, turn: &DelegatedSession) -> Vec<String> {
+            let all = block_on(self.pool.library_of_turn(turn.physical_session_id, None));
+            all.unwrap().into_iter().map(|file| file.file).collect()
+        }
+
+        /// Whether its bytes are here, once nobody touched them for two days.
+        fn is_here(&self, file: &LibraryFile) -> bool {
+            let sha = &file.sha256;
+            let at = (self._dir.path().join("space/blobs"))
+                .join(&sha[..2])
+                .join(&sha[2..4]);
+            let at = at.join(sha);
+            if let Ok(old) = std::fs::File::options().write(true).open(&at) {
+                old.set_modified(SystemTime::now() - 2 * DAY).unwrap();
+            }
+            self.pool.sweep_objects(DAY).unwrap();
+            at.exists()
+        }
+    }
+
+    #[test]
+    fn a_task_works_from_one_version_of_a_file_and_stops_where_that_is_gone() {
+        let s = space();
+        let first = s.keeps(s.a, "docs/spec.md", "one").unwrap();
+        assert!(first.file.ends_with("@1"));
+        // What did not change is no new version, and an older text again is one.
+        assert_eq!(s.keeps(s.a, "docs/spec.md", "one").unwrap(), first);
+        let second = s.keeps(s.a, "docs/spec.md", "two").unwrap();
+        let other = s.keeps(s.a, "docs/other.md", "other").unwrap();
+        let theirs = s.keeps(s.b, "docs/spec.md", "one").unwrap();
+        assert!(why(s.keeps(s.a, "x/.env", "K=1")).contains("keep keys"));
+
+        let uses = |key: &str, file: &str| WorkItemDraft {
+            uses: vec![file.to_owned()],
+            ..task(&s, key)
+        };
+        let add = |new: &WorkItemDraft| block_on(s.pool.create_work_item(&StoreCaller::Host, new));
+        assert!(why(add(&uses("elsewhere", &theirs.file))).contains("no such result or file"));
+        let one = s.add(&uses("one", &first.file));
+        let is = |state: &str| {
+            (
+                first.file.clone(),
+                state.to_owned(),
+                Some(second.file.clone()),
+            )
+        };
+        assert_eq!(s.inputs(one), [is("current")]);
+        let run = s.run(one, "r1").unwrap();
+        assert!(run.prompt.contains(&first.file) && run.prompt.contains("docs/spec.md"));
+        assert!(!run.prompt.contains(&second.file));
+
+        // It opens what it was given, and no more until the user lets agents look around.
+        assert_eq!(s.sees(&run.session), std::slice::from_ref(&first.file));
+        assert_eq!(
+            s.opens(&run.session, &first.file).unwrap().sha256,
+            first.sha256
+        );
+        assert!(why(s.opens(&run.session, &other.file)).contains("no such file"));
+        s.shares(None, Some(true));
+        assert_eq!(
+            s.sees(&run.session),
+            [other.file.clone(), second.file.clone()]
+        );
+        s.opens(&run.session, &other.file).unwrap();
+        assert!(why(s.opens(&run.session, &theirs.file)).contains("no such file"));
+        s.ran(run, Outcome::Failed);
+
+        // Taken out, it holds up what works from it, and no other version takes its place.
+        s.takes_out(&first.file).unwrap();
+        assert!(why(s.takes_out(&first.file)).contains("no such file"));
+        assert_eq!(s.inputs(one), [is("removed")]);
+        assert!(why(s.run(one, "r2")).contains("taken out"));
+        assert!(s.is_here(&first), "the other project has the same");
+        s.set("newer", one, works_from(&[&second.file], &[]))
+            .unwrap();
+        let run = s.run(one, "r3").unwrap();
+        s.ran(run, Outcome::Failed);
+        s.takes_out(second.file.split('@').next().unwrap()).unwrap();
+        assert!(!s.is_here(&second) && s.is_here(&other));
+        // Its name goes on where it stopped.
+        let third = s.keeps(s.a, "docs/spec.md", "two").unwrap();
+        assert_eq!(third.version, 3);
+        assert_eq!(s.inputs(one)[0].1, "removed");
+    }
+
+    #[test]
+    fn what_is_erased_goes_also_from_who_opened_it_and_no_version_takes_its_place() {
+        let s = space();
+        let file = s.keeps(s.a, "plan.md", "the secret plan").unwrap();
+        let kept = s.keeps(s.a, "plan.md", "the plan").unwrap();
+        let one = s.add(&WorkItemDraft {
+            uses: vec![file.file.clone()],
+            ..task(&s, "one")
+        });
+        let run = s.run(one, "r1").unwrap();
+        s.opens(&run.session, &file.file).unwrap();
+        let reader = run.session.session_id;
+        s.ran(run, Outcome::Failed);
+        let of = |file: &str| PurgeTarget::Library {
+            project: s.a,
+            file: file.to_owned(),
+        };
+        let elsewhere = PurgeTarget::Library {
+            project: s.b,
+            file: file.file.clone(),
+        };
+        assert!(s.erases_of(&[reader], elsewhere).is_err());
+        // Who may not purge what it told its reader may not do this.
+        let nobody = s.erases_of(&[], of(&file.file));
+        assert!(nobody.is_err());
+        s.erases_of(&[reader], of(&file.file)).unwrap();
+        let left = block_on(s.pool.library(s.a)).unwrap();
+        let states: Vec<_> = left.iter().map(|f| (f.version, &f.state[..])).collect();
+        assert_eq!(states, [(2, "kept"), (1, "erased")]);
+        assert_eq!(left[1].from, None);
+        assert_eq!(s.inputs(one)[0].1, "erased");
+        assert!(why(s.run(one, "r2")).contains("erased"));
+        assert!(!s.is_here(&file) && s.is_here(&kept));
+        let sql = "SELECT count(*) FROM physical_sessions WHERE agent_id=? AND status IN ('delivering','active','closed')";
+        let threads: i64 = (s.db())
+            .query_row(sql, [reader.to_string()], |r| r.get(0))
+            .unwrap();
+        assert_eq!(threads, 0, "its harness goes on in a new conversation");
+    }
+
+    #[test]
+    fn a_project_keeps_no_more_than_it_has_room_for() {
+        let s = space();
+        let most = sei_types::library::TOGETHER;
+        let keeps = |path: &str, bytes: i64| {
+            let sha = format!("{:064x}", path.len());
+            let what = (path, None);
+            block_on((s.pool).add_to_library(&StoreCaller::Host, s.a, what, (&sha, bytes)))
+        };
+        assert!(why(keeps("large", 21 << 20)).contains("20 MB"));
+        s.keeps(s.a, "a", "a").unwrap();
+        s.db()
+            .execute("UPDATE library_files SET bytes=?", [most - 10])
+            .unwrap();
+        assert!(why(keeps("bb", 11)).contains("1 GB"));
+        keeps("bbb", 10).unwrap();
+        // Versions of one file count too, for each is kept.
+        assert!(why(keeps("a", 1)).contains("1 GB"));
     }
 }

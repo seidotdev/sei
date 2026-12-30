@@ -4793,6 +4793,9 @@ mod budgets;
 #[path = "exec/channels.rs"]
 mod channels;
 
+#[path = "exec/library.rs"]
+mod library;
+
 #[path = "exec/mail.rs"]
 mod mail;
 

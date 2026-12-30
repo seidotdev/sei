@@ -688,6 +688,9 @@ async fn accept(
             (ready, Some(choice))
         }
     };
+    if (task.inputs.iter()).any(|input| input.result.starts_with("fil_")) {
+        crate::library::opener(&ready.place.choice.provider)?;
+    }
     let Ready {
         place,
         redactor,

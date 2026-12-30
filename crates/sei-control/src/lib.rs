@@ -14,6 +14,7 @@ mod frame;
 mod hooks;
 pub mod host;
 mod interaction;
+mod library;
 mod links;
 pub(crate) mod live;
 pub mod log;

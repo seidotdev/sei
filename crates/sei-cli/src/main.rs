@@ -9,6 +9,7 @@ mod doctor;
 mod estop;
 mod feed;
 mod files;
+mod library;
 mod mcp;
 mod memory;
 mod mode;
@@ -950,7 +951,28 @@ enum Project {
         /// Take one out again, by its name. What works in it goes on.
         #[arg(long, value_name = "NAME", conflicts_with = "add_repo")]
         drop_repo: Option<String>,
+        /// Say to everybody who works in the project what this file has now, up to 16 KiB. Who works
+        /// already is told before they go on. Sei does not read the file again.
+        #[arg(long, value_name = "FILE")]
+        instructions: Option<PathBuf>,
+        /// Say nothing of that kind any more.
+        #[arg(long, conflicts_with = "instructions")]
+        no_instructions: bool,
     },
+    /// What there is to know about a project: what you say to all who work in it, what is noted, who
+    /// was told that, and what its work found out and delivered.
+    Context {
+        project_id: String,
+        /// Also what was noted before, and why it does not count any more.
+        #[arg(long)]
+        history: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The files that you keep with a project, for its Tasks to work from. Each version stays as it was
+    /// when you added it. Give one to a Task with `--use`.
+    #[command(subcommand)]
+    Files(library::Library),
     /// Give a Session that belongs to no project one, with its history, its Tasks and its folder.
     /// What has a project stays there for good.
     Adopt {
@@ -1226,6 +1248,9 @@ fn run() -> ExitCode {
                 let choice = json!({ "harness": harness, "model": model, "effort": effort });
                 return bot::kickoff(&home, &path, goal, choice).await;
             }
+            Command_::Project {
+                action: Project::Files(action),
+            } => return library::run(&home, action).await,
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Tool { action } => return tool::tool(&home, action).await.map_err(fail),
             Command_::Results { action } => {
@@ -3140,6 +3165,7 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
         Project::Inspect { project_id } => {
             ("project.inspect", json!({ "project_id": project_id }), None)
         }
+        Project::Files(_) => unreachable!("it has an answer of its own"),
         Project::Pause { project_id } => return estop::pause(home, &project_id).await,
         Project::Resume { project_id } => return estop::resume(home, &project_id).await,
         Project::Settings {
@@ -3153,19 +3179,39 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             quiet,
             add_repo,
             drop_repo,
+            instructions,
+            no_instructions,
         } => {
             let on_off = after_limit.or(quiet).is_some();
             let repositories = add_repo.is_some() || drop_repo.is_some();
-            if any_harness || name.is_some() || harness.is_some() || on_off || repositories {
+            let says = no_instructions || instructions.is_some();
+            if any_harness || name.is_some() || harness.is_some() || on_off || repositories || says
+            {
                 by_a_person()?;
             }
             let add_repo = add_repo.map(std::path::absolute).transpose();
             let add_repo = add_repo.map_err(|e| LinkError::Unreachable(e.to_string()))?;
+            let instructions = instructions.map(std::fs::read_to_string).transpose();
+            let instructions = instructions.map_err(|e| LinkError::Unreachable(e.to_string()))?;
             let params = json!({ "project_id": project_id, "title": name, "harness": harness,
                 "model": model, "effort": effort, "any_harness": any_harness,
                 "goes_on_after_limit": after_limit, "quiet": quiet,
-                "add_repository": add_repo, "drop_repository": drop_repo });
+                "add_repository": add_repo, "drop_repository": drop_repo,
+                "instructions": instructions, "no_instructions": no_instructions });
             ("project.settings", params, None)
+        }
+        Project::Context {
+            project_id,
+            history,
+            json,
+        } => {
+            let params = json!({ "project_id": project_id });
+            let all = call(home, "project.context", params, None).await?;
+            match json {
+                true => println!("{all}"),
+                false => memory::context(&all, history),
+            }
+            return Ok(());
         }
         Project::Adopt { session, into, new } => {
             by_a_person()?;

@@ -57,6 +57,7 @@ use harnesses::{Brought, Hold};
 mod drafts;
 mod hosts;
 mod lent;
+mod library;
 mod mail;
 mod memory;
 mod native;
@@ -440,6 +441,11 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "feed.guesses"
         | "outbound.list"
         | "outbound.settle"
+        | "project.context"
+        | "project.files"
+        | "project.put_file"
+        | "project.read_file"
+        | "project.remove_file"
         | "race.auto_pick"
         | "race.pick"
         | "race.start"
@@ -506,7 +512,9 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "worker.drain"
         | "worker.list"
         | "worker.remove" => (SystemControl, About::Space),
-        "agent.purge" | "bot.erase_file" | "diary.erase_event" => (HistoryPurge, About::Space),
+        "agent.purge" | "bot.erase_file" | "diary.erase_event" | "project.erase_file" => {
+            (HistoryPurge, About::Space)
+        }
         _ => return None,
     })
 }
@@ -566,6 +574,9 @@ fn harmless(method: &str) -> bool {
             | "plugin.panels"
             | "channel.messages"
             | "channel.events"
+            | "project.context"
+            | "project.files"
+            | "project.read_file"
             | "project.list"
             | "project.inspect"
             | "checkpoint.diff"
@@ -2314,16 +2325,34 @@ async fn run_turn(
             Err(e) => return not_sent(&e.message),
         }
     }
+    let mut instructions = place.instructions.clone();
+    let mut to_tell = place.told.clone();
+    let brief = match place.project.is_some() && !elsewhere {
+        true => {
+            use sei_store::BriefStore;
+            (shared.store.brief(session.physical_session_id)).await?
+        }
+        false => None,
+    };
+    if let Some(brief) = &brief {
+        to_tell = Some(brief.told.clone());
+        let all = instructions.into_iter().chain(memory::brief(brief));
+        let all: Vec<String> = all.collect();
+        instructions = (!all.is_empty()).then(|| all.join("\n\n"));
+    }
     // Most vendors read instructions only when a conversation begins.
     let mut changed = false;
-    if let Some(now) = &place.told {
+    if let Some(now) = &to_tell {
         let thread = session.resume_thread_id.clone();
         let turn = session.physical_session_id;
         match sei_store::MemoryStore::tell(&shared.store, turn, thread, now.clone(), prompt).await {
             Ok(Some(news)) => {
                 changed = true;
-                let role = place.instructions.as_deref().filter(|_| news.role);
-                told = format!("{}\n\n{told}", memory::news(&news, role));
+                let news = match &brief {
+                    Some(brief) => memory::changed(&news, brief),
+                    None => memory::news(&news, instructions.as_deref().filter(|_| news.role)),
+                };
+                told = format!("{news}\n\n{told}");
             }
             Ok(None) => {}
             Err(e) => return not_sent(&e.message),
@@ -2568,7 +2597,7 @@ async fn run_turn(
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "effort": place.choice.effort,
             "engine": engine, "launch": launch,
-            "instructions": place.instructions,
+            "instructions": instructions,
             "delegates": place.bare(), "reads": place.reads.is_some(), "lent": servers,
             "program": program, "allow": place.allow,
             "run_marker": session.physical_session_id, "limits": shared.turn_limits,
@@ -3375,7 +3404,7 @@ async fn handle(
         "channel.cancel" => channels::cancel(shared, params).await,
         "gate.list" => tasks::gates(shared, params).await,
         "gate.resolve" => tasks::answer(shared, params, key).await,
-        "diary.erase_event" | "agent.purge" | "bot.erase_file" => {
+        "diary.erase_event" | "agent.purge" | "bot.erase_file" | "project.erase_file" => {
             purge::ask(shared, method, params).await
         }
         "project.register" => {
@@ -3471,6 +3500,11 @@ async fn handle(
             Ok(json!({ "project_id": id, "outbound": grants }))
         }
         "project.settings" => settings(shared, params).await,
+        "project.context" => memory::context(shared, params).await,
+        "project.files" => library::list(shared, params).await,
+        "project.put_file" => library::put(shared, params).await,
+        "project.read_file" => library::read(shared, params).await,
+        "project.remove_file" => library::remove(shared, params).await,
         "project.results" => {
             let id = project_id(params)?;
             let to = (params["share"].as_bool(), params["read"].as_bool());
@@ -3930,6 +3964,8 @@ async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
         "quiet",
         "add_repository",
         "drop_repository",
+        "instructions",
+        "no_instructions",
     ];
     knows(params, &known)?;
     let id = project_id(params)?;
@@ -3968,6 +4004,13 @@ async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
             let said = params[name].as_bool();
             *to = said.ok_or_else(|| wrong("it is either on or off"))?;
         }
+    }
+    if params["no_instructions"] == true {
+        to.instructions = None;
+    }
+    if let Some(text) = params["instructions"].as_str() {
+        let (_, redactor) = approved_env(shared, None, &Value::Null).await?;
+        to.instructions = Some(clean_prompt(text, &redactor));
     }
     if let Some(path) = params["add_repository"].as_str() {
         let (path, host) = (std::path::PathBuf::from(path), shared.host);
@@ -5104,6 +5147,8 @@ mod tests {
             ("tools.add", Permission::SystemControl),
             ("agent.purge", Permission::HistoryPurge),
             ("bot.erase_file", Permission::HistoryPurge),
+            ("project.erase_file", Permission::HistoryPurge),
+            ("project.put_file", Permission::AutomationManage),
             ("device.pair_create", Permission::AccessDelegate),
             ("surface.open", Permission::TerminalWrite),
         ] {

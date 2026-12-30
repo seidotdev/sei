@@ -40,8 +40,22 @@ pub(super) fn asked(params: &Value) -> Result<Vec<Attach>, SeiError> {
     }
 }
 
+/// What is here of a file after its next piece.
+pub(super) enum Come {
+    /// What to say to whoever sends it.
+    More(Value),
+    Whole(Vec<u8>),
+}
+
 /// Take in the next piece of a file, and the file once that was its last.
 pub(super) async fn put(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    match gather(shared, params)? {
+        Come::More(so_far) => Ok(so_far),
+        Come::Whole(whole) => keep(shared, &name(params)?, whole).await,
+    }
+}
+
+pub(super) fn gather(shared: &View, params: &Value) -> Result<Come, SeiError> {
     let device = match shared.caller {
         Caller::Local(_) => None,
         Caller::Device(id) => Some(id),
@@ -51,45 +65,44 @@ pub(super) async fn put(shared: &View, params: &Value) -> Result<Value, SeiError
         .decode(piece.as_bytes())
         .map_err(|_| invalid("data must be Base64"))?;
     let named = params["part"].as_str().map(str::to_owned);
-    let whole = {
-        let mut parts = shared.parts.0.lock().unwrap();
-        parts.retain(|_, part| part.since.elapsed() < PATIENCE);
-        let id = match named {
-            Some(id) if parts.get(&id).is_some_and(|part| part.device == device) => id,
-            Some(_) => {
-                return Err(invalid(
-                    "that file is not coming in any more; start it again",
-                ));
-            }
-            None if parts.len() >= OPEN => {
-                return Err(error(
-                    ErrorCode::Conflict,
-                    "too many files are coming in at once; try again soon",
-                ));
-            }
-            None => uuid::Uuid::new_v4().to_string(),
-        };
-        let part = parts.entry(id.clone()).or_insert_with(|| Part {
-            device,
-            data: Vec::new(),
-            since: Instant::now(),
-        });
-        if part.data.len() + piece.len() > WHOLE {
-            parts.remove(&id);
-            return Err(invalid("a file may have up to 20 MB"));
+    let mut parts = shared.parts.0.lock().unwrap();
+    parts.retain(|_, part| part.since.elapsed() < PATIENCE);
+    let id = match named {
+        Some(id) if parts.get(&id).is_some_and(|part| part.device == device) => id,
+        Some(_) => {
+            return Err(invalid(
+                "that file is not coming in any more; start it again",
+            ));
         }
-        // A piece that is sent twice does not go in twice.
-        match params["offset"].as_u64().unwrap_or_default() as usize {
-            at if at == part.data.len() => part.data.extend(piece),
-            at if part.data.get(at..) == Some(&piece[..]) => {}
-            _ => return Err(invalid("the pieces of a file come in order")),
+        None if parts.len() >= OPEN => {
+            return Err(error(
+                ErrorCode::Conflict,
+                "too many files are coming in at once; try again soon",
+            ));
         }
-        if params["last"] != true {
-            return Ok(json!({ "part": id, "received": part.data.len() }));
-        }
-        parts.remove(&id).expect("just written").data
+        None => uuid::Uuid::new_v4().to_string(),
     };
-    keep(shared, &name(params)?, whole).await
+    let part = parts.entry(id.clone()).or_insert_with(|| Part {
+        device,
+        data: Vec::new(),
+        since: Instant::now(),
+    });
+    if part.data.len() + piece.len() > WHOLE {
+        parts.remove(&id);
+        return Err(invalid("a file may have up to 20 MB"));
+    }
+    // A piece that is sent twice does not go in twice.
+    match params["offset"].as_u64().unwrap_or_default() as usize {
+        at if at == part.data.len() => part.data.extend(piece),
+        at if part.data.get(at..) == Some(&piece[..]) => {}
+        _ => return Err(invalid("the pieces of a file come in order")),
+    }
+    if params["last"] != true {
+        return Ok(Come::More(
+            json!({ "part": id, "received": part.data.len() }),
+        ));
+    }
+    Ok(Come::Whole(parts.remove(&id).expect("just written").data))
 }
 
 pub(super) fn name(params: &Value) -> Result<String, SeiError> {

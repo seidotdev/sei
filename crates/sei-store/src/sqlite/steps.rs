@@ -1,8 +1,8 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
 use super::{
-    Result, StoreError, StorePool, bots, duties, effects, gates, graph, handed, hosts, limits,
-    project::NOW, reach, runs, session,
+    Result, StoreError, StorePool, bots, brief, duties, effects, gates, graph, handed, hosts,
+    limits, project::NOW, reach, runs, session,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -16,6 +16,11 @@ use sei_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// What it is about is told along with this.
+const CHANGED: &str = "What is noted about the project changed while you worked. Look at whether your \
+    work still fits, change what does not, and then say in full what you deliver, and what of it is \
+    different because of that.";
 
 /// A daemon is given at most this many steps at once.
 const BATCH: usize = 64;
@@ -257,6 +262,17 @@ pub(super) fn settle(
             })
         }
         _ => next,
+    };
+    // Nothing is finished by somebody who goes by what does not count any more.
+    let next = match next {
+        None if phase == "completed" && brief::stale(tx, &physical.to_string())? => {
+            Some(NextStep {
+                prompt: CHANGED.into(),
+                launch: step.state.launch.clone(),
+                when: When::Now,
+            })
+        }
+        next => next,
     };
     let goes_on = |wakes_at, gate_id| RunState {
         run_id: step.run.clone(),

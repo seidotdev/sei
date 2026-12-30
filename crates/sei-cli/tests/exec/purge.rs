@@ -3,7 +3,7 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 /// Every file below `dir` that still holds `text`.
-fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+pub(super) fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

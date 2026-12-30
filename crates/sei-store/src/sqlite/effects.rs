@@ -96,6 +96,9 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
         if let Some(why) = runs::against(tx, &task.to_string(), &doubted)? {
             return Err(StoreError::CannotRun(why));
         }
+        let agent = "SELECT agent_id FROM effect_receipts WHERE operation_id=?";
+        let agent: String = tx.query_row(agent, [id], |r| r.get(0))?;
+        super::brief::refuse(tx, &agent)?;
     }
     if !granted {
         return Err(StoreError::CannotRun("nothing allows it any more"));

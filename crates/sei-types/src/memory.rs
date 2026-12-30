@@ -30,6 +30,10 @@ pub struct Note {
     pub topic: Option<String>,
     /// `owner` or `bot`. What the owner wrote is not the Bot's to change.
     pub author: String,
+    /// Only the Bot and its owner have it. Another note of a project is told to whoever works on the
+    /// Bot's Tasks there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     pub source: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<crate::id::ProjectId>,
@@ -80,6 +84,40 @@ pub struct Told {
     /// Digest of who it is and what it may do.
     pub role: String,
     pub notes: Vec<i64>,
+}
+
+/// What whoever works in a project is told of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Brief {
+    /// What the user says to all who work there.
+    pub instructions: Option<String>,
+    /// What the Bots that lead there noted.
+    pub notes: Vec<Note>,
+    /// Both, as it is kept that somebody was told of them.
+    pub told: Told,
+}
+
+/// What a Bot wants to note.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wanted {
+    pub text: String,
+    pub project: Option<crate::id::ProjectId>,
+    /// An own note by its name, which this takes the place of.
+    pub replaces: Option<String>,
+    /// The result of a Task that says so.
+    pub from: Option<String>,
+    /// Not for whoever works on its Tasks.
+    pub private: bool,
+    /// Nobody said so: the Bot only takes it to be that way.
+    pub guessed: bool,
+}
+
+/// What became of that.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Noted {
+    Kept(Box<Note>),
+    /// The user is asked first.
+    Asked,
 }
 
 /// What of that is new to a conversation that goes on.
@@ -410,6 +448,7 @@ mod tests {
             text: text.into(),
             topic: None,
             author: author.into(),
+            private: false,
             source: json!({}),
             project_id: None,
             made_at: String::new(),

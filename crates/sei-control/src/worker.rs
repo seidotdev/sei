@@ -1498,6 +1498,17 @@ impl<'a> TurnHost<'a> {
                         };
                         crate::results::find(self.store, derived, turn, project, asked).await
                     }
+                    Some(sei_worker::harness::LIBRARY) => {
+                        let project = match &self.bot {
+                            Some(_) => {
+                                let who = (self.session.session_id, turn);
+                                Some(crate::bots::project_of(self.store, who, asked).await?)
+                            }
+                            None => None,
+                        };
+                        let bot = self.bot.is_some();
+                        crate::library::answer(self.store, turn, bot, project, asked).await
+                    }
                     Some(sei_worker::harness::CODE) => {
                         let (Some((root, commit)), Some(clean)) = (&self.code, &self.clean) else {
                             return Err(invalid("no such tool"));
@@ -1523,6 +1534,16 @@ impl<'a> TurnHost<'a> {
                             let clean =
                                 self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
                             crate::results::share(self.store, turn, clean, asked).await
+                        }
+                        None if tool == Some("sei_project_notes") => {
+                            use sei_store::BriefStore;
+                            let brief = self.store.look_at_brief(turn).await?;
+                            let topic = asked["topic"].as_str().map(str::trim);
+                            let notes = (brief.notes.iter()).filter(|note| {
+                                note.topic.is_none() || note.topic.as_deref() == topic
+                            });
+                            let notes: Vec<_> = notes.map(crate::bots::note).collect();
+                            Ok(json!({ "from_the_user": brief.instructions, "notes": notes }))
                         }
                         None if tool == Some("sei_delegate") => {
                             let clean =

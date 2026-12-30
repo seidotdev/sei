@@ -71,6 +71,7 @@ impl StorePool {
             "SELECT content FROM agent_queue_items WHERE status IN ('pending','paused')",
             "SELECT attachments_json FROM agent_queue_items WHERE status IN ('pending','paused')",
             "SELECT blob_sha256 FROM uploads",
+            "SELECT sha256 FROM library_files WHERE state='kept'",
         ];
         let home = self.path.parent().unwrap();
         let mut live = HashSet::new();
@@ -96,6 +97,7 @@ impl StorePool {
         if unnamed.is_empty() {
             return Ok(0);
         }
+        let idle = unnamed.clone();
         self.read(|db| {
             let columns = db
                 .prepare(
@@ -108,6 +110,19 @@ impl StorePool {
                 unnamed.remove(digest);
             })
         })?;
+        // What was taken out of a library is still named by what worked from it.
+        let gone: Vec<String> = self.read(|db| {
+            let mut query = db.prepare("SELECT sha256 FROM library_files WHERE state<>'kept'")?;
+            let gone = query.query_map([], |r| r.get(0))?;
+            Ok(gone.collect::<rusqlite::Result<_>>()?)
+        })?;
+        if !gone.is_empty() {
+            let live = self.live_objects()?;
+            let gone = gone
+                .into_iter()
+                .filter(|name| idle.contains(name) && !live.contains(name));
+            unnamed.extend(gone);
+        }
         let mut removed = 0;
         for name in unnamed {
             removed += usize::from(blob_fs::release(home, &name, grace)?);

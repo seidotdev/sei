@@ -497,13 +497,14 @@ fn set_listed(
     Ok(())
 }
 
-fn settings(db: &rusqlite::Connection, id: &str) -> Result<ProjectSettings> {
-    let (title, works_on, asks, quiet): (String, Option<String>, bool, bool) = db
+pub(super) fn settings(db: &rusqlite::Connection, id: &str) -> Result<ProjectSettings> {
+    type Row = (String, Option<String>, bool, bool, Option<String>);
+    let (title, works_on, asks, quiet, instructions): Row = db
         .query_row(
-            "SELECT title,default_model_json,coalesce(meta_json->>'$.asks_after_limit',0),coalesce(meta_json->>'$.quiet',0)
+            "SELECT title,default_model_json,coalesce(meta_json->>'$.asks_after_limit',0),coalesce(meta_json->>'$.quiet',0),instructions_md
              FROM projects WHERE id=? AND deleted_at IS NULL",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
@@ -515,6 +516,7 @@ fn settings(db: &rusqlite::Connection, id: &str) -> Result<ProjectSettings> {
         goes_on_after_limit: !asks,
         quiet,
         repositories: others(db, id)?,
+        instructions,
     })
 }
 
@@ -545,6 +547,9 @@ pub(super) fn repositories(db: &rusqlite::Connection, id: &str) -> Result<Vec<Re
     Ok([vec![own], others(db, id)?].concat())
 }
 
+/// Each Session in the project has all of it before its first word.
+const INSTRUCTIONS: usize = 16 * 1024;
+
 fn set_settings(
     tx: &Transaction<'_>,
     caller: &StoreCaller,
@@ -558,6 +563,15 @@ fn set_settings(
             "a project's name has 1 to 120 characters".into(),
         ));
     }
+    if to
+        .instructions
+        .as_ref()
+        .is_some_and(|text| text.trim().is_empty() || text.len() > INSTRUCTIONS)
+    {
+        return Err(StoreError::Refused(
+            "the instructions of a project have up to 16 KiB; put more into a file and name it there".into(),
+        ));
+    }
     // Its coordinator goes by the project's name.
     tx.execute(
         &format!("UPDATE agents SET title=?2,updated_at={NOW} WHERE project_id=?1 AND bot_role='project_coordinator'"),
@@ -569,8 +583,8 @@ fn set_settings(
         .map(serde_json::to_string)
         .transpose()?;
     tx.execute(
-        &format!("UPDATE projects SET title=?2,default_model_json=?3,updated_at={NOW} WHERE id=?1 AND deleted_at IS NULL"),
-        (id, title, works_on),
+        &format!("UPDATE projects SET title=?2,default_model_json=?3,instructions_md=?4,updated_at={NOW} WHERE id=?1 AND deleted_at IS NULL"),
+        (id, title, works_on, &to.instructions),
     )?;
     let mut names = std::collections::BTreeSet::new();
     let mut paths = std::collections::BTreeSet::new();

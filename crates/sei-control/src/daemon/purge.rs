@@ -95,6 +95,11 @@ async fn target(shared: &View, method: &str, params: &Value) -> Result<PurgeTarg
         let path = bot_files::path(params)?.to_owned();
         return Ok(PurgeTarget::File { bot, path });
     }
+    if method == "project.erase_file" {
+        let file = params["file"].as_str().unwrap_or_default().to_owned();
+        let project = project_id(params)?;
+        return Ok(PurgeTarget::Library { project, file });
+    }
     let event: EventId = (params["event_id"].as_str().and_then(|id| id.parse().ok()))
         .ok_or_else(|| error(ErrorCode::InvalidParams, "a full event ID is required"))?;
     let agent = (shared.store.writer_of(event).await?).ok_or_else(|| {

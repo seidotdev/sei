@@ -57,13 +57,19 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `project.restore` | command | `workspace.manage` * | `project_id` | Put it back. What was archived comes back paused |
 | `project.archive` | command | `workspace.manage` * | `project_id` | Stop its work and put it away. Its schedules rest, and the permissions given for it end |
 | `project.adopt` | command | `workspace.manage` * | `target`, `project_id?`, `title?` | Give the Session `target`, which belongs to no project, to that project, or make its folder a new one called `title` |
-| `project.settings` | command | `workspace.manage` * | `project_id`, `title?`, `harness?`, `model?`, `effort?`, `any_harness?`, `goes_on_after_limit?`, `quiet?`, `add_repository?`, `drop_repository?` | What new work of the project runs on, whether it goes on by itself after a usage limit, whether you hear of ordinary progress, and which other repositories it has: added by the path of the folder, dropped by name. Without anything to change it only tells |
+| `project.settings` | command | `workspace.manage` * | `project_id`, `title?`, `harness?`, `model?`, `effort?`, `any_harness?`, `goes_on_after_limit?`, `quiet?`, `add_repository?`, `drop_repository?`, `instructions?`, `no_instructions?` | What new work of the project runs on, whether it goes on by itself after a usage limit, whether you hear of ordinary progress, and which other repositories it has: added by the path of the folder, dropped by name. `instructions` is the text that everybody who works in it is told. Without anything to change it only tells |
 | `project.inspect` | query | `workspace.manage` * | `project_id` | The project's own configuration, its `config_sha256` and whether you approved it |
 | `project.approve_config` | command | `workspace.manage` * | `project_id`, `config_sha256` | Approve exactly that configuration |
 | `project.harness_env` | command | `system.control` * | `project_id`, `allow?` | The names of the variables that coding CLIs may receive. `allow` replaces the list |
 | `project.outbound` | command | `workspace.manage` * | `project_id`, `allow?` | The credentials that Sessions in a sandbox may use, such as `llm:work:m1`. `allow` replaces the list |
 | `project.results` | command | `workspace.manage` * | `project_id`, `share?`, `read?` | Whether results of its Tasks are shared with other projects, and whether its Tasks see theirs |
 | `project.apply` | command | `workspace.manage` * | `project_id`, `repository?`, `line?`, `commit?` | Without `commit`, look at what was delivered and is not in the folder yet. With the `commit` of that answer, bring it in |
+| `project.context` | query | `automation.manage` * | `project_id` | What there is to know about it: `instructions`, `notes`, `earlier` ones, `given_to` which Tasks, and `results` |
+| `project.files` | query | `automation.manage` * | `project_id` | Every version of the `files` kept with it, and what its Tasks `delivered` |
+| `project.put_file` | command | `automation.manage` * | `project_id`, `path`, `offset`, `data`, `last`, `part?`, `from?` | Keep a file there, in pieces as with `attachment.put`. `from` says where it came from. Gives the `file` with its version |
+| `project.read_file` | query | `automation.manage` * | `project_id`, `file`, `offset?` | The next piece of exactly that version, as Base64 in `data`, with the `sha256` of all of it |
+| `project.remove_file` | command | `automation.manage` * | `project_id`, `file` | Take out one version, or without a version all of them |
+| `project.erase_file` | command | `history.purge` * | `project_id`, `file`, `step`, … | Remove what it says for good, in the steps of `diary.erase_event` |
 
 ## Bots
 

@@ -147,7 +147,42 @@ The agent is given exactly these. A newer version changes nothing by itself, als
 - **One was erased,** or a Bot chose it and agents may not read it any more. The Task does not start again before you choose. What was done with it before still counts.
 - **A Bot that leads such work has reason to think that one is wrong.** Then nothing based on it is delivered, sent out or closed by itself until you say on the card in `sei feed list` whether it holds. Runs go on, and you can still accept the work. That an agent merely disagrees holds up nothing.
 
-Results that were only looked up, or named in a report, hold up nothing either. A file in your repository that agents read, such as a design in Markdown, is not fixed this way: an agent that is to build on it as it is now has to hand it in as a finding, which can hold 2,000 bytes.
+Results that were only looked up, or named in a report, hold up nothing either. A file in your repository that agents read, such as a design in Markdown, is not fixed this way. If work is to build on it as it is now, keep it with the project.
+
+### Keep files with a project
+
+Specifications, pictures and other material that do not belong in the repository can stay with the project:
+
+```bash
+sei project files add <project-id> ./specs            # each file as it is now
+sei project files list <project-id>                   # fil_…@1  specs/api.md
+sei tasks create --project <project-id> --use fil_…@1 "Build the endpoint"
+```
+
+A version never changes. Add the file again after you edit it, and it gets the next one. A Task goes on with the version that you gave it until you name another, as with [results](#work-from-exact-versions). Codex, Claude Code and Pi can open these files; a Task with one does not start on another harness.
+
+- **Who can open what.** A Task can open what it was given. Only if you let agents of the project look around, with `sei project results <project-id> --read on`, can it find the others as well. A Bot can read those of the projects that it works in.
+- **What is left out.** Links, `.git`, `node_modules`, and the places where people keep keys, such as `.env` and `.ssh`. A file with a known secret in it, or what looks like one, is refused, because every agent there could read it. Do not rely on that to find all of them.
+- **How much fits.** 20 MB for one file, 10,000 files and 1 GB in all their versions for a project.
+- **Taking one out** with `remove` holds up the Tasks that work from it until you choose something else. `erase` also removes its text from what Sei keeps of the Sessions that opened it. An agent can have written parts of it somewhere else, such as into the repository.
+
+`sei project files list` also shows what the project's Tasks delivered, under the same reference as everywhere else.
+
+### What everybody in a project knows
+
+Three things are told to those who work in a project, and each goes its own way:
+
+| What | Who says it | How it changes |
+|---|---|---|
+| Instructions | You, with `sei project settings <project-id> --instructions <file>` | Only you change them |
+| Notes | The Bot in charge, from what you said to it or from what a Task found | The Bot, or you with `sei bot memory` |
+| Findings and reports | The Tasks | See [above](#share-results-across-tasks). They are claims, and nobody is told them unasked |
+
+- **Changes arrive before the work is over.** If the instructions or notes change while a Task runs, it is told before it can finish, send something out or have it delivered, and checks whether what it did still fits.
+- **A Task that finds a note to be wrong** does not just do otherwise. It hands in what it saw, and the Bot decides whether to correct the note. What came of your own words changes only after you agree on a card in `sei feed list`.
+- **What a Bot only guesses** about the project is asked on such a card too, and counts for nobody before you agree.
+
+`sei project context <project-id>` shows all of it, and which Tasks have the newest.
 
 ### When work comes back to a Bot
 

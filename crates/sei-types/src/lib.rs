@@ -7,6 +7,7 @@ pub mod event;
 pub mod files;
 pub mod gate;
 pub mod id;
+pub mod library;
 pub mod limit;
 pub mod memory;
 pub mod policy;
