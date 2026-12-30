@@ -178,8 +178,8 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                     not be run again. \
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
                     while the user had taken it over. One with `look_for` is a check: find out \
-                    from this board whether its Goal needs something new, suggest only that, and \
-                    say in one sentence what you found. Each has a `duty_id` for sei_followed_up. \
+                    from this board whether its Goal needs something new, and suggest only that. If \
+                    it needs nothing, there is nothing to say. Each has a `duty_id` for sei_followed_up. \
                     `remaining_unread_duties` is how many more \
                     did not fit: deal with these first, and you are woken for the rest. \
                     `report_left_out` marks a report that did not fit. With `more_projects` you have \
@@ -251,11 +251,15 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 description: "Say which entries of `waiting` in sei_board you dealt with in this \
                     turn: you suggested what comes next, or tell the user in your answer what came \
                     of it. Name several if your answer covers each of them. What you do not name \
-                    stays open and comes back to you. Not needed for a Task that goes on with \
+                    stays open and comes back to you. A run that failed stays open too, until the \
+                    user can decide about it. Not needed for a Task that goes on with \
                     sei_continue_task.",
                 schema: schema(
                     json!({ "duties": { "type": "array", "items": { "type": "string" }, "minItems": 1,
-                        "description": "The `duty_id` of each" } }),
+                        "description": "The `duty_id` of each" },
+                        "through": text("If what you suggested or asked in this turn is what comes \
+                            next for each of these: its `work_item_id` or `gate_id`. Then you \
+                            need not say more") }),
                     &["duties"],
                 ),
             },

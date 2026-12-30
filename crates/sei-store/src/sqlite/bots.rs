@@ -788,6 +788,7 @@ fn settle(tx: &Transaction<'_>, turn: PhysicalSessionId, named: &[ProjectId]) ->
     let ready = direct.filter(|(_, told)| *told).map(|(task, _)| task);
     granted.extend(direct.filter(|(_, told)| !told).map(|(task, _)| task));
     let waiting = its("plan_status='draft'")?;
+    super::duties::shown(tx, Some(&turn))?;
     Ok(Proposed {
         ready,
         granted,

@@ -156,6 +156,18 @@ fn waiting_for(db: &Connection, task: Option<&str>) -> Result<i64> {
         .query_row([task], |r| r.get(0))?)
 }
 
+/// Whether a person is asked about this Task now, and can answer.
+// shortcut: it makes the cards of all Tasks; look for the one alone if a failed run takes long to
+// follow up on in a large Space.
+pub(super) fn answerable(db: &Connection, task: &str) -> Result<bool> {
+    let mut cards = Vec::new();
+    questions(db, &mut cards)?;
+    tasks(db, &mut cards)?;
+    let its = |card: &&FeedCard| card.work_item_id.as_deref() == Some(task) || card.card_id == task;
+    let can = |card: &FeedCard| card.needs_you && card.options.iter().any(|o| o.refused.is_none());
+    Ok(cards.iter().filter(its).any(can))
+}
+
 fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
     struct Row {
         id: String,

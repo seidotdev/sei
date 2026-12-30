@@ -2321,17 +2321,6 @@ pub struct GoOn {
     pub work_item_id: crate::id::WorkItemId,
 }
 
-/// How a Bot followed up, with the ID of what shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FollowUp {
-    /// It sent out this batch for the same Goal or Task.
-    Dispatch(String),
-    /// It wrote this in its own history.
-    Summary(EventId),
-    /// It asked this.
-    Escalation(crate::id::GateId),
-}
-
 /// Something that waits, or waited, for a person's answer.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GateView {
@@ -4550,8 +4539,15 @@ pub trait DutyStore {
     /// The turn is shown these duties now. Only these can go on in it, or be dealt with.
     async fn looked(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()>;
     /// The turn says that it dealt with these. They are settled once it ends well and has said
-    /// something. All others stay open, whatever it says.
-    async fn dealt_with(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()>;
+    /// something, or found that a check needs nothing. With `through`, which is what it suggested or
+    /// asked, they are settled once that runs or a person can answer it, also if the turn fails.
+    /// All others stay open, whatever it says.
+    async fn dealt_with(
+        &self,
+        turn: PhysicalSessionId,
+        duties: Vec<String>,
+        through: Option<String>,
+    ) -> StoreResult<()>;
     /// The turn wants the Task to go on that a person just gave back.
     async fn goes_on(
         &self,
@@ -4562,7 +4558,6 @@ pub trait DutyStore {
     async fn to_go_on(&self) -> StoreResult<Vec<GoOn>>;
     /// It goes on with this run, or cannot.
     async fn went_on(&self, duty: &str, run: Option<&str>) -> StoreResult<()>;
-    async fn follow_up(&self, duty: &str, lead: AgentId, how: &FollowUp) -> StoreResult<()>;
 }
 
 /// An action towards the outside, as it will be sent. It is stored before anything is sent.

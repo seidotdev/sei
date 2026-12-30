@@ -97,10 +97,18 @@ pub async fn answer(
             let duties = asked["duties"].as_array().into_iter().flatten();
             let duties: Option<Vec<_>> = duties.map(|id| Some(id.as_str()?.to_owned())).collect();
             let duties = duties.ok_or_else(|| invalid("name each by its `duty_id`"))?;
+            let through = asked["through"].as_str().map(str::trim);
+            let through = through.filter(|id| !id.is_empty()).map(str::to_owned);
+            let note = match through {
+                Some(_) => "It counts once that runs or the user can answer it.",
+                None => {
+                    "It counts once this turn ends and you told the user what came of each. Only a \
+                     check that needs nothing counts without a word."
+                }
+            };
             let turn = session.physical_session_id;
-            store.dealt_with(turn, duties).await?;
-            Ok(json!({ "state": "noted",
-                "note": "It counts once this turn ends and you told the user what came of each." }))
+            store.dealt_with(turn, duties, through).await?;
+            Ok(json!({ "state": "noted", "note": note }))
         }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
         Some("sei_remember") => {

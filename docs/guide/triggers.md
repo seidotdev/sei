@@ -61,6 +61,10 @@ What comes of it is marked as written by somebody outside. It runs only in a san
 - **A Goal has room for five suggestions and five open Tasks.** `sei tasks update <goal-id> --max-drafts <N> --max-open <N>` changes that. When there is no room, the check leaves the rest and looks at it again later. A Task takes one place however often it runs or is split up, and one that repeats gives its place back between runs.
 - **You can let a check start what it suggests**, with `sei tasks allow <check-id> --days 30`. This holds for new suggestions only, never for one that waits already. A new version of something you rejected still waits for you, and so does a suggestion that does not name its version. If one cannot start, its card says why. If you change what the check looks for, or when it looks, you have to allow it again, except from 9 to 10 o'clock on the same days, for example. Changing it back does not bring the permission back.
 
+### If a check finds nothing
+
+Your Bot says nothing then. Sei takes that for an answer only if the Bot looked in this very turn, the turn ended well, nothing ended after the look, and no failed run of the Goal is still open. Otherwise the Bot looks again. `sei tasks show <check-id>` tells you when it last looked.
+
 ### If a check keeps failing
 
 A page that does not answer, or an answer that makes no sense, is a failed look. After five in a row the check stops and asks for you in `sei feed list`, with the reason. Answer that card with `look`, or use `sei tasks run <check-id>`, to have it look once more. If that works, its times count again. Another schedule or another text does not start the count over.

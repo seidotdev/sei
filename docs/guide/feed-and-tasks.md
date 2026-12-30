@@ -93,6 +93,16 @@ Results are claims, not facts. Each says whether you confirmed it, and nobody el
 
 Seeing a result opens nothing else. It gives no right to the history or files of the Task it came of, wakes nobody, and approves nothing.
 
+### When work comes back to a Bot
+
+A Bot hears when the Tasks that it sent out are done, when a run fails, and when you change or hand back a Task. Each of these stays open until one of these things is a fact, and Sei checks which:
+
+- **The Bot told you what came of it**, named it, and its turn ended well.
+- **It suggested what comes next, or asked you something**, about this very work. This counts once you can answer it in `sei feed list`, or once it runs. While it waits for room it does not count, and if it cannot start, the Bot gets it back.
+- **A run that failed** is not over because the Bot says so. It counts once you can decide about it in `sei feed list`, or once a later run went well.
+
+One answer can cover several things, but each has to be named. What nobody follows up on in time becomes a card for you.
+
 ### Start a Goal from an existing task
 
 Choose a standalone root task and create a Goal, or link the task to an existing Goal. The Goal has its own ID. The task keeps its ID, subtasks, Sessions and run history.
