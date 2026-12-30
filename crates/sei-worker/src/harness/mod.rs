@@ -380,8 +380,10 @@ impl TurnSpec {
 
     /// Why this turn cannot run in a sandbox: nothing of the user's is in one.
     fn kept_out(&self) -> Option<&'static str> {
-        let own = |(name, _): &(OsString, OsString)| {
-            (name.to_str()).is_some_and(|n| n == "SEI_CLI_RUN" || process::BASE_ENV.contains(&n))
+        let own = |(name, value): &(OsString, OsString)| {
+            (name.to_str()).is_some_and(|n| {
+                n == "SEI_CLI_RUN" || process::is_base(n) || process::opt_out(n, value)
+            })
         };
         if !self.env.iter().all(own) {
             Some("a sandbox gets no variables of yours; leave out --pass-env")

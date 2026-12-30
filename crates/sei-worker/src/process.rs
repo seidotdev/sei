@@ -64,13 +64,47 @@ pub const BASE_ENV: &[&str] = &[
     "TMP",
 ];
 
-/// Whether `name` is one of them. Windows does not mind how it is written.
+fn named(name: &str, choices: &[&str]) -> bool {
+    choices.iter().any(|&key| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(name)
+        } else {
+            key == name
+        }
+    })
+}
+
+/// Whether `name` is a base variable.
 pub fn is_base(name: &str) -> bool {
-    let same = |base: &&str| match cfg!(windows) {
-        true => base.eq_ignore_ascii_case(name),
-        false => *base == name,
-    };
-    BASE_ENV.iter().any(same)
+    named(name, BASE_ENV)
+}
+
+/// Only explicit opt-outs can cross the environment boundary without a project grant.
+pub(crate) fn opt_out(name: &str, value: &OsStr) -> bool {
+    if named(
+        name,
+        &["GEMINI_TELEMETRY_ENABLED", "CLAUDE_CODE_ENABLE_TELEMETRY"],
+    ) {
+        return value == "0" || value.eq_ignore_ascii_case("false");
+    }
+    named(
+        name,
+        &[
+            "DO_NOT_TRACK",
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+            "OTEL_SDK_DISABLED",
+        ],
+    ) && (value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// For a vendor CLI and the processes that launch it.
+pub fn harness_env() -> Vec<(OsString, OsString)> {
+    let mut env = base_env();
+    env.extend(std::env::vars_os().filter(|(k, v)| k.to_str().is_some_and(|k| opt_out(k, v))));
+    env
 }
 
 /// The environment a harness starts with: the allowed variables from `from`, the names in
@@ -82,9 +116,9 @@ pub fn clean_env(
 ) -> Vec<(OsString, OsString)> {
     let mut env: Vec<_> = from
         .into_iter()
-        .filter(|(k, _)| {
+        .filter(|(k, v)| {
             k.to_str()
-                .is_some_and(|k| is_base(k) || pass.iter().any(|p| p == k))
+                .is_some_and(|k| is_base(k) || opt_out(k, v) || pass.iter().any(|p| p == k))
         })
         .collect();
     env.push(("SEI_CLI_RUN".into(), run_marker.into()));

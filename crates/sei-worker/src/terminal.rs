@@ -419,6 +419,11 @@ pub fn start(
     env: Vec<(OsString, OsString)>,
 ) -> io::Result<tokio::process::Child> {
     let mut command = system::starts(spec)?;
+    let base = if spec.program.is_empty() {
+        base_env()
+    } else {
+        crate::process::harness_env()
+    };
     command
         .args(["pty-host", "--surface", &spec.surface.to_string()])
         .arg("--socket")
@@ -430,7 +435,7 @@ pub fn start(
         .args(&spec.program)
         .current_dir(cwd)
         .env_clear()
-        .envs(base_env())
+        .envs(base)
         .envs(env)
         // Nothing started in it counts as the Owner at a terminal of their own: a device may be
         // the one that types.

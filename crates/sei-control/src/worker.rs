@@ -63,8 +63,8 @@ impl Post {
     }
 }
 
-/// How to start a Worker with the base environment, `values` and nothing else, and `tmp` as its
-/// temporary directory. Without a daemon it goes on for `window`.
+/// Start a Worker with the base environment, telemetry opt-outs and `values` only.
+/// It uses `tmp` as its temporary directory. Without a daemon it goes on for `window`.
 pub(crate) fn command(
     post: &Post,
     tmp: &Path,
@@ -84,7 +84,7 @@ pub(crate) fn command(
     }
     command
         .env_clear()
-        .envs(sei_worker::process::base_env())
+        .envs(sei_worker::process::harness_env())
         .envs(values)
         .env("TMPDIR", tmp)
         .stdin(Stdio::piped())
@@ -757,9 +757,8 @@ impl Drop for Runtime {
 }
 
 impl Runtime {
-    /// Start a Worker. It sees the base environment plus `values`, the approved variables for
-    /// this Session, and nothing else. Its temporary directory is in the Space at `home` and is
-    /// removed with it. Without a daemon it goes on for `window`.
+    /// Start a Worker with the variables approved for this Session. Its temporary directory
+    /// is in the Space at `home` and is removed with it. Without a daemon it goes on for `window`.
     pub(crate) fn start(
         session: &DelegatedSession,
         project: Option<ProjectId>,

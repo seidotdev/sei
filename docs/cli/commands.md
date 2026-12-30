@@ -976,8 +976,9 @@ metrics = "127.0.0.1:9464"   # Prometheus reads /metrics here
 ```
 
 - Both must be addresses of this machine or of your private network, because neither is encrypted and `/metrics` has no sign-in. Both also work [offline](../guide/security.md#6-offline-privacy-first--user-owned-observability).
-- Traces start with the first turn after you turn this on. While the collector is away, Sei keeps its place and sends the rest later. After a crash it may send some spans twice, with the same IDs.
-- Counters are told apart by harness and model only. Titles, texts, paths and your project's name are in neither.
+- Restart the daemon after changing `[observe]`. Traces start with new turns. Sei retries a backlog only while the same collector address stays configured. Changing the address, starting with OTLP off, or upgrading from a checkpoint without an address discards the export backlog. Your local history stays intact. After a crash, some spans may arrive twice with the same IDs.
+- Prometheus counters cover the whole local history. Both exports keep the model labels `gpt-5.4`, `claude-sonnet-4-6` and `unknown`. All other names appear as `custom`, with counters combined per harness. Use `sei usage` or `sei trace` locally to see the original names.
+- For vendor CLIs, set opt-outs in the environment that starts the daemon or remote Worker. Restart it after a change. Sei passes through `DO_NOT_TRACK`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` and `OTEL_SDK_DISABLED` when set to `1` or `true`. It passes through `CLAUDE_CODE_ENABLE_TELEMETRY` and `GEMINI_TELEMETRY_ENABLED` when set to `0` or `false`. Each CLI determines which values it supports. These settings do not control `[observe]`.
 
 ### Going through a history again
 

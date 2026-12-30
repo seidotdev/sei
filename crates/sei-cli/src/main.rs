@@ -2703,8 +2703,8 @@ fn space_home(flag: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 /// Start the daemon in the background, detached from this terminal. It starts with only the
-/// base environment, so nothing it runs inherits credentials; the rest of this environment goes
-/// over stdin into its memory, for the variables an Owner approves per project.
+/// base environment and telemetry opt-outs. The rest goes over stdin into memory for the
+/// variables an Owner approves per project, so children cannot inherit credentials.
 fn launch(home: &Path) -> Result<Child, LinkError> {
     launch_with(home, &[""; 0])
 }
@@ -2739,7 +2739,7 @@ fn launch_as(
         .args(["daemon", "run", "--env-stdin", "--host", "local"])
         .args(args)
         .env_clear()
-        .envs(sei_worker::process::base_env())
+        .envs(sei_worker::process::harness_env())
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

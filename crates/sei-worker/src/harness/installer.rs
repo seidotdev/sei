@@ -1,7 +1,7 @@
 //! Which vendor CLIs this machine has, and the vendor's own way to add or update one. A CLI
 //! that is already there is never replaced: Sei looks first, and nothing here deletes a file
 //! it did not create.
-use crate::process::{base_env, command};
+use crate::process::{base_env, command, harness_env};
 use sei_types::error::{ErrorCode, SeiError};
 use serde::Serialize;
 #[cfg(unix)]
@@ -154,7 +154,7 @@ fn locate(program: &str) -> Option<(PathBuf, bool)> {
 }
 
 async fn ask(program: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    let child = command(program, args, Path::new("/"), &base_env())?.spawn()?;
+    let child = command(program, args, Path::new("/"), &harness_env())?.spawn()?;
     tokio::time::timeout(ASK, child.wait_with_output())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "it did not answer in time"))?
@@ -428,7 +428,7 @@ pub(super) async fn download(url: &str) -> Result<Vec<u8>, SeiError> {
 
 /// Run a vendor's own program to its end, in a group that never outlives this call.
 async fn run(program: &Path, args: &[&OsStr]) -> Result<(), SeiError> {
-    let mut command = command(program, &[], Path::new("/"), &base_env()).map_err(internal)?;
+    let mut command = command(program, &[], Path::new("/"), &harness_env()).map_err(internal)?;
     // The Windows installer checks this even when the parent had a minimal environment.
     #[cfg(windows)]
     command.env("OS", "Windows_NT");

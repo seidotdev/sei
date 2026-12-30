@@ -218,3 +218,139 @@ fn finished_work_becomes_examples_without_secrets_and_its_history_can_be_gone_th
         "test $(stat -c %a examples/sft.jsonl 2>/dev/null || stat -f %Lp examples/sft.jsonl) = 600",
     );
 }
+
+#[test]
+fn monitoring_opt_out_reaches_the_harness_without_opening_the_environment() {
+    let (dir, repo, project) = space();
+    let off = [
+        ("DO_NOT_TRACK", "1"),
+        ("DISABLE_TELEMETRY", "1"),
+        ("DISABLE_ERROR_REPORTING", "true"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("OTEL_SDK_DISABLED", "true"),
+        ("GEMINI_TELEMETRY_ENABLED", "false"),
+    ];
+    let out = command(
+        dir.path(),
+        "env",
+        &[
+            "exec",
+            "--project",
+            &project,
+            "--pass-env",
+            "FAKE_CODEX",
+            "go",
+        ],
+    )
+    .envs(off)
+    .env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
+    .env("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "private-value")
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let env: Value = serde_json::from_slice(&fs::read(repo.join("env.json")).unwrap()).unwrap();
+    for (key, value) in off {
+        assert_eq!(env[key], value, "{key}");
+    }
+    for key in [
+        "OPENAI_API_KEY",
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+    ] {
+        assert!(env.get(key).is_none(), "{key}");
+    }
+}
+
+fn counted(home: &Path, project: &str, model: &str, tokens: u32) {
+    let prompt = format!(r#"fake:used [{{"total":[{tokens},0,0],"last":[{tokens},0,0]}}]"#);
+    let out = sei(
+        home,
+        "hang",
+        &[
+            "exec",
+            "--project",
+            project,
+            "--model",
+            model,
+            "--pass-env",
+            "FAKE_CODEX",
+            &prompt,
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn monitoring_keeps_the_previous_collectors_backlog_private() {
+    let (dir, _, project) = space();
+    let home = dir.path();
+    let config = home.join("space/config.toml");
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        &config,
+        format!("[observe]\notlp = \"{}\"\n", old.local_addr().unwrap()),
+    )
+    .unwrap();
+    counted(home, &project, "old", 171);
+    let (port, took) = collector();
+    fs::write(config, format!("[observe]\notlp = \"127.0.0.1:{port}\"\n")).unwrap();
+    assert!(sei(home, "hang", &["daemon", "start"]).status.success());
+    let _up = Resident(home.to_owned());
+    counted(home, &project, "new", 282);
+    let got = took.recv_timeout(Duration::from_secs(60)).unwrap();
+    let spans = got["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spans.len(), 1, "{got}");
+    assert!(spans[0].to_string().contains("\"282\""), "{got}");
+}
+
+#[test]
+fn monitoring_restarts_after_a_gap_and_groups_private_model_names() {
+    let (dir, _, project) = space();
+    let home = dir.path();
+    let config = home.join("space/config.toml");
+    let (port, took) = collector();
+    let metrics = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let settings = format!("[observe]\notlp = \"127.0.0.1:{port}\"\nmetrics = \"{metrics}\"\n");
+    fs::write(&config, &settings).unwrap();
+    counted(home, &project, "private-a", 111);
+    fs::write(&config, "").unwrap();
+    counted(home, &project, "private-b", 222);
+    fs::write(&config, settings).unwrap();
+    assert!(sei(home, "hang", &["daemon", "start"]).status.success());
+    let _up = Resident(home.to_owned());
+    counted(home, &project, "gpt-5.4-private-c", 333);
+    let got = took
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap()
+        .to_string();
+    assert!(!got.contains("private-"), "{got}");
+    assert!(
+        got.contains("\"333\"") && !got.contains("\"222\"") && !got.contains("\"111\""),
+        "{got}"
+    );
+    let mut stream = TcpStream::connect(metrics).unwrap();
+    write!(stream, "GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
+    let mut page = String::new();
+    stream.read_to_string(&mut page).unwrap();
+    assert!(!page.contains("private-"), "{page}");
+    assert_eq!(
+        page.lines()
+            .filter(|l| l.starts_with("sei_turns_total{"))
+            .count(),
+        1
+    );
+    assert!(
+        page.contains("model=\"custom\",kind=\"input\"} 666\n"),
+        "{page}"
+    );
+    assert!(
+        json_of(home, &["usage", "--json"])
+            .to_string()
+            .contains("gpt-5.4-private-c")
+    );
+}

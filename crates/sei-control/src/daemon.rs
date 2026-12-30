@@ -1116,6 +1116,7 @@ pub async fn run(
         held,
         copied: crate::transfer::histories(&home),
     });
+    let sent = observe::prepare(&shared).await?;
     let remote = network::wanted(&shared).await.map_err(DaemonError::Init)?;
     let channels = channels::wanted(&shared).await.map_err(DaemonError::Init)?;
     shared.update(|life| (life.remote, life.channels) = (remote, channels));
@@ -1147,7 +1148,7 @@ pub async fn run(
     let sweeping = tokio::spawn(sweep(shared.clone()));
     let braking = tokio::spawn(brake(shared.clone(), floor));
     let looking = tokio::spawn(bot_files::watch(shared.clone()));
-    let observing = tokio::spawn(observe::run(shared.clone()));
+    let observing = tokio::spawn(observe::run(shared.clone(), sent));
     let telling = tokio::spawn(push::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let tests = shared.ambient.contains_key("SEI_TEST_PROTOCOLS");
@@ -1199,6 +1200,7 @@ pub async fn run(
     braking.abort();
     looking.abort();
     observing.abort();
+    let _ = observing.await;
     telling.abort();
     waking.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {

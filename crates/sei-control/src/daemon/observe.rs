@@ -1,7 +1,5 @@
 //! Your own monitoring, off unless `config.toml` names it: traces for an OpenTelemetry collector
-//! and counters for Prometheus. The ledger is the queue, so nothing is lost while the collector
-//! is away, and nothing counts twice after a restart. There are names, times and figures in it,
-//! and never what somebody wrote.
+//! and counters for Prometheus. The ledger is the queue for one continuous subscription.
 use super::*;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, header, server::conn::http1};
@@ -11,7 +9,7 @@ use sei_types::{
     store::{UsageQuery, UsageTotal},
     trace::{Span, Trace},
 };
-use std::{convert::Infallible, fmt::Write as _, net::SocketAddr};
+use std::{collections::BTreeMap, convert::Infallible, fmt::Write as _, net::SocketAddr};
 use tokio::net::{TcpListener, TcpStream};
 
 /// How far the ledger was sent, in the Space.
@@ -26,14 +24,42 @@ const BATCH: u32 = 200;
 /// More than any answer of a collector that Sei looks at.
 const ANSWER: usize = 64 * 1024;
 
-pub(super) async fn run(shared: Arc<Shared>) {
+/// A bare sequence from an older version proves nothing about who may receive the backlog.
+fn cursor(home: &Path, to: SocketAddr) -> Option<i64> {
+    let bytes = std::fs::read(home.join(SENT)).ok()?;
+    let (at, sent): (SocketAddr, i64) = serde_json::from_slice(&bytes).ok()?;
+    (at == to && sent >= 0).then_some(sent)
+}
+
+/// Establish the boundary before a turn can start, even for a one-command daemon.
+pub(super) async fn prepare(shared: &Shared) -> Result<Option<i64>, DaemonError> {
+    if shared.held.is_some() {
+        return Ok(None);
+    }
+    let Some(to) = shared.observe.otlp else {
+        match std::fs::remove_file(shared.path.join(SENT)) {
+            Ok(()) => sei_os::fs::sync_folder(&shared.path).map_err(DaemonError::Io)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DaemonError::Io(e)),
+        }
+        return Ok(None);
+    };
+    if let Some(sent) = cursor(&shared.path, to) {
+        return Ok(Some(sent));
+    }
+    let last = shared.store.spent_last().await.map_err(DaemonError::Init)?;
+    crate::trust::save(&shared.path, SENT, &(to, last)).map_err(DaemonError::Io)?;
+    Ok(Some(last))
+}
+
+pub(super) async fn run(shared: Arc<Shared>, sent: Option<i64>) {
     // Copied history is not this machine's work.
     if shared.held.is_some() {
         return;
     }
     let sending = async {
-        if let Some(to) = shared.observe.otlp {
-            send_all(&shared, to).await;
+        if let (Some(to), Some(sent)) = (shared.observe.otlp, sent) {
+            send_all(&shared, to, sent).await;
         }
     };
     let showing = async {
@@ -44,20 +70,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
     tokio::join!(sending, showing);
 }
 
-async fn send_all(shared: &Shared, to: SocketAddr) {
-    let path = shared.path.join(SENT);
-    let kept = std::fs::read_to_string(&path).ok();
-    let mut sent = match kept.and_then(|text| text.trim().parse::<i64>().ok()) {
-        Some(sent) => sent,
-        // What was there before somebody asked for it is not sent.
-        None => loop {
-            match shared.store.spent_last().await {
-                Ok(last) => break last,
-                Err(_) => tokio::time::sleep(EVERY).await,
-            }
-        },
-    };
-    keep(&path, sent);
+async fn send_all(shared: &Shared, to: SocketAddr, mut sent: i64) {
     let mut wait = EVERY;
     loop {
         wait = match some(shared, to, &mut sent).await {
@@ -80,10 +93,10 @@ async fn send_all(shared: &Shared, to: SocketAddr) {
 
 /// A daemon that was up for one command only sends what that came to before it leaves.
 pub(super) async fn last(shared: &Shared) {
-    let path = shared.path.join(SENT);
-    let kept = std::fs::read_to_string(path).ok();
-    let kept = kept.and_then(|text| text.trim().parse::<i64>().ok());
-    let (None, Some(to), Some(mut sent)) = (&shared.held, shared.observe.otlp, kept) else {
+    let (None, Some(to)) = (&shared.held, shared.observe.otlp) else {
+        return;
+    };
+    let Some(mut sent) = cursor(&shared.path, to) else {
         return;
     };
     let all = async { while let Ok(true) = some(shared, to, &mut sent).await {} };
@@ -106,15 +119,11 @@ async fn some(shared: &Shared, to: SocketAddr, sent: &mut i64) -> Result<bool, S
         return Err(status.to_string());
     }
     *sent = last;
-    keep(&shared.path.join(SENT), last);
-    Ok(true)
-}
-
-/// Written after the collector has it. If that is lost, it gets some again, with the same IDs.
-fn keep(path: &Path, sent: i64) {
-    if let Err(e) = std::fs::write(path, sent.to_string()) {
+    // If this fails, the same collector may get the same IDs again.
+    if let Err(e) = crate::trust::save(&shared.path, SENT, &(to, last)) {
         crate::log!("sei: how far traces were sent was not kept: {e}");
     }
+    Ok(true)
 }
 
 async fn send(to: SocketAddr, body: String) -> Result<StatusCode, String> {
@@ -161,6 +170,14 @@ fn text(key: &str, value: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": value } })
 }
 
+/// A gateway can append a private deployment name even to a public model ID.
+fn public_model(name: &str) -> &str {
+    match name {
+        "unknown" | "gpt-5.4" | "claude-sonnet-4-6" => name,
+        _ => "custom",
+    }
+}
+
 /// Named as OpenTelemetry names what a model did, where it has a name for it.
 fn of(trace: &Trace, span: &Span) -> Value {
     let mut all = vec![text("sei.session.id", &trace.session_id)];
@@ -173,7 +190,7 @@ fn of(trace: &Trace, span: &Span) -> Value {
         None => (None, None),
     };
     say("gen_ai.agent.name", harness);
-    say("gen_ai.request.model", model);
+    say("gen_ai.request.model", model.map(public_model));
     say("gen_ai.operation.name", harness.map(|_| "invoke_agent"));
     let used = span.used.clone().unwrap_or_default();
     let calls = span.calls.unwrap_or_default().map(Some);
@@ -269,7 +286,12 @@ fn render(used: &[UsageTotal], running: usize) -> String {
     let mut out = String::new();
     let mut family = |name: &str, kind: &str, help: &str, rows: Vec<(String, f64)>| {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        // Different local models can now share one Prometheus series.
+        let mut totals = BTreeMap::new();
         for (labels, value) in rows {
+            *totals.entry(labels).or_insert(0.0) += value;
+        }
+        for (labels, value) in totals {
             let _ = writeln!(out, "{name}{labels} {value}");
         }
     };
@@ -287,7 +309,7 @@ fn render(used: &[UsageTotal], running: usize) -> String {
         format!(
             "{{harness=\"{}\",model=\"{}\"{more}}}",
             plain(&total.provider),
-            plain(&total.model)
+            public_model(&total.model)
         )
     };
     let rows = |n: fn(&UsageTotal) -> f64| used.iter().map(|t| (of(t, ""), n(t))).collect();
