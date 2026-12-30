@@ -33,6 +33,14 @@ fn chosen(params: &Value) -> Result<Option<Choice>, SeiError> {
     }
 }
 
+/// All that a permission is for, if it names more or other than what the Bot has.
+fn on(params: &Value) -> Result<Vec<Choice>, SeiError> {
+    let named = params["on"].as_array().into_iter().flatten();
+    named
+        .map(|one| harness(one.as_str().unwrap_or_default()))
+        .collect()
+}
+
 /// A Bot has no files and no shell, so only a harness that can leave its own tools out runs one.
 pub(super) fn contained(harness: &str) -> Result<&str, SeiError> {
     match harness {
@@ -159,6 +167,7 @@ pub(super) async fn change(
             project_id: project_id(params)?,
             max_open: number("max_open")?,
             days: number("days")?,
+            on: on(params)?,
         },
         Some("allow_plugin_retry") => BotChange::AllowPluginRetry {
             project_id: project_id(params)?,
@@ -171,6 +180,14 @@ pub(super) async fn change(
             budget: serde_json::from_value(params["budget"].clone())
                 .map_err(|_| invalid("budget says what each may use"))?,
             days: number("days")?,
+            on: on(params)?,
+        },
+        Some("not_on") => BotChange::NotOn {
+            project_id: project_id(params)?,
+            choice: match on(params)?.as_slice() {
+                [one] => one.clone(),
+                _ => return Err(invalid("name one harness in `on`")),
+            },
         },
         Some("propose_first") => BotChange::ProposeFirst {
             project_id: project_id(params)?,

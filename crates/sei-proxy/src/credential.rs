@@ -74,6 +74,12 @@ pub struct Credential {
     /// For a model: only pay with it while the harness's own login is at its limit.
     #[serde(default)]
     pub fallback: bool,
+    /// For a model: where what it is told is worked on, and how long it is kept there. Sei cannot
+    /// see either. Work that starts by itself goes only where both are as they were allowed.
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub retention: Option<String>,
     /// For a service that wants a token of its own for a while, which `auth` gets there.
     #[serde(default)]
     pub oauth: Option<Oauth>,

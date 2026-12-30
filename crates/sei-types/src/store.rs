@@ -929,6 +929,29 @@ pub struct Opened {
     /// This thread replaces one whose context window is full or fuller than the user wants.
     #[serde(default)]
     pub rollover: bool,
+    /// Where the harness sends what the model is told, by its own settings. `None` when unknown.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+/// Where what a model is told goes, and by what rules it is kept there. What nobody stated is
+/// `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Destination {
+    pub endpoint: Option<String>,
+    /// A digest for a login of the harness, or the name of a credential with one of its source.
+    pub account: Option<String>,
+    pub region: Option<String>,
+    pub retention: Option<String>,
+}
+
+/// One thing that work which nobody asked about may run on, and where that sends what it is told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    #[serde(flatten)]
+    pub choice: Choice,
+    pub to: Destination,
 }
 
 /// What a thread has not seen of its Session. It is delivered once or not at all.
@@ -1070,6 +1093,8 @@ pub enum Limit {
     CircuitOpen,
     /// The harness was not tried out the way it is now.
     Untried,
+    /// It would go where the user did not let it go without being asked.
+    Elsewhere,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -5295,17 +5320,21 @@ pub struct BotDraft {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotChange {
-    /// What its next turns, and the work it delegates, run on. Ends what it may start by itself.
+    /// What its next turns, and the work it delegates, run on. Ends what it may start by itself,
+    /// unless the user allowed that on this as well.
     Choose(Choice),
     Projects {
         bind: Vec<crate::id::ProjectId>,
         unbind: Vec<crate::id::ProjectId>,
     },
-    /// It may start single Tasks of this project without asking, on the model it has now.
+    /// It may start single Tasks of this project without asking, on any of these, or else on what
+    /// it has now. Each holds only for where that sends what it is told now.
     AllowDispatch {
         project_id: crate::id::ProjectId,
         max_open: u32,
         days: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        on: Vec<Choice>,
     },
     /// It may have each paused work of a plugin in this project tried again once, on the model it
     /// has now.
@@ -5322,6 +5351,13 @@ pub enum BotChange {
         tries: bool,
         budget: crate::policy::Budget,
         days: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        on: Vec<Choice>,
+    },
+    /// Nothing starts by itself on this any more. What else was allowed stays as it is.
+    NotOn {
+        project_id: crate::id::ProjectId,
+        choice: Choice,
     },
     /// Ends all of these.
     ProposeFirst {
@@ -5359,6 +5395,9 @@ pub struct DispatchGrant {
     pub tries: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<crate::policy::Budget>,
+    /// What it holds for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<Route>,
     pub expires_at: String,
     /// Why it no longer holds, if it does not.
     pub revoked_reason: Option<String>,

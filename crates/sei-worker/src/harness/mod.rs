@@ -199,6 +199,8 @@ pub enum NotSent {
     OverBudget,
     /// The model took too long in the last turns, and nobody looked at why.
     CircuitOpen,
+    /// It would have gone where the user did not let it go without being asked.
+    Elsewhere,
 }
 
 /// How long and how often a model may work on one turn before the host ends it.
@@ -752,6 +754,7 @@ impl Runtime {
                 Limit::OverBudget => NotSent::OverBudget,
                 Limit::CircuitOpen => NotSent::CircuitOpen,
                 Limit::Untried => NotSent::Unavailable,
+                Limit::Elsewhere => NotSent::Elsewhere,
             });
             return (outcome, true);
         }

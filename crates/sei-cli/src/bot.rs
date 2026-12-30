@@ -178,7 +178,7 @@ pub enum Policy {
         withdraw: bool,
     },
     /// Let it do things by itself in one project, or have it ask again. Each permission is given
-    /// by itself and holds for the model that the Bot has now.
+    /// by itself, and holds for what the Bot runs on now unless `--on` names something else.
     Set {
         bot: String,
         #[arg(long)]
@@ -187,7 +187,7 @@ pub enum Policy {
         #[arg(
             long,
             conflicts_with = "propose_first",
-            required_unless_present_any = ["propose_first", "allow_plugin_retry", "allow_delegation"]
+            required_unless_present_any = ["propose_first", "allow_plugin_retry", "allow_delegation", "not_on"]
         )]
         allow_dispatch: bool,
         /// Have paused work of a plugin tried again without asking, each once.
@@ -204,6 +204,17 @@ pub enum Policy {
         /// as well.
         #[arg(long, value_name = "USD", requires = "allow_delegation")]
         budget_usd: Option<f64>,
+        /// What the work may run on, such as `codex` or `claude:opus`. Give it several times for
+        /// several. Each holds only for the address, the account and the rules it has now.
+        #[arg(long, value_name = "HARNESS[:MODEL]", conflicts_with = "propose_first")]
+        on: Vec<String>,
+        /// Start nothing on this any more. What else was allowed stays.
+        #[arg(
+            long,
+            value_name = "HARNESS[:MODEL]",
+            conflicts_with_all = ["propose_first", "allow_dispatch", "allow_plugin_retry", "allow_delegation"]
+        )]
+        not_on: Option<String>,
         /// Withdraw all permissions for this project.
         #[arg(long)]
         propose_first: bool,
@@ -220,6 +231,30 @@ type Done = Result<(), (u8, String)>;
 
 fn text<'a>(from: &'a Value, key: &str) -> &'a str {
     from[key].as_str().unwrap_or_default()
+}
+
+/// All that a permission is for, and where each of them sends what it is told.
+fn runs_on(grant: &Value) -> String {
+    let route = |route: &Value| {
+        let model = route["model"].as_str().unwrap_or("default");
+        let (to, said) = (&route["to"], |key: &str| route["to"][key].as_str());
+        let mut told = format!(
+            "{}/{model} at {}",
+            text(route, "provider"),
+            text(to, "endpoint")
+        );
+        for (what, said) in [("in", said("region")), ("kept", said("retention"))] {
+            if let Some(said) = said {
+                told.push_str(&format!(", {what} {said}"));
+            }
+        }
+        line(&told)
+    };
+    let all: Vec<_> = all(&grant["on"]).map(route).collect();
+    match all.is_empty() {
+        true => line(text(grant, "model")),
+        false => all.join("; "),
+    }
 }
 
 fn all(from: &Value) -> impl Iterator<Item = &Value> {
@@ -504,11 +539,23 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 allow_delegation,
                 with_commands,
                 budget_usd,
+                on,
+                not_on,
                 propose_first,
                 max_open,
                 days,
             } => {
                 by_a_person().map_err(fail)?;
+                if !on.is_empty() && !allow_dispatch && !allow_delegation {
+                    let why = "--on goes with --allow-dispatch or --allow-delegation";
+                    return Err((2, why.into()));
+                }
+                if let Some(not_on) = not_on {
+                    let params =
+                        json!({ "change": "not_on", "project_id": project, "on": [not_on] });
+                    dispatch(&change(home, &bot, params).await?);
+                    return Ok(());
+                }
                 if propose_first {
                     let before = find(home, &bot).await?;
                     let params = json!({ "change": "propose_first", "project_id": project });
@@ -536,7 +583,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 }
                 if allow_dispatch {
                     let params = json!({ "change": "allow_dispatch", "project_id": project,
-                        "max_open": max_open, "days": days });
+                        "max_open": max_open, "days": days, "on": on });
                     let done = change(home, &bot, params).await?;
                     if !allow_plugin_retry && !allow_delegation {
                         dispatch(&done);
@@ -544,7 +591,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 }
                 if allow_delegation {
                     let params = json!({ "change": "allow_delegation", "project_id": project,
-                        "max_open": max_open, "days": days, "runs": with_commands,
+                        "max_open": max_open, "days": days, "runs": with_commands, "on": on,
                         "budget": { "maxUsdPerTaskEstimated": budget_usd } });
                     let done = change(home, &bot, params).await?;
                     if !allow_plugin_retry {
@@ -751,7 +798,7 @@ fn dispatch(bot: &Value) {
         let may = match grant {
             Some(grant) => format!(
                 "starts Tasks by itself on {}, {} open at most, until {}",
-                line(text(grant, "model")),
+                runs_on(grant),
                 grant["max_open"],
                 text(grant, "expires_at")
             ),
@@ -779,7 +826,7 @@ fn dispatch(bot: &Value) {
                     } else {
                         "read"
                     },
-                    line(text(asks, "model")),
+                    runs_on(asks),
                     asks["max_open"],
                     asks["budget"]["maxUsdPerTaskEstimated"],
                     text(asks, "expires_at")

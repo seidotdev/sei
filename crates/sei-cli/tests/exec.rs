@@ -3442,7 +3442,7 @@ fn switch_now_stops_the_running_turn_only_when_the_new_harness_can_run() {
     let (code, out, said) = session(dir.path(), &now);
     assert_eq!(code, 0, "{said}");
     assert!(out.contains("next inputs run on claude"), "{out}");
-    assert!(out.contains(r#""stopped":true"#), "{out}");
+    assert!(out.contains("the turn that ran was stopped"), "{out}");
     assert!(!live(dir.path(), &id));
     // What waited keeps its harness, and the user decides whether it still goes out.
     let waits = session(dir.path(), &["queue", "list", &id]).1;

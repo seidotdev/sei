@@ -1,5 +1,5 @@
 //! Workspaces that nothing gets out of, held by what this system has for that.
-use super::proxy::{outbound, ready};
+use super::proxy::{outbound, ready, start};
 use super::remote::{paired, there};
 use super::terminal::{Used, open};
 use super::*;
@@ -806,6 +806,89 @@ fn a_bot_starts_only_the_one_task_you_named_and_the_rest_when_you_approve() {
     );
     assert!(why.contains("paused"), "{why}");
     assert_eq!(of("four")["runs"], json!([]));
+}
+
+#[test]
+fn what_starts_by_itself_is_not_sent_where_you_did_not_let_it() {
+    let (dir, project, log, _service, _up) = ready();
+    let home = dir.path();
+    let said = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let new = ["bot", "create", "builder", "--specialty", "Builds things."];
+    said(&[&new[..], &["--projects", &project, "--harness", "codex"]].concat());
+    let of = |title: &str| {
+        let all = done(home, &["tasks", "board", "--json"]);
+        let mut all = all.as_array().unwrap().iter();
+        all.find(|t| t["title"] == title).unwrap().clone()
+    };
+    let id = |title: &str| of(title)["id"].as_str().unwrap().to_owned();
+    let ends = |title: &str, runs: usize| {
+        wait_for("the run to end", || {
+            let runs_now = of(title)["runs"].clone();
+            runs_now.as_array().unwrap().len() == runs && !runs_now[0]["outcome"].is_null()
+        });
+        of(title)["runs"][0]["outcome"].clone()
+    };
+    let asks = |title: &str| {
+        let task =
+            json!({ "project": "demo", "title": title, "objective": format!("{title} fake:edit") });
+        let task = task.to_string().replace("fake:", "\\u0066ake:");
+        said(&[
+            "bot",
+            "send",
+            "builder",
+            &format!("Go on: fake:diary sei_propose_task {task}"),
+        ])
+    };
+    // The Bot's own words go elsewhere than those of work in a sandbox, so that runs once first.
+    asks("one");
+    said(&["bot", "proposals", "approve", "builder", &id("one")]);
+    assert_eq!(ends("one", 1), "completed");
+    let may = ["bot", "policy", "set", "builder", "--project", &project];
+    let allow = || said(&[&may[..], &["--allow-dispatch", "--max-open", "9"]].concat());
+    let shown = allow();
+    assert!(
+        shown.contains("on codex/default at http://127.0.0.1:"),
+        "{shown}"
+    );
+    assert!(asks("two").contains("started  two"));
+    assert_eq!(ends("two", 1), "completed");
+
+    // The same harness, address and key, by other rules.
+    said(&["daemon", "stop"]);
+    wait_for("the daemon to go", || daemon_gone(home));
+    let file = home.join("space/config.toml");
+    let config = fs::read_to_string(&file).unwrap();
+    let config = config.replacen("harness = ", "retention = \"30 days\"\nharness = ", 1);
+    fs::write(&file, config).unwrap();
+    let _up = start(home, &log);
+    let prompts = || {
+        let all = walk(&home.join("space/sandboxes")).into_iter();
+        let all = all.filter(|file| file.ends_with("turns.log.sent"));
+        let all: String = all.map(|file| fs::read_to_string(file).unwrap()).collect();
+        all.contains("three")
+    };
+    assert!(asks("three").contains("started  three"));
+    assert_eq!(ends("three", 1), "failed");
+    assert!(!prompts());
+    let feed = said(&["feed", "list"]);
+    assert!(feed.contains("nothing was sent"), "{feed}");
+
+    // Run by the user it goes there, and from then on it may be allowed.
+    done(home, &["tasks", "run", &id("three")]);
+    assert_eq!(ends("three", 2), "completed");
+    assert!(prompts());
+    assert!(allow().contains("kept 30 days"));
+    assert!(asks("four").contains("started  four"));
+    assert_eq!(ends("four", 1), "completed");
+    let why = refused(home, &[&may[..], &["--not-on", "claude"]].concat());
+    assert!(why.contains("nothing was allowed"), "{why}");
+    let shown = said(&[&may[..], &["--not-on", "codex"]].concat());
+    assert!(shown.contains("asks first"), "{shown}");
+    assert!(asks("five").contains("suggested  five"));
 }
 
 #[test]

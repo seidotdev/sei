@@ -1,6 +1,6 @@
 //! Tasks and their runs, through the real CLI, daemon and Worker.
 use super::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub(super) fn tasks(dir: &Path, args: &[&str]) -> (i32, Value, String) {
     let mut all = vec!["tasks"];
@@ -31,6 +31,7 @@ pub(super) fn run(dir: &Path, task: &str, more: &[&str]) -> (i32, Value, String)
 /// How the Task's runs ended, newest first, as `sei run list` says.
 pub(super) fn ended(dir: &Path, task: &str) -> Vec<String> {
     let out = sei(dir, "hang", &["run", "list", "--task", task, "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
     let runs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     let of = |run: &Value| run["outcome"].as_str().unwrap_or("running").to_owned();
     runs.iter().map(of).collect()
@@ -126,10 +127,10 @@ fn every_run_of_a_task_uses_its_session_and_a_fresh_start_tells_the_model_nothin
     assert_eq!(code, 0, "{said}");
     let told = sent(&log)[before..].join("\n");
     assert!(told.matches("OLDTITLE").count() > 1, "{told}");
-    // A person did not take it over, so they cannot move it.
+    // A person does not have to take it over to move it.
     let id = used(&one).as_str().unwrap().to_owned();
     let (code, _, said) = session(dir, &["switch", &id, "--harness", "codex"]);
-    assert_eq!(code, 3, "{said}");
+    assert_eq!(code, 0, "{said}");
     let before = sent(&log).len();
     let mut anew = vec!["--fresh-context", "it went astray"];
     anew.extend(CODEX);
@@ -553,6 +554,7 @@ pub(super) fn limited(dir: &Path, project: &str, seconds: u32) -> String {
 
 fn shown(dir: &Path, task: &str) -> Value {
     let out = sei(dir, "hang", &["run", "list", "--task", task, "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
     let runs: Value = serde_json::from_slice(&out.stdout).unwrap();
     runs[0].clone()
 }
@@ -1005,4 +1007,68 @@ fn another_bot_leads_a_task_while_it_runs_once_you_saw_what_goes_over() {
     let mut bots = bots.as_array().unwrap().iter();
     let release = bots.find(|bot| bot["slug"] == "release").unwrap();
     assert_eq!(board[0]["bot_id"], release["id"]);
+}
+
+#[test]
+fn you_move_the_work_of_a_bot_to_another_harness_at_once_and_back_and_it_stays_in_charge() {
+    let (dir, project, log, _up) = ready();
+    let dir = dir.path();
+    let good = |args: &[&str]| {
+        let out = sei(dir, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let new = ["bot", "create", "@release", "--specialty", "Releases."];
+    good(&[&new[..], &["--harness", "codex", "--projects", &project]].concat());
+    let task = create(dir, &project, &["Release it fake:hang"]);
+    let lead = ["tasks", "lead", &task, "@release"];
+    let shown = good(&lead);
+    let seen = shown.trim().rsplit(' ').next().unwrap();
+    good(&[&lead[..], &["--seen", seen]].concat());
+    let of = || {
+        let (_, all, _) = tasks(dir, &["board", "--json"]);
+        all[0].clone()
+    };
+    let bot = of()["bot_id"].clone();
+    assert!(bot.is_string());
+
+    let (code, result, said) = run(dir, &task, &["--no-wait"]);
+    assert_eq!(code, 0, "{said}");
+    let id = result["session"]["session_id"].as_str().unwrap().to_owned();
+    let starts = |n: usize| {
+        let mut all = sent(&log);
+        all.retain(|line| ["start", "resume"].iter().any(|how| line.starts_with(how)));
+        assert!(all.len() <= n, "{all:?}");
+        all.len() == n
+    };
+    wait_for("the run to be at work", || starts(1));
+    let switch = |harness: &str| {
+        let args = ["switch", &id, "--harness", harness, "--now"];
+        session(dir, &args)
+    };
+    let refused = switch("none");
+    assert_ne!(refused.0, 0);
+    assert_eq!(ended(dir, &task), ["running"]);
+
+    // There is another run of the same Task in the same Session, and nobody took anything over.
+    for (n, harness) in [(2, "claude"), (3, "codex")] {
+        let (code, out, said) = switch(harness);
+        assert_eq!(code, 0, "{said}");
+        assert!(
+            out.contains("was stopped") && out.contains("goes on there"),
+            "{out}"
+        );
+        wait_for("it to go on", || starts(n));
+        assert_eq!(ended(dir, &task)[..2], ["running", "cancelled"]);
+        let now = of();
+        assert_eq!((&now["session_id"], &now["bot_id"]), (&json!(id), &bot));
+    }
+    let shown = good(&["stop", &id]);
+    let all = ended(dir, &task);
+    assert_eq!(all, ["cancelled"; 3], "{shown}");
+    // It went back to the thread that it had there.
+    let mut threads = sent(&log);
+    threads.retain(|line| ["start", "resume"].iter().any(|how| line.starts_with(how)));
+    assert_eq!(threads.len(), 3, "{threads:?}");
+    assert!(threads[2].starts_with("resume"), "{threads:?}");
 }

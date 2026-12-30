@@ -356,7 +356,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 45] = [
+const LATER: [&str; 46] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -402,6 +402,7 @@ const LATER: [&str; 45] = [
     include_str!(concat!(env!("OUT_DIR"), "/0044_beside.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0045_told_results.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0046_delegations.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0047_routes.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -868,11 +869,10 @@ mod tests {
     fn what_a_device_set_up_outlives_the_upgrade_and_goes_on_under_its_new_key() {
         use futures_lite::future::block_on;
         use sei_types::{error::ErrorCode, schema::DeviceKind, store::*};
-        const SET_UP: [&str; 10] = [
+        const SET_UP: [&str; 9] = [
             "effect_receipts",
             "gates",
             "work_items",
-            "standing_grants",
             "projects",
             "agents",
             "workspaces",
@@ -911,6 +911,16 @@ mod tests {
             after
         };
         assert_eq!(after(), before);
+        // Where that would send what it is told was not noted then, so it is asked about again.
+        let why: Vec<String> = read_only(&home.canonicalize().unwrap().join("sei.db"))
+            .unwrap()
+            .prepare("SELECT revoked_reason FROM standing_grants")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(why, ["destination_unknown"]);
         let marked = |key: &String| format!("x25519:{key}");
         let expected: Vec<_> = (old.iter())
             .map(|(id, key, host)| (id.clone(), marked(key), host.as_ref().map(marked)))

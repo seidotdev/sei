@@ -1257,6 +1257,8 @@ pub(crate) struct TurnHost<'a> {
     pub panels: Option<crate::daemon::Taker>,
     /// What the turn began to be paid with, if this daemon chose that.
     pub account: Option<sei_types::store::Account>,
+    /// Where Sei itself sends what the model is told, if that goes through it.
+    pub to: Option<sei_types::store::Destination>,
     /// Who pays for an aside, once its thread was open.
     pub opened: Option<sei_types::store::Opened>,
     /// What its harness was seen to do. Outside of a sandbox that holds for one login.
@@ -1305,6 +1307,7 @@ impl<'a> TurnHost<'a> {
             derived: None,
             panels: None,
             account: None,
+            to: None,
             opened: None,
             tried: None,
             another: Default::default(),
@@ -1542,16 +1545,23 @@ impl<'a> TurnHost<'a> {
             "worker.opened" => {
                 let opened: sei_types::store::Opened = serde_json::from_value(params)
                     .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
-                // Only now is it known who pays. Nothing was sent yet.
-                let refused = match self.untried(&opened).await? {
-                    None => {
-                        let may =
-                            self.store
-                                .may_send(self.session, opened.subscription, self.daily);
-                        may.await?
-                    }
-                    refused => refused,
-                };
+                // Only now is it known who pays, and where it goes. Nothing was sent yet.
+                let to = (self.to.clone()).unwrap_or_else(|| sei_types::store::Destination {
+                    endpoint: opened.endpoint.clone(),
+                    account: opened.account_ref.clone(),
+                    ..Default::default()
+                });
+                let turn = self.session.physical_session_id;
+                let mut refused = self.untried(&opened).await?;
+                if refused.is_none() {
+                    refused = self.store.may_go(turn, &to).await?;
+                }
+                if refused.is_none() {
+                    let may = self
+                        .store
+                        .may_send(self.session, opened.subscription, self.daily);
+                    refused = may.await?;
+                }
                 if refused.is_some() {
                     let given = sei_types::store::Handover {
                         refused,
@@ -1727,8 +1737,10 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
             // Kept unless the vendor said the thread is gone, so a later try can continue it.
             // One that was opened in its place got nothing worth continuing.
             native_thread_id: session.resume_thread_id.clone().filter(|thread| {
-                matches!(why, "over_budget" | "circuit_open" | "not_started")
-                    || why == "unavailable" && opened.is_none_or(|opened| opened == thread)
+                matches!(
+                    why,
+                    "over_budget" | "circuit_open" | "elsewhere" | "not_started"
+                ) || why == "unavailable" && opened.is_none_or(|opened| opened == thread)
             }),
             turn_id: None,
             model: None,
@@ -2019,7 +2031,13 @@ mod tests {
         let kept = |outcome: Value| {
             settlement(Some(&json!({ "outcome": outcome })), &session).native_thread_id
         };
-        for why in ["not_started", "unavailable", "over_budget", "circuit_open"] {
+        for why in [
+            "not_started",
+            "unavailable",
+            "over_budget",
+            "circuit_open",
+            "elsewhere",
+        ] {
             for blank in [json!(null), json!(""), json!(" ")] {
                 let outcome = json!({ "not_sent": why, "thread_id": blank });
                 assert_eq!(kept(outcome).as_deref(), Some("t1"), "{why} {blank}");

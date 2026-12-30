@@ -160,7 +160,10 @@ fn delegate(
         copied_from: None,
         how: How {
             way: Some(if asked.tries { Way::Tries } else { Way::Reads }),
-            worker: Some(Named { choice, bot: None }),
+            worker: Some(Named {
+                choice: choice.clone(),
+                bot: None,
+            }),
             ..How::default()
         },
         goes_on: None,
@@ -170,7 +173,7 @@ fn delegate(
     if known.is_none() {
         super::origins::instead(tx, &own, "work", &task)?;
         let grant = match &lead {
-            Some(lead) => granted(tx, lead, &project, &task, asked.tries)?,
+            Some(lead) => granted(tx, (lead, &project), &choice, &task, asked.tries)?,
             None => None,
         };
         tx.execute(
@@ -184,7 +187,8 @@ fn delegate(
             "UPDATE work_items SET owner_agent_id=coalesce(?,owner_agent_id) WHERE id=?",
             (&lead, &own),
         )?;
-        if let Some((_, budget)) = &grant {
+        if let Some((by, budget)) = &grant {
+            super::routes::by(tx, &own, Some(by))?;
             super::budget::set(tx, &own, budget)?;
             graph::approve(tx, &own)?;
         }
@@ -200,8 +204,8 @@ fn delegate(
 /// what each may use. One that somebody else asked for itself has none: that one would go on and on.
 fn granted(
     tx: &Transaction<'_>,
-    lead: &str,
-    project: &str,
+    of: (&str, &str),
+    choice: &sei_types::store::Choice,
     task: &str,
     tries: bool,
 ) -> Result<Option<(String, Budget)>> {
@@ -212,7 +216,7 @@ fn granted(
         task.replace('\'', "''"),
         graph::UNDONE.replace("w.", "o.")
     );
-    let Some((id, policy)) = bots::granted_by(tx, lead, project, SCOPE, &and)? else {
+    let Some((id, policy)) = super::routes::granted(tx, of, SCOPE, choice, &and)? else {
         return Ok(None);
     };
     let policy: Value = serde_json::from_str(&policy)?;

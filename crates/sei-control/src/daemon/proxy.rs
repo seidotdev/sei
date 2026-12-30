@@ -14,7 +14,7 @@ use sei_types::{
     id::{AgentId, ProjectId},
     limit::Reached,
     policy::{AuthRef, ModelApi, OutboundGrant},
-    store::{Account, Calls, Lane, LimitStore},
+    store::{Account, Calls, Destination, Lane, LimitStore},
 };
 use sei_worker::proxy::{Class, Given, Lease};
 use serde_json::json;
@@ -243,6 +243,18 @@ impl Proxy {
             fallback: c.fallback,
         };
         models.map(lane).collect()
+    }
+
+    /// Where a model is asked with this credential, and for whom.
+    pub fn destination(&self, name: &str) -> Option<Destination> {
+        let c = self.credentials.iter().find(|c| c.name == name)?;
+        let from = hash(&format!("{:?} {:?} {:?}", c.auth, c.id, c.header));
+        Some(Destination {
+            endpoint: Some(c.url.as_str().trim_end_matches('/').to_owned()),
+            account: Some(format!("{name}#{}", &from[..12])),
+            region: c.region.clone(),
+            retention: c.retention.clone(),
+        })
     }
 
     /// Those that could send a request for a model in place of `of`: to the same address, for the
@@ -1068,6 +1080,22 @@ async fn ask_model(
     let mut all: Vec<&Credential> = std::iter::once(leased)
         .chain(proxy.siblings(leased))
         .collect();
+    // Nobody asked a person about this work, so nobody else pays for it than they allowed.
+    let only = shared.store.routes(held.session).await;
+    let only =
+        only.map_err(|e| Denied(StatusCode::BAD_GATEWAY, "UNAVAILABLE", e.message.clone()))?;
+    if let Some(only) = only {
+        all.retain(|c| {
+            let to = proxy.destination(&c.name);
+            (only.iter())
+                .any(|route| route.choice.provider == harness && Some(&route.to) == to.as_ref())
+        });
+        if all.is_empty() {
+            return Err(Denied::scope(
+                "you did not let work start by itself on this account, or not any more",
+            ));
+        }
+    }
     let used = held.using.as_deref().unwrap_or(&leased.name);
     // The one that pays now keeps on paying while it can, and is asked if none can.
     all.sort_by_key(|c| (closed.contains(&Some(c.name.clone())), c.name != used));

@@ -565,8 +565,9 @@ enum Session {
         /// A model that harness knows. Without it, the harness chooses.
         #[arg(long)]
         model: Option<String>,
-        /// Also stop the turn that runs now, as `sei stop` does. Without it, that turn ends on
-        /// the harness it started on.
+        /// Also stop the turn that runs now. A Task goes on at once on the new harness; any other
+        /// Session waits for your next message. Without it, that turn ends on the harness it
+        /// started on.
         #[arg(long)]
         now: bool,
     },
@@ -1486,7 +1487,7 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
         Some("cancelled") => Err((130, "the turn was cancelled".into())),
         // A retried key reports the original turn, which is not run again.
         None if result["session"]["fresh"] == false => Ok(()),
-        _ if matches!(not_sent, "over_budget" | "circuit_open") => {
+        _ if matches!(not_sent, "over_budget" | "circuit_open" | "elsewhere") => {
             Err((6, format!("the prompt was not sent: {reason}")))
         }
         // It was to go to another harness or model than the turn before it.
@@ -1800,15 +1801,19 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             now,
         } => {
             let params = json!({ "target": target, "harness": harness, "model": model,
-                "interactive": attended() });
+                "now": now, "interactive": attended() });
             let key = Some(new_key());
-            // First, so that a harness that cannot run interrupts nothing.
             let to = (call(home, "agent.switch_provider", params, key).await).map_err(fail)?;
             let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
             println!("{}  {}", text(&to["session_id"]), next_line(&to["next"]));
-            if now && to["status"] == "running" {
-                return stop_session(home, to["session_id"].as_str().unwrap_or_default(), None)
-                    .await;
+            if to["stopped"] == true {
+                println!("the turn that ran was stopped");
+            }
+            if let Some(run) = to["run"]["run_id"].as_str() {
+                println!("its Task goes on there: {run}");
+            }
+            if let Some(why) = to["not_started"].as_str() {
+                return Err((1, format!("its Task did not go on: {}", line(why))));
             }
             return Ok(());
         }

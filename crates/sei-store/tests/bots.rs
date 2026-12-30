@@ -27,8 +27,8 @@ use sei_types::{
     store::{
         BesideEnd, BotChange, BotDraft, BotView, CallAnswer, CallProof, Cause, ChannelDraft,
         ChannelEvent, Choice, ConflictSide, ContextReset, CutPoint, DelegatedSession,
-        DeliveryIntent, DiaryQuery, DraftChange, DraftEdit, DraftView, DueFlow, DutyWake,
-        EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard, Finding, GateAnswer,
+        DeliveryIntent, Destination, DiaryQuery, DraftChange, DraftEdit, DraftView, DueFlow,
+        DutyWake, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard, Finding, GateAnswer,
         GateAnswered, How, Incoming, InputOrigin, Judged, Lane, Maker, Most, Named, NewCall,
         NewEvent, NewFinding, NextPart, NextStep, PanelButton, PanelContent, PanelView, PartFact,
         PluginContent, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget,
@@ -91,12 +91,34 @@ fn space() -> Space {
     let pool = StorePool::open(&dir.path().join("space")).unwrap();
     block_on(pool.init_space()).unwrap();
     let (a, b) = (project(&pool, "alpha"), project(&pool, "beta"));
-    Space {
+    let s = Space {
         pool,
         _dir: dir,
         a,
         b,
+    };
+    ran_before(&s);
+    s
+}
+
+/// Where codex sends what it is told in these tests.
+fn usual() -> Destination {
+    Destination {
+        endpoint: Some("https://model.test".into()),
+        account: Some("me".into()),
+        ..Destination::default()
     }
+}
+
+/// A Bot that is gone ran on codex once, so it is known where that sends what it is told.
+fn ran_before(s: &Space) {
+    let bot = s.create(&draft("gone", &[])).unwrap().id;
+    let turn = s.turn(bot, "ran before", true);
+    block_on(s.pool.may_go(turn.physical_session_id, &usual())).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    let db = rusqlite::Connection::open(s._dir.path().join("space/sei.db")).unwrap();
+    let gone = "UPDATE agents SET deleted_at=updated_at WHERE id=?";
+    db.execute(gone, [bot.to_string()]).unwrap();
 }
 
 fn codex() -> Choice {
@@ -852,6 +874,7 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
                 project_id: s.a,
                 max_open: 1,
                 days: 7,
+                on: Vec::new(),
             },
         )
         .unwrap()
@@ -863,6 +886,17 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
         said.granted.pop()
     };
     let ended = |bot: AgentId| s.view(bot).dispatch[0].revoked_reason.clone();
+    let model = Choice {
+        provider: "claude".into(),
+        model: None,
+    };
+    let other = s.create(&BotDraft {
+        choice: Some(model.clone()),
+        ..draft("other", &[])
+    });
+    let turn = s.turn(other.unwrap().id, "ran there before", true);
+    block_on(s.pool.may_go(turn.physical_session_id, &usual())).unwrap();
+    s.end(&turn, Outcome::Succeeded);
 
     assert_eq!(allow("g1").dispatch[0].revoked_reason, None);
     assert_eq!(alone("other project", s.b, "One"), None);
@@ -883,10 +917,6 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
     let six = alone("new", s.a, "Six").unwrap();
     change("done six", six, WorkItemChange::Complete);
 
-    let model = Choice {
-        provider: "claude".into(),
-        model: None,
-    };
     s.change("model", bot, BotChange::Choose(model)).unwrap();
     assert_eq!(ended(bot).as_deref(), Some("model_changed"));
     allow("g2");
@@ -1094,6 +1124,7 @@ fn nothing_starts_by_itself_past_what_somebody_allowed() {
             project_id,
             max_open,
             days,
+            on: Vec::new(),
         };
         s.change(key, bot, to)
     };
@@ -1190,6 +1221,7 @@ fn a_stop_keeps_everything_from_starting_until_it_is_released() {
                 project_id: s.a,
                 max_open: 3,
                 days: 1,
+                on: Vec::new(),
             },
         )
     };
@@ -1362,6 +1394,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
         project_id: s.a,
         max_open: 3,
         days: 1,
+        on: Vec::new(),
     };
     s.change("allow", bot, allowed).unwrap();
     let scope = StopScope::Goal(goal);
@@ -3389,14 +3422,15 @@ fn unknown_sender_intake_spawns_zero_process_and_creates_tainted_draft() {
 
     // Nothing here ran, woke a Bot, or was said to anybody.
     let db = rusqlite::Connection::open(s._dir.path().join("space/sei.db")).unwrap();
-    for table in [
-        "runs",
-        "physical_sessions",
-        "agent_queue_items",
-        "effect_receipts",
+    // One Bot took one turn before all of this.
+    for (table, before) in [
+        ("runs", 0),
+        ("physical_sessions", 1),
+        ("agent_queue_items", 1),
+        ("effect_receipts", 0),
     ] {
         let rows = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0));
-        assert_eq!(rows, Ok(0), "{table}");
+        assert_eq!(rows, Ok(before), "{table}");
     }
 }
 
@@ -8686,6 +8720,7 @@ fn what_a_device_lets_a_bot_do_ends_with_the_access_of_that_device() {
         project_id,
         max_open: 1,
         days: 30,
+        on: Vec::new(),
     };
     let retry = |project_id| BotChange::AllowPluginRetry {
         project_id,
@@ -8852,6 +8887,7 @@ fn a_bot_has_paused_work_tried_again_once_and_only_while_the_user_lets_it() {
             project_id: s.a,
             max_open: 1,
             days: 30,
+            on: Vec::new(),
         };
         s.change(key, bot, to).unwrap()
     };
@@ -11075,6 +11111,7 @@ fn a_bot_takes_a_newer_version_only_where_it_may_start_work_by_itself() {
         project_id: s.a,
         max_open: 3,
         days: 1,
+        on: Vec::new(),
     };
     s.change("allow", bot, allowed).unwrap();
     // The user said yes to exactly that version.
@@ -11373,6 +11410,7 @@ fn only_the_owner_changes_how_a_bot_works_and_that_allows_it_nothing() {
         project_id: s.a,
         max_open: 1,
         days: 1,
+        on: Vec::new(),
     };
     let may = s.change("allow", bot, allowed).unwrap().dispatch;
     s.puts(Some(bot), "AGENTS.md", "Be brief.").unwrap();
@@ -12878,6 +12916,7 @@ mod handed {
                 tries: false,
                 budget: at_most(usd),
                 days: 1,
+                on: Vec::new(),
             };
             self.change(&format!("others {max_open} {usd}"), bot, to)
                 .unwrap();
@@ -13053,6 +13092,7 @@ mod handed {
             project_id: s.a,
             max_open: 9,
             days: 1,
+            on: Vec::new(),
         };
         s.change("old", bot, old).unwrap();
         let (a, run) = s.led(bot, "a");
@@ -13063,6 +13103,7 @@ mod handed {
             tries: false,
             budget: Budget::default(),
             days: 1,
+            on: Vec::new(),
         };
         assert!(why(s.change("no limit", bot, free)).contains("each may use"));
         s.lets_others(bot, 1, 2.0);
@@ -13274,5 +13315,285 @@ mod handed {
             "something else",
             "tracker/1",
         ));
+    }
+}
+
+/// Where work goes that starts without a person.
+mod routes {
+    use super::*;
+    use sei_types::store::{Limit, SessionSummary};
+
+    fn claude() -> Choice {
+        Choice {
+            provider: "claude".into(),
+            model: Some("opus".into()),
+        }
+    }
+
+    fn other() -> Destination {
+        Destination {
+            endpoint: Some("https://other.test".into()),
+            region: Some("eu".into()),
+            retention: Some("none".into()),
+            ..usual()
+        }
+    }
+
+    fn allows(s: &Space, bot: AgentId, key: &str, on: &[Choice]) -> Answer<BotView> {
+        let to = BotChange::AllowDispatch {
+            project_id: s.a,
+            max_open: 9,
+            days: 1,
+            on: on.to_vec(),
+        };
+        s.change(key, bot, to)
+    }
+
+    /// The Bot suggests one Task for this harness, and nobody is there.
+    fn wants(s: &Space, bot: AgentId, title: &str, on: Option<Choice>) -> Proposed {
+        let turn = s.turn(bot, title, false);
+        let worker = on.map(|choice| Named { choice, bot: None });
+        let asked = Proposal {
+            project_id: s.a,
+            title: title.into(),
+            how: How {
+                worker,
+                ..How::default()
+            },
+            uses: vec![],
+            objective: None,
+            done_when: None,
+            check: None,
+            subject: None,
+            race: Vec::new(),
+            budget: None,
+            quotes: Vec::new(),
+        };
+        block_on((s.pool).propose(turn.physical_session_id, title, &asked)).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        block_on((s.pool).settle_proposals(turn.physical_session_id, Vec::new())).unwrap()
+    }
+
+    fn begins(
+        s: &Space,
+        task: WorkItemId,
+        key: &str,
+        on: Option<Choice>,
+        for_lead: bool,
+    ) -> RunStarted {
+        let now = view_of(s, task);
+        let request = RunRequest {
+            idempotency_key: key.into(),
+            request: json!({}),
+            task_id: task,
+            revision: now.revision,
+            workspace_id: now.session_id.is_none().then(|| s.sandbox()),
+            choice: on,
+            fresh_context: None,
+            reviewed: false,
+            retry: None,
+            batch: None,
+            for_lead,
+            scheduled_at: None,
+            launch: json!({ "place": "here" }),
+        };
+        block_on(s.pool.run_task(&StoreCaller::Host, &request)).unwrap()
+    }
+
+    fn goes(s: &Space, turn: &DelegatedSession, to: &Destination) -> Option<String> {
+        let refused = block_on(s.pool.may_go(turn.physical_session_id, to)).unwrap();
+        refused.map(|refused| {
+            assert_eq!(refused.why, Limit::Elsewhere);
+            refused.reason
+        })
+    }
+
+    /// The Bot has claude now, which the project has seen before.
+    fn ran_on_claude(s: &Space, bot: AgentId, to: &Destination) {
+        s.change("to claude", bot, BotChange::Choose(claude()))
+            .unwrap();
+        let turn = s.turn(bot, "hello from claude", true);
+        assert_eq!(goes(s, &turn, to), None);
+        s.end(&turn, Outcome::Succeeded);
+        s.change("back", bot, BotChange::Choose(codex())).unwrap();
+    }
+
+    #[test]
+    fn what_starts_by_itself_goes_only_where_it_was_let_go() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        assert!(why(allows(&s, bot, "unknown", &[claude()])).contains("cannot tell yet"));
+        ran_on_claude(&s, bot, &other());
+        let on = allows(&s, bot, "both", &[codex(), claude()]).unwrap();
+        let on = &on.dispatch[0].on;
+        assert_eq!(
+            on.iter().map(|one| &one.to).collect::<Vec<_>>(),
+            [&usual(), &other()]
+        );
+
+        let mut said = wants(&s, bot, "on claude", Some(claude()));
+        let task = said.granted.pop().unwrap();
+        let run = begins(&s, task, "first", Some(claude()), true);
+        assert_eq!(goes(&s, &run.session, &other()), None);
+        // The same harness and model. Each of these is somewhere else.
+        for to in [
+            Destination {
+                endpoint: usual().endpoint,
+                ..other()
+            },
+            Destination {
+                account: Some("somebody".into()),
+                ..other()
+            },
+            Destination {
+                region: Some("us".into()),
+                ..other()
+            },
+            Destination {
+                retention: None,
+                ..other()
+            },
+        ] {
+            let why = goes(&s, &run.session, &to).unwrap();
+            assert!(why.contains("somewhere else"), "{to:?}: {why}");
+        }
+        for to in [
+            Destination::default(),
+            Destination {
+                account: None,
+                ..other()
+            },
+        ] {
+            assert!(goes(&s, &run.session, &to).unwrap().contains("not tell"));
+        }
+        // What is not among these waits for the user, and what somebody runs goes where they are.
+        let model = |model: &str| Choice {
+            model: Some(model.into()),
+            ..claude()
+        };
+        let waits = wants(&s, bot, "on another model", Some(model("haiku")));
+        assert_eq!((waits.granted.len(), waits.waiting.len()), (0, 1));
+        s.ran(run, Outcome::Failed);
+        let run = begins(&s, task, "by hand", Some(claude()), false);
+        assert_eq!(goes(&s, &run.session, &usual()), None);
+    }
+
+    #[test]
+    fn one_of_several_ends_alone_and_all_of_them_with_the_project() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a, s.b])).unwrap().id;
+        ran_on_claude(&s, bot, &other());
+        let before = allows(&s, bot, "both", &[codex(), claude()]).unwrap();
+        let left = |on: Choice, key: &str| {
+            let to = BotChange::NotOn {
+                project_id: s.a,
+                choice: on,
+            };
+            s.change(key, bot, to)
+        };
+        let one = wants(&s, bot, "one", Some(claude())).granted[0];
+        let two = wants(&s, bot, "two", None).granted[0];
+        let one = begins(&s, one, "one", Some(claude()), true);
+        let two = begins(&s, two, "two", Some(codex()), true);
+        let after = left(claude(), "not on claude").unwrap();
+        let grant = &after.dispatch[0];
+        assert_eq!(grant.on.len(), 1);
+        assert_eq!(grant.expires_at, before.dispatch[0].expires_at);
+        assert_eq!(grant.revoked_reason, None);
+        assert!(why(left(claude(), "again")).contains("nothing was allowed"));
+        // Also for what is under way already.
+        let no = goes(&s, &one.session, &other()).unwrap();
+        assert!(no.contains("not any more"), "{no}");
+        assert_eq!(goes(&s, &two.session, &usual()), None);
+        assert_eq!(wants(&s, bot, "three", Some(claude())).granted, []);
+        assert_eq!(wants(&s, bot, "four", Some(codex())).granted.len(), 1);
+
+        // What the Bot itself has does not matter to what was named, until none of them has it.
+        let to = BotChange::Choose(claude());
+        assert_eq!(
+            s.change("own", bot, to).unwrap().dispatch[0].revoked_reason,
+            Some("model_changed".into())
+        );
+        assert_eq!(goes(&s, &two.session, &usual()), None);
+        allows(&s, bot, "anew", &[codex(), claude()]).unwrap();
+        s.change("own again", bot, BotChange::Choose(codex()))
+            .unwrap();
+        assert_eq!(s.view(bot).dispatch[0].revoked_reason, None);
+        let gone = BotChange::Projects {
+            bind: vec![],
+            unbind: vec![s.a],
+        };
+        s.change("unbind", bot, gone).unwrap();
+        assert!(s.view(bot).dispatch[0].revoked_reason.is_some());
+        assert!(goes(&s, &two.session, &usual()).is_some());
+    }
+
+    fn next(s: &Space, session: AgentId) -> SessionSummary {
+        block_on(s.pool.find(&session.to_string(), false))
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_person_switches_the_work_of_a_bot_and_the_bot_only_where_nobody_did() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        ran_on_claude(&s, bot, &other());
+        let turn = s.turn(bot, "look", false);
+        let moves = |task: WorkItemId, on: Choice| {
+            block_on(s.pool.run_on(turn.physical_session_id, task, on))
+        };
+        let new = s.add(&task(&s, "new"));
+        assert!(why(moves(new, claude())).contains("not in charge"));
+        let (id, run) = {
+            let id = s.add(&task(&s, "led"));
+            let seen = block_on(s.pool.led_by(id, bot)).unwrap().seen;
+            let lead = WorkItemChange::Lead { to: bot, seen };
+            s.set("lead", id, lead).unwrap();
+            (id, s.run_in(id, "led", s.sandbox()).unwrap())
+        };
+        let session = run.session.session_id;
+        assert!(why(moves(id, claude())).contains("did not let work start"));
+        allows(&s, bot, "claude", &[claude(), codex()]).unwrap();
+        moves(id, claude()).unwrap();
+        assert_eq!(next(&s, session).next, claude());
+        // From now on it goes only where that was allowed, also if the user began it.
+        assert!(goes(&s, &run.session, &usual()).is_none());
+        s.ran(run, Outcome::Failed);
+        let run = begins(&s, id, "goes on", None, true);
+        assert!(goes(&s, &run.session, &usual()).is_some());
+        assert!(goes(&s, &run.session, &other()).is_none());
+
+        // The user needs no takeover, stays out of what is in charge, and has the last word.
+        let to = codex();
+        let chosen = (s.pool).choose(&StoreCaller::Host, "back to codex", session, &to);
+        assert_eq!(block_on(chosen).unwrap().next, to);
+        assert_eq!(view_of(&s, id).bot_id, Some(bot));
+        assert!(why(moves(id, claude())).contains("the user said"));
+        assert_eq!(next(&s, session).next, codex());
+        let once = |key: &str| block_on(s.pool.chose(key)).unwrap();
+        assert!(once("back to codex") && !once("another"));
+    }
+
+    #[test]
+    fn an_upgrade_asks_again_about_what_starts_by_itself_and_leaves_the_rest() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        allows(&s, bot, "old", &[]).unwrap();
+        let retry = BotChange::AllowPluginRetry {
+            project_id: s.a,
+            days: 1,
+        };
+        s.change("retry", bot, retry).unwrap();
+        let sql = include_str!("../migrations/0047_routes.sql");
+        s.db()
+            .execute_batch(&sql[sql.find("-- Nobody noted").unwrap()..])
+            .unwrap();
+        let view = s.view(bot);
+        let ended = |grant: &sei_types::store::DispatchGrant| grant.revoked_reason.clone();
+        assert_eq!(ended(&view.dispatch[0]), Some("destination_unknown".into()));
+        assert_eq!(ended(&view.plugin_retry[0]), None);
+        assert_eq!(wants(&s, bot, "later", None).granted, []);
     }
 }

@@ -1447,6 +1447,7 @@ mod handover {
 
     fn thread(turn: &DelegatedSession, injects: bool) -> Opened {
         Opened {
+            endpoint: None,
             who: None,
             subscription: false,
             rollover: false,
@@ -1517,7 +1518,7 @@ mod handover {
     }
 
     #[test]
-    fn only_a_session_the_owner_controls_changes_its_harness() {
+    fn whoever_controls_a_session_the_owner_may_change_its_harness_unless_another_person_does() {
         let dir = tempfile::tempdir().unwrap();
         let (pool, first) = open(&dir.path().join("space"));
         let db = db(&dir);
@@ -1536,14 +1537,15 @@ mod handover {
         assert_eq!(choose("a", "claude"), Ok("codex".into()));
         assert_eq!(choose("a", "pi"), Err(ErrorCode::ConflictIdempotency));
 
-        // A Task somebody else runs here: idle or not, the Session is not the Owner's.
+        // A Bot runs a Task here: the Owner says what it runs on, and not what is said in it.
         db.execute(
             "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
              VALUES('wrk_01KD0000000000000000000001','task','owner','T',?,'now','now')",
             [first.session_id.to_string()],
         )
         .unwrap();
-        assert_eq!(choose("c", "claude"), Err(ErrorCode::ScopeForbidden));
+        assert_eq!(choose("bot", "claude"), Ok("claude".into()));
+        assert_eq!(choose("bot too", "codex"), Ok("codex".into()));
         assert_eq!(
             resume(&pool, &first, "claude", "x").unwrap_err().code,
             ErrorCode::ScopeForbidden
@@ -2957,6 +2959,7 @@ mod handover {
             end.usage = Some(used(None));
             finish(&pool, &second, end, None).unwrap();
             let opened = Opened {
+                endpoint: None,
                 who: None,
                 resumed: false,
                 account_ref: None,
@@ -7196,6 +7199,7 @@ mod recovery {
 
     fn opened(turn: &DelegatedSession, rollover: bool) -> Opened {
         Opened {
+            endpoint: None,
             who: None,
             resumed: turn.resume_thread_id.is_some() && !rollover,
             account_ref: Some("me".into()),

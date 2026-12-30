@@ -23,8 +23,12 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
-use tokio::{process::Child, sync::mpsc};
+use tokio::{
+    process::Child,
+    sync::{mpsc, oneshot},
+};
 
 /// How Claude Code is started. Only the user's own settings are loaded: a repository's settings
 /// and MCP servers start commands before anything is asked, and nobody approved those. Its
@@ -133,10 +137,16 @@ struct Pipe {
     output: Option<Lines>,
     frames: Option<mpsc::UnboundedSender<Value>>,
     approvals: Arc<Approvals>,
+    /// Waits for the settings that say where this goes.
+    address: Option<oneshot::Sender<Value>>,
 }
 
 /// Our own question, since the SDK has no call for it yet, about the settings Claude Code goes by.
 const SETTINGS: &str = "sei-settings";
+/// The same, asked once before anything is said, for where it goes.
+const ADDRESS: &str = "sei-address";
+/// How long Claude Code gets to say it.
+const ADDRESS_WAIT: Duration = Duration::from_secs(5);
 
 /// Whether a command that Claude Code could not check beforehand is held by its sandbox like any
 /// other. A command that the user excepted runs outside of it, and one that the user wants to be
@@ -168,6 +178,24 @@ fn contained(settings: &Value) -> bool {
         && !about(&rules["deny"], &["Bash"])
 }
 
+/// The address that Claude Code asks if that is not the usual one. The user's settings go before the
+/// variables that it was started with.
+fn address_of(
+    settings: &Value,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<String> {
+    let name = "ANTHROPIC_BASE_URL";
+    let given = || {
+        let given = env.iter().rev().find(|(key, _)| key == name);
+        given.and_then(|(_, url)| url.to_str())
+    };
+    let url = settings[name]
+        .as_str()
+        .or_else(given)?
+        .trim_end_matches('/');
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
 fn broken(what: &str) -> sei_claude_agent_sdk::ClaudeSDKError {
     CLIConnectionError::new(what).into()
 }
@@ -193,6 +221,7 @@ impl Pipe {
             output: Some(Lines::new(stdout)),
             frames: Some(frames),
             approvals,
+            address: None,
         })
     }
 }
@@ -241,6 +270,12 @@ impl Transport for Pipe {
             if kind == "control_response" && answer["request_id"] == SETTINGS {
                 let settings = &answer["response"]["effective"];
                 self.approvals.set_contained(contained(settings));
+                continue;
+            }
+            if kind == "control_response" && answer["request_id"] == ADDRESS {
+                if let Some(told) = self.address.take() {
+                    let _ = told.send(answer["response"]["effective"].clone());
+                }
                 continue;
             }
             if kind.starts_with("control_") {
@@ -292,7 +327,10 @@ impl Session {
         approvals: Arc<Approvals>,
     ) -> Result<(Self, Opened), (NotSent, io::Error)> {
         let (tx, mut frames) = mpsc::unbounded_channel();
-        let pipe = Pipe::new(child, tx, approvals.clone()).map_err(unavailable)?;
+        let mut pipe = Pipe::new(child, tx, approvals.clone()).map_err(unavailable)?;
+        let (told, address) = oneshot::channel();
+        pipe.address = Some(told);
+        let asks_address = pipe.input.as_ref().map(mpsc::UnboundedSender::downgrade);
         // Elsewhere it has nothing to ask for.
         let asks = !spec.isolated() && !spec.delegates;
         let input = pipe.input.as_ref().filter(|_| asks);
@@ -354,12 +392,27 @@ impl Session {
             }
         };
         let who = (&about.email, &about.organization, &about.api_provider);
-        let who = (about.email.is_some())
-            .then(|| account(&json!(["claude", who])))
-            .flatten();
+        let known = about.email.is_some();
+        if let Some(input) = asks_address.and_then(|input| input.upgrade()) {
+            let ask = json!({ "type": "control_request", "request_id": ADDRESS,
+                "request": { "subtype": "get_settings" } });
+            let _ = input.send(format!("{ask}\n").into_bytes());
+        }
+        // Without an answer nobody knows, whatever is usual.
+        let settings = tokio::time::timeout(ADDRESS_WAIT, address).await;
+        let settings = settings.ok().and_then(Result::ok);
+        let first = matches!(about.api_provider.as_deref(), None | Some("firstParty"));
+        let own = settings.as_ref().filter(|_| first);
+        let own = own.and_then(|settings| address_of(&settings["env"], &spec.env));
+        let whose = match &own {
+            Some(own) => json!(["claude", who, own]),
+            None => json!(["claude", who]),
+        };
+        let usual = || (settings.is_some() && first).then(|| "https://api.anthropic.com".into());
         let opened = Opened {
-            account_ref: who.clone(),
-            who,
+            account_ref: known.then(|| account(&whose)).flatten(),
+            endpoint: own.or_else(usual),
+            who: known.then(|| account(&json!(["claude", who]))).flatten(),
             // With a key, a plan that is there as well does not pay.
             subscription: about.subscription_type.is_some()
                 && matches!(

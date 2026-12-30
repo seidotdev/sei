@@ -329,14 +329,28 @@ fn resume(
     Ok(resumed)
 }
 
-/// What the next inputs run on. The turn that runs and inputs that wait keep their own.
+/// What the next inputs run on, as a person says. The turn that runs and inputs that wait keep their
+/// own. Whoever is in charge of the Task stays that, but leaves this as it is from now on.
 fn choose(tx: &Transaction<'_>, session: AgentId, choice: &Choice) -> Result<()> {
     let id = session.to_string();
     seal::not_archived(tx, &id)?;
     if handoff::choice(tx, &id)? == *choice {
         return Ok(());
     }
-    handoff::controlled(tx, &id)?;
+    let held: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_items WHERE (active_agent_id=?1 OR (bound_agent_id=?1 AND lifecycle='open'))
+           AND held_by_member_id<>?2)",
+        (&id, handoff::LOCAL_OWNER),
+        |r| r.get(0),
+    )?;
+    if held {
+        return Err(StoreError::NotHeld);
+    }
+    tx.execute(
+        "UPDATE work_items SET way_json=json_set(coalesce(way_json,'{}'),'$.fixed',json('true'))
+         WHERE bound_agent_id=? AND kind='task' AND lifecycle='open'",
+        [&id],
+    )?;
     moved(tx, &id, choice)
 }
 
@@ -347,6 +361,20 @@ pub(super) fn moved(tx: &Transaction<'_>, id: &str, choice: &Choice) -> Result<(
         (serde_json::to_string(choice)?, id),
     )?;
     Ok(())
+}
+
+impl StorePool {
+    /// Whether this request of the host chose already. What was done because of it is not done again.
+    pub async fn chose(&self, key: &str) -> StoreResult<bool> {
+        let (pool, key) = (self.clone(), key.to_owned());
+        let of = "SELECT 1 FROM rpc_idempotency_receipts
+                  WHERE kind='rpc' AND method=? AND idempotency_key=? AND julianday(expires_at)>julianday('now')";
+        blocking::unblock(move || {
+            pool.read(|db| Ok(db.prepare_cached(of)?.exists((SWITCH, &key))?))
+        })
+        .await
+        .map_err(Into::into)
+    }
 }
 
 fn switch(

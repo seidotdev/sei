@@ -80,9 +80,10 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 |---|---|---|
 | `choose` | `harness`, `model?` | Run it on this coding CLI |
 | `projects` | `bind?`, `unbind?` | The projects that it works for |
-| `allow_dispatch` | `project_id`, `max_open`, `days` | Let it start Tasks there by itself, at most so many at a time and for so long |
+| `allow_dispatch` | `project_id`, `max_open`, `days`, `on?` | Let it start Tasks there by itself, at most so many at a time and for so long. `on` is a list such as `["codex", "claude:opus"]`; without it, this holds for what the Bot runs on now |
 | `allow_plugin_retry` | `project_id`, `days` | Let it have each paused work of a plugin there tried again once, for so long |
-| `allow_delegation` | `project_id`, `max_open`, `budget`, `runs?`, `days` | Let the Sessions that work for it there have others look into something while they wait, so many at once and each within this budget. With `runs` these may also run things, in a sandbox |
+| `allow_delegation` | `project_id`, `max_open`, `budget`, `runs?`, `days`, `on?` | Let the Sessions that work for it there have others look into something while they wait, so many at once and each within this budget. With `runs` these may also run things, in a sandbox |
+| `not_on` | `project_id`, `on` | Start nothing on this one any more. The rest of what was allowed stays |
 | `propose_first` | `project_id` | Withdraw all three. It only suggests again |
 | `read_task` | `task_id`, `allow` | Whether it may read the history of this Task |
 | `restore` | `grant_id` | Give back what an emergency stop suspended |
@@ -178,7 +179,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `agent.steer` | command | `workspace.write` * | `queue_item_id`, `turn?` | Make a waiting message guidance for the turn under way |
 | `session.stop` | command | `workspace.write` | `session_id`, `expected_turn_id?` | Stop the turn and what it left in the background. Takes a full ID. With `expected_turn_id`, a turn that is over is refused with `CONFLICT` and `current_turn_id` in the details, and nothing is stopped or paused. A stop button sends the turn it was shown for. An older Space ignores `expected_turn_id` and stops whatever runs, so send it only when `server_capabilities` in the answer to `session.hello` lists `session.stop.expected_turn_id` |
 | `agent.ask` | observe | `workspace.write` * | `target`, `mode`, `question`, `earlier?`, `harness?`, `model?` | Ask in private. `mode` is `ephemeral` for a Bot, or `btw` beside any Session. Nothing is kept. `earlier` lists pairs of a question and its answer |
-| `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?` | Go on with another coding CLI from the next turn on. For a Bot, use `bot.change` with `choose` |
+| `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?`, `now?` | Go on with another coding CLI from the next turn on. With `now`, stop the turn that runs, and have its Task go on at once. For a Bot, use `bot.change` with `choose` |
 | `agent.fork` | command | `workspace.write` | `target`, `at_seq`, `code?` | A new Session with the history up to there, and with the files as they were if `code` |
 | `agent.rewind` | command | `workspace.write` | `target`, `at_seq?`, `preview?`, `mode?`, `undo?`, `path_version?`, `last_seq?` | Take a conversation back. `mode` is `chat`, `code` or `both`. Ask with `preview` first, and send its `path_version` and `last_seq` with the real one |
 | `agent.takeover` | command | `workspace.write` | `target` | Take a Task away from its Bot |

@@ -31,6 +31,9 @@ pub(super) const APART: (&str, &str) = (
 struct Kept {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker: Option<Named>,
+    /// A person chose what it runs on since, so no Bot does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fixed: bool,
     /// The commit that it began at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,

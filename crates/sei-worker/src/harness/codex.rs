@@ -231,22 +231,54 @@ fn reply<T: serde::Serialize>(response: Result<T, ClientError>) -> Result<Value,
     }
 }
 
+/// The address that a thread sends to if that is not the usual one of OpenAI, as the user's settings
+/// for this folder have it, and the usual one.
+fn address(config: &Value, provider: &Value, plan: bool) -> (Option<String>, Option<&'static str>) {
+    let base = |url: &Value| {
+        let url = url.as_str().map(|url| url.trim_end_matches('/'));
+        url.filter(|url| !url.is_empty()).map(str::to_owned)
+    };
+    match provider.as_str() {
+        Some("openai") => (
+            base(&config["openai_base_url"]),
+            Some(match plan {
+                true => "https://chatgpt.com/backend-api/codex",
+                false => "https://api.openai.com/v1",
+            }),
+        ),
+        Some(name) => (base(&config["model_providers"][name]["base_url"]), None),
+        None => (None, None),
+    }
+}
+
 /// Whose thread this is, and what answers in it.
-async fn about(connection: &Connection, thread: &Value) -> Opened {
+async fn about(connection: &Connection, thread: &Value, cwd: &std::path::Path) -> Opened {
     let asked = connection.raw_request("account/read", Some(json!({ "refreshToken": false })));
     let read = asked.await.unwrap_or_default();
+    let asked = json!({ "cwd": cwd, "includeLayers": false });
+    let config = connection.raw_request("config/read", Some(asked)).await;
     let who = [&read["userId"], &read["account"]["email"]];
     let known = who.iter().any(|id| id.is_string());
+    let provider = &thread["modelProvider"];
+    let plan = read["account"]["type"] == "chatgpt";
+    // Without the settings nobody knows, whatever is usual.
+    let (own, usual) = match &config {
+        Ok(config) => address(&config["config"], provider, plan),
+        Err(_) => (None, None),
+    };
+    let whose = match &own {
+        Some(own) => json!(["codex", who, provider, own]),
+        None => json!(["codex", who, provider]),
+    };
     Opened {
         resumed: false,
-        account_ref: known
-            .then(|| account(&json!(["codex", who, thread["modelProvider"]])))
-            .flatten(),
+        account_ref: known.then(|| account(&whose)).flatten(),
+        endpoint: own.or(usual.map(str::to_owned)),
         who: known.then(|| account(&json!(["codex", who]))).flatten(),
         model: thread["model"].as_str().map(str::to_owned),
         injects: true,
         // Another provider, such as a gateway, is not paid for by the plan.
-        subscription: read["account"]["type"] == "chatgpt" && thread["modelProvider"] == "openai",
+        subscription: plan && provider == "openai",
         rollover: false,
     }
 }
@@ -443,7 +475,7 @@ impl Session {
                 is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
             }
             asks_user(&thread, asks)?;
-            let opened = about(&connection, &thread).await;
+            let opened = about(&connection, &thread, &spec.cwd).await;
             return Ok((
                 Self {
                     connection,
@@ -495,7 +527,7 @@ impl Session {
             is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
         }
         asks_user(&history, asks)?;
-        let opened = about(&connection, &history).await;
+        let opened = about(&connection, &history, &spec.cwd).await;
         Ok((
             Self {
                 connection,

@@ -4,7 +4,7 @@ use super::{
     Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handed,
     handoff, inputs, memory, origins, patrols,
     project::{NOW, new_id, root_segment},
-    race, session, upkeep, ways,
+    race, routes, session, upkeep, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -23,7 +23,7 @@ const CHANGE: &str = "bot.change";
 const PROPOSE: &str = "bot.propose";
 /// What a Bot may do by itself in a project: start single Tasks, and have paused work of plugins
 /// tried again. One says nothing about the other.
-const START: &str = "leaf_task";
+pub(super) const START: &str = "leaf_task";
 const RETRY: &str = "plugin_retry";
 /// Suggestions of one Bot that may wait for an answer at the same time.
 const WAITING: i64 = 20;
@@ -186,6 +186,7 @@ fn grants(db: &Connection, bot: &str, what: &str) -> Result<Vec<DispatchGrant>> 
                 max_open: serde_json::from_value(policy["max_open"].clone())?,
                 tries: policy["tries"].as_bool(),
                 budget: serde_json::from_value(policy["budget"].clone())?,
+                on: routes::listed(&policy)?,
                 expires_at,
                 revoked_reason,
             })
@@ -348,14 +349,16 @@ pub(super) fn giver(
     }
 }
 
-/// The user lets this Bot do one of the two in a project, in place of what was said before.
+/// The user lets this Bot do something in a project, in place of what was said before. If something
+/// runs because of it, that may be `on` these, or else on what the Bot has.
 fn grant(
     tx: &Transaction<'_>,
     device: Option<DeviceId>,
     bot: &BotView,
     project: &ProjectId,
     days: u32,
-    (what, policy): (&str, Value),
+    (what, mut policy): (&str, Value),
+    on: Option<&[Choice]>,
 ) -> Result<()> {
     estop::refuse_new(tx, None)?;
     let (id, project) = (bot.id.to_string(), project.to_string());
@@ -370,6 +373,11 @@ fn grant(
     let choice = bot.choice.as_ref().ok_or(StoreError::CannotRun(
         "choose what the Bot runs on first; the permission holds for that model only",
     ))?;
+    if let Some(on) = on {
+        let own = [choice.clone()];
+        let on = if on.is_empty() { &own } else { on };
+        policy["on"] = json!(routes::of(tx, &project, on)?);
+    }
     let (member, device) = giver(tx, device)?;
     revoke(tx, &id, &project, what, "replaced")?;
     tx.execute(
@@ -482,6 +490,7 @@ pub(super) fn change(
             project_id,
             max_open,
             days,
+            on,
         } => {
             if *max_open == 0 {
                 return Err(StoreError::CannotRun(
@@ -489,10 +498,12 @@ pub(super) fn change(
                 ));
             }
             let policy = json!({ "max_open": max_open });
-            grant(tx, device, &before, project_id, *days, (START, policy))?;
+            let policy = (START, policy);
+            grant(tx, device, &before, project_id, *days, policy, Some(on))?;
         }
         BotChange::AllowPluginRetry { project_id, days } => {
-            grant(tx, device, &before, project_id, *days, (RETRY, json!({})))?;
+            let policy = (RETRY, json!({}));
+            grant(tx, device, &before, project_id, *days, policy, None)?;
         }
         BotChange::AllowDelegation {
             project_id,
@@ -500,6 +511,7 @@ pub(super) fn change(
             tries,
             budget,
             days,
+            on,
         } => {
             if *max_open == 0 || budget.max_usd_per_task_estimated.is_none() {
                 return Err(StoreError::CannotRun(
@@ -507,14 +519,11 @@ pub(super) fn change(
                 ));
             }
             let policy = json!({ "max_open": max_open, "tries": tries, "budget": budget });
-            grant(
-                tx,
-                device,
-                &before,
-                project_id,
-                *days,
-                (handed::SCOPE, policy),
-            )?;
+            let policy = (handed::SCOPE, policy);
+            grant(tx, device, &before, project_id, *days, policy, Some(on))?;
+        }
+        BotChange::NotOn { project_id, choice } => {
+            routes::not_on(tx, &id, &project_id.to_string(), choice)?;
         }
         BotChange::ProposeFirst { project_id } => {
             for what in [START, RETRY, handed::SCOPE] {
@@ -770,37 +779,11 @@ fn propose(
     Ok(id)
 }
 
-/// The user let the Bot start Tasks in this project without asking, on the model that it has now.
-fn granted(tx: &Transaction<'_>, bot: &str, project: &str, and: &str) -> Result<bool> {
-    Ok(granted_by(tx, bot, project, START, and)?.is_some())
-}
-
-/// The permission of this kind that holds now, if one does, and what it says.
-pub(super) fn granted_by(
-    tx: &Transaction<'_>,
-    bot: &str,
-    project: &str,
-    what: &str,
-    and: &str,
-) -> Result<Option<(String, String)>> {
-    let Some(choice) = choice(tx, bot)? else {
-        return Ok(None);
-    };
-    Ok(tx
-        .query_row(
-            &format!(
-                "SELECT g.id,g.policy_json FROM standing_grants g WHERE g.bot_id=?1 AND g.project_id=?2
-                   AND g.grant_kind='auto_dispatch' AND g.scope=?4 AND g.model=?3
-                   AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW} AND {and} LIMIT 1"
-            ),
-            (bot, project, runs_on(&choice), what),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
-}
-
 pub(super) fn may_dispatch(tx: &Transaction<'_>, bot: &str, project: &str) -> Result<bool> {
-    granted(tx, bot, project, "1")
+    Ok(match choice(tx, bot)? {
+        Some(choice) => routes::granted(tx, (bot, project), START, &choice, "1")?.is_some(),
+        None => false,
+    })
 }
 
 /// The one suggestion of the turn that may start without asking, if there is such a one, and
@@ -852,22 +835,34 @@ fn direct(
         _ => None,
     };
     let told = attended && named.is_some_and(|named| named.to_string() == *project);
-    let granted = granted(
+    let (_, worker, _) = ways::of(tx, task)?;
+    let own = choice(tx, bot)?;
+    let runs = worker
+        .as_ref()
+        .map(|worker| &worker.choice)
+        .or(own.as_ref());
+    let Some(runs) = runs else {
+        return Ok(None);
+    };
+    let granted = routes::granted(
         tx,
-        bot,
-        project,
+        (bot, project),
+        START,
+        runs,
         "(SELECT count(*) FROM work_items w WHERE w.owner_agent_id=?1 AND w.project_id=?2
            AND w.proposed_in IS NOT NULL AND w.plan_status='ready' AND w.lifecycle NOT IN ('completed','archived'))
            < g.policy_json->>'$.max_open'",
     )?;
-    // What it may start by itself is not to be done by whom it likes.
-    let (_, worker, _) = ways::of(tx, task)?;
-    let free = worker.is_none_or(|worker| told && worker.bot.is_none());
-    if !free || (!told && !granted) {
+    // Another Bot is not its to send.
+    if worker.is_some_and(|worker| worker.bot.is_some()) || (!told && granted.is_none()) {
         return Ok(None);
     }
     match graph::approve(tx, task) {
-        Ok(()) => Ok(task.parse().ok().map(|task| (task, told))),
+        Ok(()) => {
+            let by = granted.filter(|_| !told).map(|(id, _)| id);
+            routes::by(tx, task, by.as_deref())?;
+            Ok(task.parse().ok().map(|task| (task, told)))
+        }
         // It waits for somebody, as any other suggestion does.
         Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(None),
         Err(e) => Err(e),

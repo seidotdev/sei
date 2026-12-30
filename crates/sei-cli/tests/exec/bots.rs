@@ -704,6 +704,8 @@ fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {
     let rest = ["--projects", &project, "--harness", "codex"];
     let (code, _, why) = remote::run(home, &[&new[..], &rest].concat());
     assert_eq!(code, 0, "{why}");
+    let (code, _, why) = remote::run(home, &["bot", "send", "scout", "hello fake:edit"]);
+    assert_eq!(code, 0, "{why}");
     let (phone, id) = remote::paired(home, "phone", &["--allow", "all"]);
     let policy = ["bot", "policy", "set", "scout", "--project", &project];
     let (code, _, why) = remote::there(

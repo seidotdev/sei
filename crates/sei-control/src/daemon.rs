@@ -2352,9 +2352,13 @@ async fn run_turn(
     };
     wanted.retain(|c| c.harness.is_none() || Some(&c.name) == account.as_ref());
     host.account = Some(account.clone());
+    host.to = (account.as_ref()).and_then(|name| shared.proxy.destination(name));
     if elsewhere {
         match shared.proxy.agent(&place.choice.provider) {
-            Some(agent) => wanted.push(agent),
+            Some(agent) => {
+                host.to = shared.proxy.destination(&agent.name);
+                wanted.push(agent);
+            }
             None => return not_sent("config.toml has no such agent any more"),
         }
     }
@@ -3148,84 +3152,7 @@ async fn handle(
             Ok(json!(shared.store.linked_sessions(session).await?))
         }
         // Only a full ID stops work; a name could match the wrong Session.
-        "session.stop" => {
-            let session: AgentId = params["session_id"]
-                .as_str()
-                .and_then(|id| id.parse().ok())
-                .ok_or_else(|| {
-                    error(
-                        ErrorCode::InvalidParams,
-                        "stop needs a full Session ID; names never stop work",
-                    )
-                })?;
-            let expected = queue::turn_id(&params["expected_turn_id"])?;
-            let only = |running: Option<sei_types::id::PhysicalSessionId>| match expected {
-                Some(turn) if running != Some(turn) => Err(SeiError {
-                    details: Some(json!({ "current_turn_id": running })),
-                    ..error(
-                        ErrorCode::Conflict,
-                        "nothing was stopped: that turn is over",
-                    )
-                }),
-                _ => Ok(()),
-            };
-            // First, or the next input would start as soon as this turn ends.
-            {
-                use sei_store::QueueStore;
-                only(shared.store.pause_queue(session, expected).await?)?;
-                shared.queues.send_replace(());
-            }
-            let mut summary = listener(&shared.store, &session.to_string()).await?;
-            let deadline = tokio::time::Instant::now() + crate::worker::STOP_GRACE;
-            let turn = loop {
-                let turn = shared.live.lock().unwrap().get(&session).cloned();
-                // Accepted a moment ago, and about to be live.
-                if turn.is_some()
-                    || summary.status != "running"
-                    || tokio::time::Instant::now() > deadline
-                {
-                    break turn;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                summary = listener(&shared.store, &session.to_string()).await?;
-            };
-            let Some(turn) = turn else {
-                use sei_store::TaskStore;
-                // Between two steps a run has no turn.
-                let run = (shared.store.drop_step(session, true, "it was stopped")).await?;
-                if run.is_some() {
-                    shared.alarm.notify_one();
-                }
-                // No turn, but its process may still be running background work.
-                let mut background = 0;
-                // The gate is free or being settled; only a turn started just now holds it long.
-                let Ok(mut lease) =
-                    tokio::time::timeout(crate::worker::STOP_GRACE, shared.slots.acquire(session))
-                        .await
-                else {
-                    return Err(error(
-                        ErrorCode::Conflict,
-                        "a turn has just started; stop it again",
-                    ));
-                };
-                if let Some(loaded) = lease.loaded().take() {
-                    background = loaded.hold.count();
-                    unload(shared, loaded).await;
-                }
-                return Ok(
-                    json!({ "session_id": session, "stopped": background > 0 || run.is_some(),
-                    "background_stopped": background, "status": summary.status, "run": run }),
-                );
-            };
-            // It may have ended by itself, and somebody may have started another one.
-            only(Some(turn.request))?;
-            turn.stop();
-            let mut done = turn.done.subscribe();
-            let _ = done.wait_for(Option::is_some).await;
-            let settled = done.borrow().clone().and_then(Result::ok);
-            let outcome = settled.map(|settled| settled["outcome"].clone());
-            Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
-        }
+        "session.stop" => stop(shared, params).await,
         "space.address" => network::address(shared).await,
         "space.set_relay" => peers::set_relay(shared, params).await,
         "relay.login" => relay::login(shared).await,
@@ -4142,8 +4069,85 @@ fn asked(
     Ok(Some(Choice { provider, model }))
 }
 
+/// End the turn that a Session has, and whatever it left running.
+async fn stop(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let session: AgentId = params["session_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| {
+            error(
+                ErrorCode::InvalidParams,
+                "stop needs a full Session ID; names never stop work",
+            )
+        })?;
+    let expected = queue::turn_id(&params["expected_turn_id"])?;
+    let only = |running: Option<sei_types::id::PhysicalSessionId>| match expected {
+        Some(turn) if running != Some(turn) => Err(SeiError {
+            details: Some(json!({ "current_turn_id": running })),
+            ..error(
+                ErrorCode::Conflict,
+                "nothing was stopped: that turn is over",
+            )
+        }),
+        _ => Ok(()),
+    };
+    // First, or the next input would start as soon as this turn ends.
+    {
+        use sei_store::QueueStore;
+        only(shared.store.pause_queue(session, expected).await?)?;
+        shared.queues.send_replace(());
+    }
+    let mut summary = listener(&shared.store, &session.to_string()).await?;
+    let deadline = tokio::time::Instant::now() + crate::worker::STOP_GRACE;
+    let turn = loop {
+        let turn = shared.live.lock().unwrap().get(&session).cloned();
+        // Accepted a moment ago, and about to be live.
+        if turn.is_some() || summary.status != "running" || tokio::time::Instant::now() > deadline {
+            break turn;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        summary = listener(&shared.store, &session.to_string()).await?;
+    };
+    let Some(turn) = turn else {
+        use sei_store::TaskStore;
+        // Between two steps a run has no turn.
+        let run = (shared.store.drop_step(session, true, "it was stopped")).await?;
+        if run.is_some() {
+            shared.alarm.notify_one();
+        }
+        // No turn, but its process may still be running background work.
+        let mut background = 0;
+        // The gate is free or being settled; only a turn started just now holds it long.
+        let Ok(mut lease) =
+            tokio::time::timeout(crate::worker::STOP_GRACE, shared.slots.acquire(session)).await
+        else {
+            return Err(error(
+                ErrorCode::Conflict,
+                "a turn has just started; stop it again",
+            ));
+        };
+        if let Some(loaded) = lease.loaded().take() {
+            background = loaded.hold.count();
+            unload(shared, loaded).await;
+        }
+        return Ok(
+            json!({ "session_id": session, "stopped": background > 0 || run.is_some(),
+            "background_stopped": background, "status": summary.status, "run": run }),
+        );
+    };
+    // It may have ended by itself, and somebody may have started another one.
+    only(Some(turn.request))?;
+    turn.stop();
+    let mut done = turn.done.subscribe();
+    let _ = done.wait_for(Option::is_some).await;
+    let settled = done.borrow().clone().and_then(Result::ok);
+    let outcome = settled.map(|settled| settled["outcome"].clone());
+    Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
+}
+
 /// Choose what the Session's next inputs run on. A harness that could not run now changes
-/// nothing. The conversation moves with the next input, not before.
+/// nothing. The conversation moves with the next input, not before. With `now`, the turn that runs is
+/// stopped first, and a Task goes on at once on the new one.
 async fn switch(shared: &View, params: &Value, key: Option<String>) -> Result<Value, SeiError> {
     let invalid = |message| error(ErrorCode::InvalidParams, message);
     let key = key.ok_or_else(|| invalid("agent.switch_provider needs an idempotency key"))?;
@@ -4151,8 +4155,32 @@ async fn switch(shared: &View, params: &Value, key: Option<String>) -> Result<Va
     let choice = asked(params, &summary)?.ok_or_else(|| invalid("name a harness or a model"))?;
     let session = summary.session_id;
     continuation(shared, summary, Some(choice.clone()), params).await?;
+    // Asked again, what runs now may be what this started.
+    let now = params["now"] == true && !shared.store.chose(&key).await?;
     let switched = (shared.store).choose(&StoreCaller::Host, &key, session, &choice);
-    Ok(json!(switched.await?))
+    let switched = switched.await?;
+    let mut told = json!(switched);
+    if !now || switched.status != "running" {
+        return Ok(told);
+    }
+    let task = shared.store.works_on(session).await?;
+    told["stopped"] = stop(shared, &json!({ "session_id": session })).await?["stopped"].take();
+    if let Some(task) = task {
+        use sei_store::TaskStore;
+        let found = shared.store.work_items(Some(task)).await?.pop();
+        let last = found.and_then(|task| task.runs.into_iter().next());
+        let names = last.map(|run| run.definition["pass_env"].clone());
+        // It is looked at there whether all that the turn did outside is known.
+        let asked = json!({ "work_item_id": task, "pass_env": names, "background": true });
+        match tasks::accept_run(shared, &asked, Some(format!("{key}/now")), false).await {
+            Ok((accepted, launch)) => {
+                bots::go(shared, launch);
+                told["run"] = accepted["run"].clone();
+            }
+            Err(e) => told["not_started"] = json!(e.message),
+        }
+    }
+    Ok(told)
 }
 
 /// What another turn of an existing Session runs with.

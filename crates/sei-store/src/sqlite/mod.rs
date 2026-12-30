@@ -59,6 +59,7 @@ mod rerun;
 mod results;
 mod retry;
 mod review;
+mod routes;
 mod runs;
 mod schedule;
 mod session;

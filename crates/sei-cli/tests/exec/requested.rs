@@ -901,6 +901,8 @@ fn work_paused_for_one_reason_is_one_card_and_a_bot_tries_it_again_once() {
         let got: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
         serde_json::from_str(got["contentItems"][0]["text"].as_str().unwrap()).unwrap()
     };
+    // It says something once, or nobody knows where that goes.
+    r.s.done(&["bot", "send", "keeper", "hello fake:edit"]);
     policy(&["--allow-dispatch"]);
     let one = json!({ "flow": cards[0]["card_id"] });
     let said = ask("sei_retry_workflow", &one);

@@ -5,6 +5,7 @@
 use super::{
     Result, StoreError, StorePool, bots, duties, estop, feed, graph,
     project::{NOW, new_id},
+    routes,
     runs::against,
     schedule::{self, STOPPED},
 };
@@ -602,22 +603,13 @@ pub(super) fn refused_before(db: &Connection, id: &str) -> Result<Option<serde_j
     Ok(None)
 }
 
-/// Whether the user lets what this check suggests start without being asked, as it is now.
+/// The permission by which what this check suggests starts without being asked, as it is now.
 fn allowed(db: &Connection, check: &Check) -> Result<Option<String>> {
     let Some(choice) = bots::choice(db, &check.lead)? else {
         return Ok(None);
     };
-    Ok(db
-        .query_row(
-            &format!(
-                "SELECT expires_at FROM standing_grants WHERE scope=? AND bot_id=? AND project_id=? AND model=?
-                   AND grant_kind='auto_dispatch' AND revoked_at IS NULL AND suspended_at IS NULL AND expires_at>{NOW}
-                 ORDER BY rowid DESC LIMIT 1"
-            ),
-            (&check.id, &check.lead, &check.project, bots::runs_on(&choice)),
-            |r| r.get(0),
-        )
-        .optional()?)
+    let of = (check.lead.as_str(), check.project.as_str());
+    Ok(routes::granted(db, of, &check.id, &choice, "1")?.map(|(id, _)| id))
 }
 
 /// Approve the new suggestion `id` if that was allowed before it was made. An older one is never
@@ -629,14 +621,17 @@ pub(super) fn approve_new(tx: &Transaction<'_>, check: &str, id: &str) -> Result
         [id],
         |r| r.get(0),
     )?;
-    if !named || allowed(tx, &of(tx, check)?)?.is_none() || refused_before(tx, id)?.is_some() {
+    let Some(grant) = allowed(tx, &of(tx, check)?)?.filter(|_| named) else {
+        return Ok(false);
+    };
+    if refused_before(tx, id)?.is_some() {
         return Ok(false);
     }
     match graph::approve(tx, id) {
         Ok(()) => {
             tx.execute(
-                "UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{}'),'$.let',?) WHERE id=?",
-                (check, id),
+                "UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{}'),'$.let',?1),granted_by=?3 WHERE id=?2",
+                (check, id, grant),
             )?;
             Ok(true)
         }
@@ -676,12 +671,13 @@ pub(super) fn allow(
     }
     let check = of(tx, id)?;
     let choice = bots::choice(tx, &check.lead)?.ok_or(StoreError::Conflict)?;
+    let policy = json!({ "on": routes::of(tx, &check.project, std::slice::from_ref(&choice))? });
     let (member, device) = bots::giver(tx, device)?;
     tx.execute(
         &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
-         VALUES(?,?,?,?,?,'auto_dispatch','{{}}',?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
+         VALUES(?,?,?,?,?,'auto_dispatch',?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
         (format!("grt_{}", ulid::Ulid::generate()), &check.lead, &check.project, id,
-         bots::runs_on(&choice), member, device, days),
+         bots::runs_on(&choice), policy.to_string(), member, device, days),
     )?;
     Ok(())
 }
@@ -937,7 +933,12 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<CheckView> {
     )?;
     let Sources { read, record, .. } = sources(db, id)?;
     let starts_until = match led {
-        true => allowed(db, &of(db, id)?)?,
+        true => allowed(db, &of(db, id)?)?
+            .map(|grant| {
+                let until = "SELECT expires_at FROM standing_grants WHERE id=?";
+                db.query_row(until, [grant], |r| r.get(0))
+            })
+            .transpose()?,
         false => None,
     };
     Ok(CheckView {

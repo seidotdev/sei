@@ -118,7 +118,7 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Seen>) {
     }
 }
 
-fn start(dir: &Path, log: &Path) -> Resident {
+pub(super) fn start(dir: &Path, log: &Path) -> Resident {
     start_with(dir, log, &[], 60)
 }
 

@@ -101,9 +101,11 @@ def tried(prompt, resumed):
     threading.Thread(target=run, daemon=True).start()
 if a_bot:
     os.environ.setdefault("FAKE_TURNS_LOG", os.path.join(cwd, "turns.log"))
-# Each sandbox counts by itself, and a real ID is never used twice.
+# Each sandbox and each Bot counts by itself, and a real ID is never used twice.
 parts = os.environ.get("HOME", "").split("/")
 suffix = "-" + parts[-2] if parts[-4:-3] == ["sandboxes"] else ""
+if a_bot and os.path.basename(cwd).startswith("agt_"):
+    suffix = "-" + os.path.basename(cwd)
 thread = "t1" + suffix
 
 def send(message):

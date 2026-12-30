@@ -627,6 +627,10 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     if req.retry.is_none() && req.scheduled_at.is_none() && !req.for_lead {
         followup::again(tx, &req.task_id.to_string())?;
     }
+    if req.scheduled_at.is_none() && !req.for_lead {
+        // A person has it run now, whatever let it start.
+        super::routes::by(tx, &req.task_id.to_string(), None)?;
+    }
     let mut task = runnable(tx, req.task_id)?;
     ways::is_for(tx, &req.task_id.to_string(), req.choice.as_ref())?;
     if req.retry.is_none() {

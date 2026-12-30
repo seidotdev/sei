@@ -281,7 +281,8 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                             "description": "Only if nothing is to be changed: `reads` looks at the code of one \
                                 commit and runs nothing, `tries` may build and test in a sandbox that is \
                                 thrown away. Neither delivers code; what it finds is its result" },
-                        "with": text("Only if the user named who is to do it: a harness, such as `codex` or \
+                        "with": text("Only if the user named who is to do it, or it is to be another of \
+                            `starts_alone_on` than you have: a harness, such as `codex` or \
                             `claude:opus`, or a Bot whose rules count, such as `@reviewer`. Nobody else \
                             does it then"),
                         "apart": text("Only with `way`, if several are to answer the same without knowing of \
@@ -336,6 +337,20 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                             "description": "Each with its version, such as `art_…@3`" },
                     }),
                     &["task", "results"],
+                ),
+            },
+            Tool {
+                name: "sei_run_on",
+                description: "Let a Task that you lead go on with another harness or model from its next \
+                    run on, such as when the one it has keeps failing. Only with one of \
+                    `starts_alone_on` in sei_board for its project, and not if the user chose who \
+                    does it. The agent there is told what was said and done so far.",
+                schema: schema(
+                    json!({
+                        "task": text("The Task's ID"),
+                        "with": text("The harness, such as `codex`, or with a model, such as `claude:opus`"),
+                    }),
+                    &["task", "with"],
                 ),
             },
             Tool {

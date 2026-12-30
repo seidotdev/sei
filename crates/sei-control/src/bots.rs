@@ -148,6 +148,15 @@ pub async fn answer(
             Ok(json!({ "work_item_id": task, "state": "chosen",
                 "note": "The Task works from it from its next run on, and what it did before was not made with it. Nothing starts because of this." }))
         }
+        Some("sei_run_on") => {
+            let task = asked["task"].as_str().and_then(|id| id.parse().ok());
+            let task = task.ok_or_else(|| invalid("name the Task by its ID"))?;
+            let choice = crate::daemon::harness(asked["with"].as_str().unwrap_or_default())?;
+            let turn = session.physical_session_id;
+            store.run_on(turn, task, choice).await?;
+            Ok(json!({ "work_item_id": task, "state": "chosen",
+                "note": "It counts from the Task's next run on; a run under way ends on what it has. Nothing starts because of this. Sei sends nothing if it would go somewhere else than the user allowed." }))
+        }
         Some("sei_doubt_result") => {
             let result = asked["result"].as_str().unwrap_or_default().to_owned();
             let why = asked["why"].as_str().map(|why| redactor.all(why).text);
@@ -502,6 +511,10 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
         "projects": projects.iter().map(|(p, title)| json!({ "id": p.project_id, "name": title,
             "source": p.canonical_key })).collect::<Vec<_>>(),
         "tasks": tasks.collect::<Vec<_>>(), "more": more,
+        "starts_alone_on": bot.dispatch.iter().filter(|grant| grant.revoked_reason.is_none())
+            .map(|grant| json!({ "project": grant.project_id,
+                "on": grant.on.iter().map(|route| &route.choice).collect::<Vec<_>>() }))
+            .collect::<Vec<_>>(),
     }))
 }
 
