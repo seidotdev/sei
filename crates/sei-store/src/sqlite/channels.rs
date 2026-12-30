@@ -186,6 +186,14 @@ fn connect(tx: &Transaction<'_>, new: &ChannelDraft) -> Result<ChannelView> {
         "UPDATE connectors SET owner_bot_id=? WHERE id=?",
         (bot, id.to_string()),
     )?;
+    // What came before belongs to the project that it was for then.
+    tx.execute(
+        &format!(
+            "UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',{NOW})
+         WHERE id=? AND filter_config_json->>'$.project'<>?"
+        ),
+        (id.to_string(), &project),
+    )?;
     note(tx, id, "project", &json!(project))?;
     note(tx, id, "allow", &json!(new.allow))?;
     note(tx, id, "off", &json!(false))?;
@@ -259,9 +267,14 @@ fn event(tx: &Transaction<'_>, id: ConnectorId, new: &ChannelEvent) -> Result<Ev
             sender: text(&new.sender),
             became: became.into(),
         };
+        let mut kept = json!(view);
+        // Whoever waits for it hears of what happened, and not of each time it was told.
+        if !first(tx, id, &format!("heard:{}", new.key), "")? {
+            kept["again"] = json!(true);
+        }
         tx.execute(
             "UPDATE rpc_idempotency_receipts SET response_json=? WHERE kind='webhook_replay' AND caller_key=? AND idempotency_key=?",
-            (serde_json::to_string(&view)?, id.to_string(), &new.delivery),
+            (kept.to_string(), id.to_string(), &new.delivery),
         )?;
     }
     Ok(fact)
@@ -915,6 +928,41 @@ impl ChannelStore for StorePool {
             )?;
             let rows = query.query_map((id.to_string(), most), |r| r.get::<_, String>(0))?;
             rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+        .await
+    }
+
+    async fn heard_by(
+        &self,
+        bot: sei_types::id::AgentId,
+        most: u32,
+    ) -> StoreResult<Vec<(ChannelView, Vec<EventView>)>> {
+        self.reading(move |db| {
+            let bot = bot.to_string();
+            let mut query = db.prepare(&format!(
+                "SELECT {VIEW} FROM connectors c WHERE c.owner_bot_id=? AND c.kind IN ('github','webhook') ORDER BY c.last_event_at DESC,c.id"
+            ))?;
+            let all = query.query_map([&bot], view)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut last = db.prepare(
+                "SELECT r.response_json FROM rpc_idempotency_receipts r JOIN connectors c ON c.id=r.caller_key
+                 WHERE r.kind='webhook_replay' AND r.caller_key=? AND json_type(r.response_json)='object' AND r.response_json->'$.again' IS NULL
+                   AND julianday(r.response_json->>'$.at')>=coalesce(julianday(c.filter_config_json->>'$.since'),0)
+                 ORDER BY r.seq DESC LIMIT ?",
+            )?;
+            let mut heard = Vec::new();
+            for channel in all {
+                let its = match channel.project_id {
+                    Some(project) if channel.on => bots::allows(db, &bot, &project.to_string())?,
+                    _ => false,
+                };
+                if its {
+                    let rows = last.query_map((&channel.channel_id, most), |r| r.get::<_, String>(0))?;
+                    let rows = rows.map(|row| Ok(serde_json::from_str(&row?)?));
+                    let events = rows.collect::<Result<_>>()?;
+                    heard.push((channel, events));
+                }
+            }
+            Ok(heard)
         })
         .await
     }

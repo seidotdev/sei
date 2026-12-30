@@ -9555,6 +9555,202 @@ mod durable_waits {
         assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
     }
 
+    fn channel(s: &Space, bot: AgentId, project: ProjectId) -> String {
+        block_on(s.pool.connect_channel(&ChannelDraft {
+            kind: "github".into(),
+            credential: "repo".into(),
+            project_id: project,
+            bot_id: Some(bot),
+            allow: vec!["ann".into()],
+        }))
+        .unwrap()
+        .channel_id
+    }
+
+    fn ci(channel: &str) -> WaitFor {
+        WaitFor::Event {
+            channel: channel.into(),
+            thread: "acme/api#42".into(),
+            event: "check_run.completed".into(),
+            since: "2020-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn comes(s: &Space, channel: &str, delivery: &str, key: &str, at: &str) {
+        let mut event = happens(delivery, key, "check_run.completed");
+        event.sender = "ci[bot]".into();
+        event.at = at.into();
+        block_on(s.pool.event(channel.parse().unwrap(), &event)).unwrap();
+    }
+
+    fn rebinds(s: &Space, bot: AgentId, bind: &[ProjectId], unbind: &[ProjectId]) {
+        let change = BotChange::Projects {
+            bind: bind.to_vec(),
+            unbind: unbind.to_vec(),
+        };
+        s.change(&format!("{bind:?}{unbind:?}"), bot, change)
+            .unwrap();
+    }
+
+    #[test]
+    fn work_does_not_come_back_to_a_bot_that_has_left_the_project() {
+        let s = space();
+        let (bot, task, _) = led(&s);
+        let (turn, duty) = failed(&s, bot, task, "one");
+        let at = "2098-01-01T00:00:00Z".into();
+        let wait = hands(&s, &turn, &duty, WaitFor::Time { at });
+        s.end(&turn, Outcome::Succeeded);
+        rebinds(&s, bot, &[s.b], &[s.a]);
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        assert_eq!(s.duty(&duty).0, "escalated");
+        assert_eq!(s.duty(&wait).0, "cancelled");
+        // Whoever leads it next can take it on.
+        let next = s.create(&draft("next", &[s.a])).unwrap().id;
+        let lead = "UPDATE work_items SET owner_agent_id=? WHERE id=?";
+        let gate: String = (s.db())
+            .query_row(
+                "SELECT id FROM gates WHERE payload_json->>'$.duty_id'=?",
+                [&duty],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let yes = |key: &str| {
+            let answer = GateAnswer {
+                idempotency_key: key.into(),
+                gate_id: gate.parse().unwrap(),
+                approve: true,
+                note: None,
+                choice: None,
+            };
+            block_on(s.pool.resolve_gate(&StoreCaller::Host, &answer))
+        };
+        assert!(why(yes("one")).contains("let another Bot lead"));
+        s.db()
+            .execute(lead, (next.to_string(), task.to_string()))
+            .unwrap();
+        yes("two").unwrap();
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        assert_eq!((wakes.len(), wakes[0].lead), (1, next));
+    }
+
+    #[test]
+    fn a_turn_that_runs_reads_nothing_more_of_a_project_that_was_taken_from_its_bot() {
+        let s = space();
+        let (bot, task, _) = led(&s);
+        let (turn, duty) = failed(&s, bot, task, "one");
+        rebinds(&s, bot, &[s.b], &[s.a]);
+        assert!(s.reads_now(turn.physical_session_id).is_empty());
+        s.end(&turn, Outcome::Succeeded);
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        assert_eq!(s.duty(&duty).0, "escalated");
+    }
+
+    #[test]
+    fn a_bot_hears_only_what_came_for_the_projects_it_works_in() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a, s.b])).unwrap().id;
+        let id = channel(&s, bot, s.a);
+        let now = || jiff::Timestamp::now().to_string();
+        comes(&s, &id, "one", "one", &now());
+        let heard = || {
+            let all = block_on(s.pool.heard_by(bot, 5)).unwrap();
+            all.iter().map(|(_, last)| last.len()).collect::<Vec<_>>()
+        };
+        assert_eq!(heard(), [1]);
+        rebinds(&s, bot, &[], &[s.a]);
+        assert_eq!(heard(), [0; 0]);
+        // The same channel for another project says nothing of the one before.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(channel(&s, bot, s.b), id);
+        assert_eq!(heard(), [0]);
+        let work = s.suggests(bot, "k", true, Some(s.b), &[(s.b, "Task")]);
+        let work = work.ready.unwrap();
+        let owner = WaitOrigin::Owner(None);
+        let wait = block_on(s.pool.follow_up("ci", work, owner, until(ci(&id)))).unwrap();
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        comes(&s, &id, "two", "two", &now());
+        assert_eq!(heard(), [1]);
+        assert_eq!(block_on(s.pool.wake_leads()).unwrap()[0].duty_id, wait);
+    }
+
+    #[test]
+    fn a_new_lead_without_the_channel_gets_the_work_at_once() {
+        let s = space();
+        let (bot, task, _) = led(&s);
+        let id = channel(&s, bot, s.a);
+        let (turn, duty) = failed(&s, bot, task, "one");
+        let wait = hands(&s, &turn, &duty, ci(&id));
+        s.end(&turn, Outcome::Succeeded);
+        let next = s.create(&draft("next", &[s.a])).unwrap().id;
+        let lead = "UPDATE work_items SET owner_agent_id=? WHERE id=?";
+        s.db()
+            .execute(lead, (next.to_string(), task.to_string()))
+            .unwrap();
+        assert!(block_on(s.pool.next_wake()).unwrap().unwrap() < 1000);
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        assert_eq!((wakes.len(), wakes[0].lead), (1, next));
+        assert_eq!(wakes[0].duty_id, duty);
+        assert_eq!(s.duty(&wait).0, "cancelled");
+    }
+
+    #[test]
+    fn an_event_that_is_told_twice_happened_once() {
+        let s = space();
+        let (bot, task, _) = led(&s);
+        let id = channel(&s, bot, s.a);
+        let now = || jiff::Timestamp::now().to_string();
+        comes(&s, &id, "one", "same", &now());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let since = now();
+        let watch = |key: &str| {
+            let mut wait = ci(&id);
+            if let WaitFor::Event { since: from, .. } = &mut wait {
+                *from = since.clone();
+            }
+            let owner = WaitOrigin::Owner(None);
+            block_on(s.pool.follow_up(key, task, owner, until(wait))).unwrap()
+        };
+        let wait = watch("live");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        comes(&s, &id, "two", "same", &now());
+        assert_eq!(s.duty(&wait).0, "watching_batch");
+        let cancel = "UPDATE coordination_duties SET status='cancelled' WHERE id=?";
+        s.db().execute(cancel, [&wait]).unwrap();
+        watch("later");
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        comes(&s, &id, "three", "other", &now());
+        assert_eq!(block_on(s.pool.wake_leads()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_a_later_run_that_went_well_lets_words_settle_a_failed_one() {
+        for (outcome, settles) in [
+            (None, false),
+            (Some(Outcome::Cancelled), false),
+            (Some(Outcome::NotRun), false),
+            (Some(Outcome::Succeeded), true),
+        ] {
+            let s = space();
+            let (bot, task, _) = led(&s);
+            let (turn, duty) = failed(&s, bot, task, "one");
+            let run = s.start(task, "two", s.sandbox(), None, true).unwrap();
+            if let Some(outcome) = outcome {
+                s.ran(run, outcome);
+            }
+            let id = turn.physical_session_id;
+            block_on(s.pool.dealt_with(id, vec![duty.clone()], None)).unwrap();
+            s.says(&turn, "It is being tried again.");
+            s.end(&turn, Outcome::Succeeded);
+            let by = s.duty(&duty).1;
+            assert_eq!(
+                by.as_deref() == Some("summary"),
+                settles,
+                "{outcome:?} {by:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_card_about_a_stopped_wait_can_be_put_away() {
         let s = space();
@@ -9639,7 +9835,7 @@ mod durable_waits {
         .unwrap()
         .channel_id;
         let event = |key: &str, thread: &str| {
-            let mut event = happens(key, key, "pull_request.merged");
+            let mut event = happens(key, key, "pull_request.closed");
             event.sender = "ci[bot]".into();
             event.thread = thread.into();
             block_on(s.pool.event(channel.parse().unwrap(), &event)).unwrap();
@@ -9664,7 +9860,7 @@ mod durable_waits {
                 ))
                 .unwrap()
             };
-            expected.push(watch(key, "pull_request.merged"));
+            expected.push(watch(key, "pull_request.closed"));
             let ci = watch(&format!("ci-{key}"), "check_run.completed");
             s.db()
                 .execute(

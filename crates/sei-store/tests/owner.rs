@@ -70,7 +70,7 @@ fn an_older_space_is_nobodys_on_windows_and_is_not_upgraded_there() {
     let db = database(&home);
     db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA application_id=0x53454931;")
         .unwrap();
-    let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+    let mut files: Vec<_> = std::fs::read_dir("migrations")
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();

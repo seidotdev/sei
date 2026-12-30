@@ -4399,6 +4399,13 @@ pub trait ChannelStore {
     -> StoreResult<EventFact>;
     /// The last ones, the newest first.
     async fn events(&self, id: crate::id::ConnectorId, most: u32) -> StoreResult<Vec<EventView>>;
+    /// What came last from outside in the projects that this Bot works in, for each of its channels
+    /// that tells of events, and only since the channel is for that project.
+    async fn heard_by(
+        &self,
+        bot: AgentId,
+        most: u32,
+    ) -> StoreResult<Vec<(ChannelView, Vec<EventView>)>>;
     /// Ask the user to let the agent whose turn runs answer the thread its Task came from.
     async fn draft_reply(&self, turn: PhysicalSessionId, text: &str) -> StoreResult<GateId>;
     /// Send what a person wrote. The same key sends it once.

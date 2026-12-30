@@ -51,10 +51,11 @@ pub async fn answer(
             let paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
             board["paused_workflows"] = json!(paused);
             let turn = session.physical_session_id;
-            let (mut board, shown) = pack(board, store.woken_for(turn).await?);
-            if !shown.is_empty() {
+            let woken = store.woken_for(turn).await?;
+            if !woken.is_empty() {
                 board["channels"] = heard(store, &bot).await?;
             }
+            let (board, shown) = pack(board, woken);
             store.looked(turn, shown).await?;
             // A report is the text of its project, which a note of the Bot could carry elsewhere.
             let tasks = board["tasks"].as_array().into_iter().flatten();
@@ -160,30 +161,20 @@ pub async fn answer(
 /// What a Bot can wait for from outside: its channels, and of the last events there where they were
 /// and of which kind. What somebody wrote is no part of it.
 async fn heard(store: &StorePool, bot: &BotView) -> Result<Value, SeiError> {
-    let mut all = Vec::new();
-    for channel in store.channels().await? {
-        let its = channel.on && channel.bot_id == Some(bot.id);
-        if !its || !matches!(channel.kind.as_str(), "github" | "webhook") {
-            continue;
-        }
-        let Ok(id) = channel.channel_id.parse() else {
-            continue;
-        };
-        let last = store.events(id, 5).await?.into_iter();
+    let all = store.heard_by(bot.id, 5).await?.into_iter();
+    let all = all.map(|(channel, last)| {
+        let last = last.iter();
         let last = last
             .map(|event| json!({ "thread": event.thread, "event": event.kind, "at": event.at }));
-        all.push(json!({ "channel": channel.channel_id, "kind": channel.kind,
-            "project": channel.project_id, "last_events": last.collect::<Vec<_>>() }));
-        // shortcut: more than that is a lot to read; a Bot with more channels needs a way to ask for one.
-        if all.len() == 5 {
-            break;
-        }
-    }
-    Ok(json!(all))
+        json!({ "channel": channel.channel_id, "kind": channel.kind,
+            "project": channel.project_id, "last_events": last.collect::<Vec<_>>() })
+    });
+    Ok(all.collect())
 }
 
 /// The board as far as it fits, and which duties are on it: first what the Bot was woken for, then
-/// its projects, then its other Tasks, newest first, and at last what those reported.
+/// its projects and what it can wait for, then its other Tasks, newest first, and at last what those
+/// reported.
 fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
     let len = |value: &Value| value.to_string().len() + 1;
     let mut all = |name: &str| match whole[name].take() {
@@ -191,6 +182,7 @@ fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
         _ => Vec::new(),
     };
     let (projects, paused) = (all("projects"), all("paused_workflows"));
+    let channels = all("channels");
     // Each Task with its report, and without.
     let tasks: Vec<[Value; 2]> = (all("tasks").into_iter())
         .map(|task| {
@@ -202,8 +194,8 @@ fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
             [task, bare]
         })
         .collect();
-    let mut board = json!({ "projects": [], "tasks": [], "more": true, "paused_workflows": [], "waiting": [],
-        "remaining_unread_duties": woken.len(), "more_projects": true, "more_paused_workflows": true });
+    let mut board = json!({ "projects": [], "tasks": [], "more": true, "paused_workflows": [], "waiting": [], "channels": [],
+        "remaining_unread_duties": woken.len(), "more_projects": true, "more_paused_workflows": true, "more_channels": true });
     let mut size = len(&board);
     let mut fits = |more: usize, most: usize| {
         let fits = size + more <= most;
@@ -258,6 +250,7 @@ fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
     };
     let (projects, more_projects) = some(projects);
     let (paused, more_paused) = some(paused);
+    let (channels, more_channels) = some(channels);
     let others: Vec<usize> = (0..tasks.len())
         .filter(|at| picked[*at].is_none())
         .collect();
@@ -279,6 +272,7 @@ fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
     board["waiting"] = json!(waiting);
     board["projects"] = projects;
     board["paused_workflows"] = paused;
+    board["channels"] = channels;
     board["more"] = json!(gone || whole["more"] == true);
     board["remaining_unread_duties"] = json!(left);
     let fields = board.as_object_mut().expect("it was made as one");
@@ -286,6 +280,7 @@ fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
         ("remaining_unread_duties", left == 0),
         ("more_projects", !more_projects),
         ("more_paused_workflows", !more_paused),
+        ("more_channels", !more_channels),
     ] {
         if unset {
             fields.remove(name);
@@ -641,6 +636,7 @@ mod tests {
             "remaining_unread_duties",
             "more_projects",
             "more_paused_workflows",
+            "more_channels",
         ];
         assert!(board["more"] == false && marks.iter().all(|mark| board.get(mark).is_none()));
         let (told, all, board) = cut(REPORT, 1);
@@ -659,6 +655,24 @@ mod tests {
         let (told, all, board) = cut(REPORT, 1000);
         assert!(told == [9, 49] && all == [9, 49], "{told:?} {all:?}");
         assert_eq!(board["more_projects"], true);
+
+        // Channels take their place too, and leave some for what the Bot was woken for.
+        let event = json!({ "thread": "x".repeat(200), "event": "check_run.completed", "at": "2026-12-22T09:00:00Z" });
+        let channels = |n| {
+            let mut whole = whole(REPORT, 1);
+            whole["channels"] = json!(vec![
+                json!({ "channel": "con", "last_events": vec![&event; 5] });
+                n
+            ]);
+            let (board, shown) = pack(whole, vec![back(9, &[49], false)]);
+            assert!(board.to_string().len() <= BOARD && shown == ["dty_9"]);
+            (
+                board["channels"].as_array().unwrap().len(),
+                board["more_channels"] == true,
+            )
+        };
+        assert_eq!(channels(5), (5, false));
+        assert!(channels(100).1);
     }
 
     #[test]

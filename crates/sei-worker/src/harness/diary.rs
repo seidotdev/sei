@@ -182,7 +182,7 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                     it needs nothing, there is nothing to say. Each has a `duty_id` for sei_followed_up. \
                     `remaining_unread_duties` is how many more \
                     did not fit: deal with these first, and you are woken for the rest. \
-                    `report_left_out` marks a report that did not fit. With `more_projects` you have \
+                    `report_left_out` marks a report that did not fit. With `more_channels` or `more_projects` you have \
                     others too, which you may name although they are not listed. \
                     `paused_workflows` is work of plugins that failed and that you may have tried \
                     again with sei_retry_workflow.",
@@ -273,7 +273,8 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                                     "channel": text("event: its ID in `channels` of sei_board"),
                                     "thread": text("event: exactly as there, such as owner/name#12"),
                                     "event": text("event: exactly as there, such as \
-                                        check_run.completed, or pull_request.closed for a merge"),
+                                        check_run.completed. A pull_request.closed also comes \
+                                        without a merge, so look then whether it was merged"),
                                     "since": text("event: the earliest that counts"),
                                     "flow": text("workflow: its `flow_id`"),
                                 } },

@@ -825,6 +825,8 @@ pub(super) async fn connect(shared: &Arc<Shared>, params: &Value) -> Result<Valu
     let channel = shared.store.connect_channel(&new).await?;
     // It may have been replaced where it is kept.
     shared.proxy.forget(credential).await;
+    // It may be for another project now, or for another Bot.
+    shared.alarm.notify_one();
     start(shared, channel.clone());
     changed(shared).await?;
     Ok(json!(channel))

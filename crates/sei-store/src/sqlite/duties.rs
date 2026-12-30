@@ -452,12 +452,13 @@ pub(super) fn turn_ended(
     Ok(())
 }
 
-/// Whether the last run of the Task failed and nothing came of it since.
+/// Whether a run of the Task failed and none went well since. One that still runs, was cancelled or
+/// never began shows nothing.
 fn still_fails(db: &Connection, task: &str) -> Result<bool> {
     Ok(db
         .prepare_cached(
             "SELECT 1 FROM work_items w WHERE w.id=? AND w.lifecycle NOT IN ('completed','archived')
-               AND (SELECT r.outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1) IN ('failed','faulted')",
+               AND (SELECT r.outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1) IS NOT 'completed'",
         )?
         .exists([task])?)
 }
@@ -820,7 +821,11 @@ pub(super) fn next(db: &Connection) -> Result<Option<String>> {
 pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<()> {
     let stopped: Option<bool> = tx
         .query_row(
-            "SELECT suspended_reason IS NOT NULL FROM coordination_duties WHERE id=? AND status='escalated'",
+            &format!(
+                "SELECT d.suspended_reason IS NOT NULL OR (w.project_id IS NOT NULL AND {}) FROM coordination_duties d
+                 JOIN work_items w ON w.id=d.work_item_id WHERE d.id=? AND d.status='escalated'",
+                bots::UNBOUND.0
+            ),
             [duty],
             |r| r.get(0),
         )
@@ -828,7 +833,7 @@ pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<
     match (stopped, again) {
         (None, _) => Err(StoreError::Reconcile),
         (Some(true), true) => Err(StoreError::CannotRun(
-            "its Bot may not see any more what this was about; deny it, and nobody waits for it any longer",
+            "its Bot may not see any more what this was about; let another Bot lead the work, or deny it, and nobody waits for it any longer",
         )),
         (_, true) => wake(tx, duty, "somebody asked for it again"),
         (_, false) => {

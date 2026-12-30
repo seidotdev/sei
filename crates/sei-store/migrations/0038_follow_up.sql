@@ -1,3 +1,6 @@
+-- Nobody kept for which project a channel was before.
+UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE kind<>'mcp';
+
 -- Keep every outstanding admission, stopped clock and delivery count.
 DROP TRIGGER trg_work_items_duty_lead;
 DROP TRIGGER trg_work_items_duty_clock;
@@ -139,6 +142,10 @@ BEGIN
                               ELSE next_delivery_at END
     WHERE work_item_id=NEW.id AND status IN ('watching_batch','awaiting_fulfillment','escalated')
       AND (NEW.owner_agent_id IS NOT NULL OR duty_kind='follow_up');
+    -- The new lead may not hear what the one before did.
+    UPDATE coordination_duties SET suspended_reason='source'
+    WHERE work_item_id=NEW.id AND duty_kind='follow_up' AND status='watching_batch' AND suspended_reason IS NULL
+      AND NOT EXISTS(SELECT 1 FROM allowed_waits a WHERE a.id=coordination_duties.id);
 END;
 
 CREATE TRIGGER trg_duties_revoked AFTER UPDATE OF revoked_at,role ON paired_devices WHEN NEW.revoked_at IS NOT NULL OR NEW.role<>'owner'
@@ -156,6 +163,11 @@ BEGIN
     UPDATE coordination_duties SET suspended_reason=coalesce(suspended_reason,'project'), admitted_ref=NULL, generation=generation+1
     WHERE duty_kind='follow_up' AND lead_agent_id=OLD.bot_id AND watch_json->>'$.project'=OLD.project_id
       AND status IN ('watching_batch','awaiting_fulfillment','escalated');
+    -- Nor does a turn that runs read any more what came back there.
+    UPDATE coordination_duties SET admitted_ref=NULL, read_at=NULL, go_at=NULL, fulfillment_kind=NULL, fulfillment_ref=NULL,
+        generation=generation+1
+    WHERE duty_kind IN ('batch_fanin','exception') AND status='awaiting_fulfillment' AND lead_agent_id=OLD.bot_id
+      AND work_item_id IN (SELECT id FROM work_items WHERE project_id=OLD.project_id);
 END;
 CREATE TRIGGER trg_duties_merged AFTER UPDATE OF state ON external_links WHEN NEW.state='merged'
 BEGIN
@@ -206,6 +218,7 @@ END;
 -- The receipt is written even for a CI bot without a dispatch rule. Never read its body.
 CREATE TRIGGER trg_duties_event AFTER UPDATE OF response_json ON rpc_idempotency_receipts
 WHEN NEW.kind='webhook_replay' AND NEW.method='channel.message' AND NEW.response_json IS NOT NULL
+  AND NEW.response_json->'$.again' IS NULL
 BEGIN
     UPDATE coordination_duties SET matched_at=NEW.response_json->>'$.at', next_delivery_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
     WHERE duty_kind='follow_up' AND status='watching_batch' AND matched_at IS NULL AND suspended_reason IS NULL

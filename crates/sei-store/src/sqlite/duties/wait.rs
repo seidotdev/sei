@@ -1,7 +1,7 @@
 //! A lead can give up a duty only once the host can wake its successor.
 use super::{
-    DutyWait, FAILED, INCLUDING_WAITS, NOW, Result, StoreError, WaitOrigin, bots,
-    canonical_content_sha256, follow, wake,
+    DutyWait, FAILED, HELD, INCLUDING_WAITS, NOW, Result, StoreError, WaitOrigin, bots,
+    canonical_content_sha256, escalate, follow, wake,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use sei_types::store::WaitFor;
@@ -190,9 +190,11 @@ fn insert(
         WaitFor::Event { channel, event, thread, since } => tx.query_row(
             &format!(
             "SELECT response_json->>'$.at' FROM rpc_idempotency_receipts
-             WHERE kind='webhook_replay' AND caller_key=? AND method='channel.message' AND expires_at>{NOW}
-               AND response_json->>'$.thread'=? AND response_json->>'$.kind'=?
-               AND julianday(response_json->>'$.at') BETWEEN julianday(?) AND julianday(?) ORDER BY seq LIMIT 1"),
+             WHERE kind='webhook_replay' AND caller_key=?1 AND method='channel.message' AND expires_at>{NOW}
+               AND response_json->'$.again' IS NULL
+               AND julianday(response_json->>'$.at')>=coalesce((SELECT julianday(filter_config_json->>'$.since') FROM connectors WHERE id=?1),0)
+               AND response_json->>'$.thread'=?2 AND response_json->>'$.kind'=?3
+               AND julianday(response_json->>'$.at') BETWEEN julianday(?4) AND julianday(?5) ORDER BY seq LIMIT 1"),
             (channel, thread, event, since, &wait.until), |r| r.get(0),
         ).optional()?,
         WaitFor::Merged { link } => tx.query_row(
@@ -245,27 +247,43 @@ pub(super) fn due(tx: &Transaction<'_>) -> Result<()> {
             tx.execute("UPDATE coordination_duties SET suspended_reason='authority',generation=generation+1 WHERE id=?",[id])?;
         }
     }
-    give_back(tx)
+    give_back(tx)?;
+    // It must not hear any more of a project that it does not work in, so a person decides.
+    let strangers = tx
+        .prepare_cached(&format!(
+            "SELECT d.id,d.work_item_id,d.lead_agent_id FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id
+             WHERE d.status='awaiting_fulfillment' AND d.duty_kind IN ('batch_fanin','exception') AND d.lead_agent_id=w.owner_agent_id
+               AND w.project_id IS NOT NULL AND {} AND NOT {HELD}",
+            bots::UNBOUND.0
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    escalate(
+        tx,
+        strangers,
+        "The Bot in charge does not work in this project any more",
+    )
 }
 
 /// Nobody will hear of what these waited for any more, so whoever leads the work now has to follow up
 /// on it again. If that Bot cannot, a person is asked in the end, as for any other duty.
 fn give_back(tx: &Transaction<'_>) -> Result<()> {
     let handed = "SELECT id FROM coordination_duties WHERE ";
-    let handed: Vec<(String, String)> = tx
+    let handed: Vec<(String, String, String)> = tx
         .prepare_cached(&format!(
-            "SELECT o.id,w.owner_agent_id FROM coordination_duties o JOIN work_items w ON w.id=o.work_item_id
+            "SELECT o.id,coalesce(w.owner_agent_id,o.lead_agent_id),o.fulfillment_ref FROM coordination_duties o JOIN work_items w ON w.id=o.work_item_id
              WHERE o.fulfillment_kind='wait' AND o.fulfillment_ref IN ({handed}{STOPPED})
-               AND w.lifecycle IN ('open','parked') AND w.owner_agent_id IS NOT NULL"
+               AND w.lifecycle IN ('open','parked')"
         ))?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (duty, lead) in handed {
+    for (duty, lead, wait) in handed {
         tx.execute(
             "UPDATE coordination_duties SET lead_agent_id=? WHERE id=?",
             (lead, &duty),
         )?;
-        wake(tx, &duty, "what it waited for cannot be watched any more")?;
+        let why = format!("what it waited for cannot be watched any more ({wait})");
+        wake(tx, &duty, &why)?;
     }
     tx.execute(
         &format!(
