@@ -327,8 +327,8 @@ fn tell(
         return Ok(None);
     }
     tx.execute(
-        "UPDATE physical_sessions SET told_json=? WHERE id=?",
-        (serde_json::to_string(now)?, turn),
+        "UPDATE physical_sessions SET told_json=json_set(?,'$.tools',?) WHERE id=?",
+        (serde_json::to_string(now)?, handoff::TOOLS, turn),
     )?;
     let Some(thread) = thread else {
         return Ok(None);

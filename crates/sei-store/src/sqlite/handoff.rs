@@ -113,6 +113,25 @@ pub(super) struct Left {
     pub account: String,
 }
 
+/// Raise it when a Bot has to have a tool that it did not have before. Codex gives a thread its tools
+/// only when it begins, so a Bot goes on in a new one then.
+pub(super) const TOOLS: i64 = 1;
+
+/// Whether this thread of a Bot has not the tools that it needs.
+pub(super) fn lacks_tools(
+    tx: &Transaction<'_>,
+    agent: &str,
+    provider: &str,
+    thread: &str,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT ?2='codex' AND EXISTS(SELECT 1 FROM agents WHERE id=?1 AND kind='bot') AND NOT EXISTS(
+           SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND provider=?2 AND native_thread_id=?3 AND told_json->>'$.tools'=?4)",
+        (agent, provider, thread, TOOLS),
+        |r| r.get(0),
+    )?)
+}
+
 /// The harness's latest thread, if nothing speaks against it. An older one is never tried.
 pub(super) fn left(
     tx: &Transaction<'_>,
@@ -134,6 +153,9 @@ pub(super) fn left(
         return Ok(None);
     };
     if choice.model.as_ref().is_some_and(|wanted| *wanted != model) {
+        return Ok(None);
+    }
+    if lacks_tools(tx, &id, &choice.provider, &thread)? {
         return Ok(None);
     }
     // What it missed is given a quarter of the window, which must still be free.

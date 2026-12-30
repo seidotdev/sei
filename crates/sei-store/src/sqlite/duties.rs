@@ -291,7 +291,7 @@ fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
     type Row = (String, String, String, String, Option<String>);
     let rows: Vec<Row> = tx
         .prepare(&format!(
-            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,go_at=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
+            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
                SELECT d.id FROM coordination_duties d WHERE d.lead_agent_id=?1 AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL
                  AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} ORDER BY d.next_delivery_at LIMIT 16)
              RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key"
@@ -321,8 +321,11 @@ pub(super) const OF_TURN: &str =
     SELECT q.id FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
     WHERE q.agent_id=?1 AND q.origin_host=1 AND e.physical_session_id=?2)";
 
-/// A turn of `agent` ended. What it read and then spoke about is followed up on, and a Task that it
-/// said goes on starts next. All else that it was woken for is given to it again.
+/// What the lead read in the turn `?2` and named as dealt with, unless its Task goes on instead.
+const NAMED: &str = "d.read_at IS NOT NULL AND d.go_at IS NULL AND d.fulfillment_kind='summary'";
+
+/// A turn of `agent` ended. What it named as dealt with is followed up on, and a Task that it said
+/// goes on starts next. All else that it was woken for is given to it again.
 pub(super) fn turn_ended(
     tx: &Transaction<'_>,
     agent: AgentId,
@@ -331,8 +334,10 @@ pub(super) fn turn_ended(
 ) -> Result<()> {
     let of = (agent.to_string(), turn.to_string());
     if outcome == Outcome::Succeeded {
-        let read: Vec<String> = tx
-            .prepare_cached(&format!("SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NOT NULL AND d.go_at IS NULL"))?
+        let named: Vec<String> = tx
+            .prepare_cached(&format!(
+                "SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND {NAMED}"
+            ))?
             .query_map((&of.0, &of.1), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let said: Option<String> = tx
@@ -349,8 +354,8 @@ pub(super) fn turn_ended(
             |r| r.get(0),
         )?;
         // What did not fit into one look is no failed delivery, and comes at once after a turn that
-        // dealt with what it was shown.
-        if goes_on || (said.is_some() && !read.is_empty()) {
+        // dealt with some of what it was shown.
+        if goes_on || (said.is_some() && !named.is_empty()) {
             tx.execute(
                 &format!(
                     "UPDATE coordination_duties SET deliveries=deliveries-1,next_delivery_at={NOW} WHERE id IN (
@@ -361,7 +366,7 @@ pub(super) fn turn_ended(
         }
         if let Some(said) = said {
             let said = FollowUp::Summary(said.parse().map_err(|_| StoreError::Reconcile)?);
-            for duty in read {
+            for duty in named {
                 follow(tx, &duty, &of.0, &said)?;
             }
         }
@@ -441,6 +446,27 @@ fn looked(tx: &Transaction<'_>, turn: &str, duties: &[String]) -> Result<()> {
         (&lead, turn, serde_json::to_string(duties)?),
     )?;
     Ok(())
+}
+
+fn dealt_with(tx: &Transaction<'_>, turn: &str, mut duties: Vec<String>) -> Result<()> {
+    let lead = bots::speaking(tx, turn)?;
+    duties.sort_unstable();
+    duties.dedup();
+    let marked = tx.execute(
+        &format!(
+            "UPDATE coordination_duties SET fulfillment_kind='summary' WHERE id IN (SELECT value FROM json_each(?3))
+             AND id IN (SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NOT NULL AND d.go_at IS NULL)"
+        ),
+        (&lead, turn, serde_json::to_string(&duties)?),
+    )?;
+    match !duties.is_empty() && marked == duties.len() {
+        true => Ok(()),
+        // All of it is undone.
+        false => Err(StoreError::CannotRun(
+            "name only what `waiting` in sei_board showed you in this turn, each by its `duty_id`, and no Task that goes on; \
+             none of these was noted",
+        )),
+    }
 }
 
 /// What was said in a Session after `since` and is still a part of it, oldest first, and whether
@@ -716,6 +742,11 @@ impl DutyStore for StorePool {
 
     async fn looked(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()> {
         self.queued(move |tx| looked(tx, &turn.to_string(), &duties))
+            .await
+    }
+
+    async fn dealt_with(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()> {
+        self.queued(move |tx| dealt_with(tx, &turn.to_string(), duties))
             .await
     }
 

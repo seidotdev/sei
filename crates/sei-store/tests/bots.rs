@@ -1632,6 +1632,13 @@ impl Space {
         read
     }
 
+    /// The turn dealt with these, and says so.
+    fn dealt_with(&self, turn: &DelegatedSession, read: &[Woken]) {
+        let duties = read.iter().map(|woken| woken.duty_id.clone()).collect();
+        block_on(self.pool.dealt_with(turn.physical_session_id, duties)).unwrap();
+        self.says(turn, "I dealt with it.");
+    }
+
     /// What the lead's turn reads of the one Task it was woken for.
     fn hears(&self, turn: &DelegatedSession) -> Vec<String> {
         let mut read = self.reads_now(turn.physical_session_id);
@@ -1695,9 +1702,9 @@ fn a_lead_that_did_not_look_is_told_again() {
     s.end(&turn, Outcome::Succeeded);
     s.later();
     let turn = s.woken(bot);
-    s.hears(&turn);
+    let read = s.reads_now(turn.physical_session_id);
     s.propose(&turn, "0", s.a, "The next thing").unwrap();
-    s.says(&turn, "I saw it.");
+    s.dealt_with(&turn, &read);
     s.end(&turn, Outcome::Succeeded);
     s.later();
     assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
@@ -1732,7 +1739,7 @@ fn a_lead_hears_only_what_is_still_a_part_of_the_session() {
         kept.at_seq
     );
     assert_eq!(s.hears(&turn), ["tidy up", "kept", back.as_str()]);
-    s.says(&turn, "I saw it.");
+    s.dealt_with(&turn, &s.reads_now(turn.physical_session_id));
     s.end(&turn, Outcome::Succeeded);
 
     let held = s.take_over(&of);
@@ -2001,8 +2008,7 @@ fn a_turn_of_the_owner_mentions_what_the_bot_is_woken_for_next() {
     let turn = block_on(s.pool.dispatch(wake.unwrap().queue_item_id));
     let turn = turn.unwrap().unwrap().0;
     assert_eq!(remind(&turn), None);
-    s.hears(&turn);
-    s.says(&turn, "I saw it.");
+    s.dealt_with(&turn, &s.reads_now(turn.physical_session_id));
     s.end(&turn, Outcome::Succeeded);
     let turn = s.turn(bot, "later", true);
     assert_eq!(remind(&turn), None);
@@ -2041,7 +2047,7 @@ fn what_does_not_fit_into_one_look_is_shown_next_and_not_taken_for_answered() {
         assert!(why(block_on(s.pool.goes_on(id, task(1)))).contains("sei_board"));
         match goes_on {
             true => block_on(s.pool.goes_on(id, task(0))).unwrap(),
-            false => s.says(&turn, "I dealt with the first."),
+            false => s.dealt_with(&turn, &both[..1]),
         }
         s.end(&turn, Outcome::Succeeded);
         for next in block_on(s.pool.to_go_on()).unwrap() {
@@ -2057,11 +2063,114 @@ fn what_does_not_fit_into_one_look_is_shown_next_and_not_taken_for_answered() {
         let rest = s.reads_now(turn.physical_session_id);
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].duty_id, both[1].duty_id);
-        s.says(&turn, "And with the second.");
+        s.dealt_with(&turn, &rest);
         s.end(&turn, Outcome::Succeeded);
         s.later();
         assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
     }
+}
+
+#[test]
+fn a_bot_settles_only_what_it_names() {
+    let s = space();
+    let (bot, _, session) = led(&s);
+    let other = s.suggests(bot, "k2", true, Some(s.a), &[(s.a, "Other")]);
+    let other = other.ready.unwrap();
+    s.ran(
+        s.run_in(other, "other", s.sandbox()).unwrap(),
+        Outcome::Cancelled,
+    );
+    for of in [session.to_string(), other.to_string()] {
+        let held = s.take_over(&of);
+        s.give_back(&held).unwrap();
+    }
+    let names = |turn: &DelegatedSession, duties: &[&str]| {
+        let duties = duties.iter().map(|id| (*id).to_owned()).collect();
+        block_on(s.pool.dealt_with(turn.physical_session_id, duties))
+    };
+    let open = |turn: &DelegatedSession| {
+        let read = s.reads_now(turn.physical_session_id);
+        read.into_iter().map(|w| w.duty_id).collect::<Vec<_>>()
+    };
+    let next = || {
+        s.later();
+        assert!(!block_on(s.pool.wake_leads()).unwrap().is_empty());
+        let waits = block_on(s.pool.queue(bot)).unwrap();
+        let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+        turn.unwrap().unwrap().0
+    };
+
+    // It read both, and its words may be about one of them only.
+    let turn = next();
+    let unread = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+    assert!(why(names(&turn, &[&unread[0].duty_id])).contains("sei_board"));
+    let both = open(&turn);
+    assert_eq!(both.len(), 2);
+    let (a, b) = (both[0].as_str(), both[1].as_str());
+    // One wrong name, and none counts.
+    assert!(why(names(&turn, &[a, "dty_other"])).contains("none of these"));
+    assert!(why(names(&turn, &[])).contains("none of these"));
+    s.says(&turn, "All is well.");
+    s.end(&turn, Outcome::Succeeded);
+
+    // Named without a word to the user, or in a turn that failed.
+    for outcome in [Outcome::Succeeded, Outcome::Failed] {
+        let turn = next();
+        assert_eq!(open(&turn).len(), 2);
+        names(&turn, &[a]).unwrap();
+        if outcome == Outcome::Failed {
+            s.says(&turn, "The first is done.");
+        }
+        s.end(&turn, outcome);
+        s.db()
+            .execute("UPDATE coordination_duties SET deliveries=0", [])
+            .unwrap();
+    }
+
+    // What was named before does not count in a later turn.
+    let turn = next();
+    assert_eq!(open(&turn).len(), 2);
+    names(&turn, &[b, b]).unwrap();
+    s.says(&turn, "The second is done.");
+    s.end(&turn, Outcome::Succeeded);
+    let turn = next();
+    assert_eq!(open(&turn), [a]);
+    assert!(why(names(&turn, &[b])).contains("none of these"));
+    names(&turn, &[a]).unwrap();
+    s.says(&turn, "And the first.");
+    s.end(&turn, Outcome::Succeeded);
+    s.later();
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+}
+
+#[test]
+fn a_codex_bot_goes_on_in_a_new_thread_once_it_needs_a_new_tool() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let turn = |text: &str| {
+        let turn = s.turn(bot, text, true);
+        let thread = turn.resume_thread_id.clone();
+        let told = sei_types::memory::Told::default();
+        let turn_id = turn.physical_session_id;
+        block_on(MemoryStore::tell(
+            &s.pool,
+            turn_id,
+            thread.clone(),
+            told,
+            text,
+        ))
+        .unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        thread
+    };
+    assert_eq!(turn("first"), None);
+    let thread = turn("second");
+    assert!(thread.is_some());
+    // As a turn before the upgrade left it.
+    let sql = "UPDATE physical_sessions SET told_json=json_remove(told_json,'$.tools')";
+    s.db().execute(sql, []).unwrap();
+    assert_eq!(turn("after the upgrade"), None);
+    assert!(turn("and then").is_some());
 }
 
 #[test]
@@ -2247,7 +2356,7 @@ fn a_change_by_a_person_reaches_the_bots_it_concerns_and_no_others() {
         let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
         let turn = turn.unwrap().unwrap().0;
         let read = s.reads_now(turn.physical_session_id);
-        s.says(&turn, "Noted.");
+        s.dealt_with(&turn, &read);
         s.end(&turn, Outcome::Succeeded);
         read.into_iter()
             .filter_map(|woken| woken.why)
@@ -3307,7 +3416,7 @@ fn a_check_wakes_its_bot_once_however_often_it_comes_up_and_not_again_after_an_u
     let other = why(s.propose(&turn, "0", s.b, "Elsewhere"));
     assert!(other.contains("another project"), "{other}");
     let fix = s.propose(&turn, "1", s.a, "Fix the guide").unwrap();
-    s.says(&turn, "One guide is old.");
+    s.dealt_with(&turn, &read);
     s.end(&turn, Outcome::Succeeded);
     let turn_id = turn.physical_session_id;
     let made = block_on(s.pool.settle_proposals(turn_id, vec![s.a])).unwrap();

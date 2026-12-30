@@ -436,7 +436,14 @@ pub(super) fn reopen(
     };
     let thread = match &left {
         Some(left) => Some(left.thread.clone()),
-        None => thread.filter(|_| same && !rebuild && !stayed),
+        None => match thread.filter(|_| same && !rebuild && !stayed) {
+            Some(old)
+                if handoff::lacks_tools(tx, &session.to_string(), &choice.provider, &old)? =>
+            {
+                None
+            }
+            thread => thread,
+        },
     };
     // A thread it comes back to goes on with the model it has.
     let model = (left.as_ref().map(|left| left.model.clone())).or(choice.model);

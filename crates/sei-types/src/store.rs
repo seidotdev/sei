@@ -2300,7 +2300,7 @@ pub struct Woken {
     pub since: Vec<Heard>,
     /// There was more before that.
     pub more: bool,
-    #[serde(skip)]
+    /// By this the lead says that it dealt with it.
     pub duty_id: String,
     /// This turn was shown it before.
     #[serde(skip)]
@@ -4546,9 +4546,11 @@ pub trait DutyStore {
     async fn slept(&self, time: std::time::Duration) -> StoreResult<()>;
     /// What the lead's running turn was woken for, and what it was not shown yet comes first.
     async fn woken_for(&self, turn: PhysicalSessionId) -> StoreResult<Vec<Woken>>;
-    /// The turn is shown these duties now. Only these can go on in it, and its last words then count
-    /// as the answer to all of them.
+    /// The turn is shown these duties now. Only these can go on in it, or be dealt with.
     async fn looked(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()>;
+    /// The turn says that it dealt with these. They are settled once it ends well and has said
+    /// something. All others stay open, whatever it says.
+    async fn dealt_with(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()>;
     /// The turn wants the Task to go on that a person just gave back.
     async fn goes_on(
         &self,

@@ -754,20 +754,23 @@ pub(super) async fn left(store: &StorePool) -> Result<(Vec<DueStep>, Option<i64>
     Ok((store.due_steps(true).await?, store.next_wake().await?))
 }
 
-/// How long the machine slept while a timer of `asked` ran, or its clock was set forward. `mono` goes
-/// on only while it is awake, except on Windows (`runs_on`), where a sleep looks like a late timer.
-// shortcut: Windows misses a sleep of a minute or less, and up to `asked` of a longer one. Read the
-// unbiased interrupt time there once a dependency has it without `unsafe`.
-fn asleep(wall: Duration, mono: Duration, asked: Duration, runs_on: bool) -> Duration {
-    let (awake, least) = match runs_on {
-        true => (mono.min(asked), 60),
-        false => (mono, 4),
-    };
-    let over = wall.saturating_sub(awake);
-    match over > Duration::from_secs(least) {
-        true => over,
-        false => Duration::ZERO,
+/// A clock that stands still while the machine sleeps. `Instant` does so too, except on Windows.
+fn awake() -> Option<Duration> {
+    #[cfg(windows)]
+    return active_time::active_time().ok();
+    #[cfg(not(windows))]
+    {
+        static SINCE: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        Some(SINCE.elapsed())
     }
+}
+
+/// How long the machine slept in `wall`, of which it was `awake` for so long, or its clock was set
+/// forward. A timer that is only late is no sleep, and without an answer nothing is taken for one.
+fn asleep(wall: Duration, awake: Option<Duration>) -> Duration {
+    let over = awake.map(|awake| wall.saturating_sub(awake));
+    (over.filter(|over| *over > Duration::from_secs(4))).unwrap_or_default()
 }
 
 /// Start what an earlier daemon `left`, then each step that rests when its time has come. However
@@ -820,17 +823,15 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                 Some(Ok(rest)) => rest.min(sei_worker::session::SWEEP),
                 None => Duration::MAX,
             };
-            let from = (SystemTime::now(), std::time::Instant::now());
+            let from = (SystemTime::now(), awake());
             let alarmed = tokio::select! {
                 () = tokio::time::sleep(sleep) => false,
                 () = shared.alarm.notified() => true,
             };
-            slept += asleep(
-                from.0.elapsed().unwrap_or_default(),
-                from.1.elapsed(),
-                sleep,
-                cfg!(windows),
-            );
+            let ran = awake()
+                .zip(from.1)
+                .and_then(|(now, then)| now.checked_sub(then));
+            slept += asleep(from.0.elapsed().unwrap_or_default(), ran);
             if alarmed {
                 break;
             }
@@ -1051,30 +1052,27 @@ async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::asleep;
+    use super::{asleep, awake};
     use std::time::Duration;
 
     #[test]
     fn a_timer_that_was_only_late_is_no_sleep() {
-        let slept = |wall, mono, runs_on| {
-            let [wall, mono, asked] = [wall, mono, 60].map(Duration::from_secs);
-            asleep(wall, mono, asked, runs_on).as_secs()
+        let slept = |wall, awake: Option<u64>| {
+            asleep(Duration::from_secs(wall), awake.map(Duration::from_secs)).as_secs()
         };
-        // Late because the machine was busy.
-        for (late, runs_on) in [
-            (62, false),
-            (70, false),
-            (600, false),
-            (62, true),
-            (70, true),
-        ] {
-            assert_eq!(slept(late, late, runs_on), 0, "{late} {runs_on}");
+        // Late because the machine was busy, however long.
+        for late in [62, 70, 600, 28_860] {
+            assert_eq!(slept(late, Some(late)), 0, "{late}");
         }
-        assert_eq!(slept(28_860, 60, false), 28_800);
-        assert_eq!(slept(28_860, 28_860, true), 28_800);
-        // Woken early by something else after a sleep.
-        assert_eq!(slept(28_810, 10, false), 28_800);
+        assert_eq!(slept(28_860, Some(60)), 28_800);
         // The clock was set back.
-        assert_eq!(slept(0, 60, false), 0);
+        assert_eq!(slept(0, Some(60)), 0);
+        // This machine does not say how long it was awake.
+        assert_eq!(slept(28_860, None), 0);
+        // The real one goes on while the machine is awake.
+        let from = awake().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let ran = awake().unwrap() - from;
+        assert!((100..5000).contains(&ran.as_millis()), "{ran:?}");
     }
 }

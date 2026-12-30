@@ -93,6 +93,15 @@ pub async fn answer(
                 "note": "Sei checks everything again then, and tells you if it could not start." }),
             )
         }
+        Some("sei_followed_up") => {
+            let duties = asked["duties"].as_array().into_iter().flatten();
+            let duties: Option<Vec<_>> = duties.map(|id| Some(id.as_str()?.to_owned())).collect();
+            let duties = duties.ok_or_else(|| invalid("name each by its `duty_id`"))?;
+            let turn = session.physical_session_id;
+            store.dealt_with(turn, duties).await?;
+            Ok(json!({ "state": "noted",
+                "note": "It counts once this turn ends and you told the user what came of each." }))
+        }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
         Some("sei_remember") => {
             let project = match asked["project"].as_str().map(str::trim) {
