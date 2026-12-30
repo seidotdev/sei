@@ -917,7 +917,11 @@ pub(super) fn slept_since(from: (SystemTime, Option<Duration>)) -> Duration {
 /// Start what an earlier daemon `left`, then each step that rests when its time has come. However
 /// many rest, there is one timer, and nothing about them is kept here.
 pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
-    if !shared.life.lock().unwrap().resting {
+    let up = {
+        let life = shared.life.lock().unwrap();
+        life.resting || life.resident
+    };
+    if !up {
         shared.alarm.notified().await;
     }
     let mut slept = Duration::ZERO;
@@ -925,9 +929,9 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
     let mut up: Option<SystemTime> = None;
     loop {
         let serving = shared.held.is_none() && shared.life.lock().unwrap().phase == Phase::Serving;
-        let next = match serving {
+        let (next, tidy) = match serving {
             // The end of a drain says so.
-            false => None,
+            false => (None, None),
             true => {
                 // Cleared before it is read, so that a run that comes to rest meanwhile counts.
                 // Until then this look keeps the daemon up.
@@ -946,21 +950,22 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                     }
                     due(&shared, std::mem::take(&mut left), up.is_none()).await
                 };
-                let next = match looked.await {
+                let (next, tidy) = match looked.await {
                     Ok(next) => next,
                     Err(e) => {
                         crate::log!("sei: what is due was not read: {}", e.message);
-                        Some(sei_worker::session::SWEEP)
+                        (Some(sei_worker::session::SWEEP), None)
                     }
                 };
                 shared.update(|life| {
                     life.turns -= 1;
                     life.resting |= next.is_some();
                 });
-                next
+                (next, tidy)
             }
         };
-        let until = next.map(|next| SystemTime::now() + next);
+        let until = next.into_iter().chain(tidy).min();
+        let until = until.map(|next| SystemTime::now() + next);
         // Timers stand still while the machine sleeps, so the clock is looked at now and then.
         loop {
             let rest = until.map(|until| until.duration_since(SystemTime::now()));
@@ -986,12 +991,13 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
     }
 }
 
-/// Start what was `left` and what is due, and say how long the next one rests.
+/// Start what was `left` and what is due, and say how long the next one rests, and how long what a
+/// daemon does not stay up for.
 async fn due(
     shared: &Arc<Shared>,
     left: Vec<DueStep>,
     steady: bool,
-) -> Result<Option<Duration>, SeiError> {
+) -> Result<(Option<Duration>, Option<Duration>), SeiError> {
     let due = shared.store.due_steps(false).await;
     for step in left.into_iter().chain(due.iter().flatten().cloned()) {
         shared.update(|life| life.turns += 1);
@@ -1019,11 +1025,12 @@ async fn due(
     requests::look(shared).await?;
     attention::guess(shared).await?;
     if !steady {
-        return Ok(Some(SETTLE));
+        return Ok((Some(SETTLE), None));
     }
-    memory::look(shared).await?;
+    let tidy = memory::look(shared).await?;
     let next = shared.store.next_wake().await?;
-    Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
+    let next = next.map(|ms| Duration::from_millis(ms.max(0) as u64));
+    Ok((next, tidy))
 }
 
 /// Start each Task whose time has come. One that cannot run now does not get it later: its next
@@ -1164,6 +1171,7 @@ async fn leads(shared: &Arc<Shared>, steady: bool) -> Result<(), SeiError> {
     if !steady {
         return Ok(());
     }
+    beside::look(shared).await?;
     let mut woken: Vec<_> = (shared.store.wake_leads().await?.into_iter())
         .map(|wake| wake.lead)
         .collect();

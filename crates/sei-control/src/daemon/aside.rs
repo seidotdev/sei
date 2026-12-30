@@ -248,7 +248,7 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         prompt.push_str(&format!("<board>\n{board:#}\n</board>\n\n"));
     }
     if beside {
-        let record = record(&view.store, about).await?;
+        let record = record(&view.store, about, SHOWN).await?;
         prompt.push_str(&format!("<record>\n{}\n</record>\n\n", record));
     }
     let earlier = (earlier.iter())
@@ -348,7 +348,11 @@ fn told(bot: Option<&BotView>, target: &SessionSummary, beside: bool) -> String 
 
 /// The newest part of what a conversation holds, as text, oldest first. It is read as it is now:
 /// from archives too, and without what was erased.
-async fn record(store: &StorePool, source: AgentId) -> Result<String, SeiError> {
+pub(super) async fn record(
+    store: &StorePool,
+    source: AgentId,
+    shown: usize,
+) -> Result<String, SeiError> {
     let mut parts: Vec<String> = Vec::new();
     let (mut size, mut before, mut left_out) = (0, None, None);
     'all: loop {
@@ -396,7 +400,7 @@ async fn record(store: &StorePool, source: AgentId) -> Result<String, SeiError> 
             };
             let part = format!("[{}] {who}: {text}", entry.occurred_at);
             size += part.len();
-            if size > SHOWN && !parts.is_empty() {
+            if size > shown && !parts.is_empty() {
                 left_out = Some("Older parts are left out here.");
                 break 'all;
             }

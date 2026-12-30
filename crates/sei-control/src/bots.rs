@@ -421,6 +421,41 @@ async fn its_projects(store: &StorePool, bot: &BotView) -> Result<Vec<Project>, 
     Ok(projects)
 }
 
+/// The part of the board that these belong to, for a look that its Bot takes beside its conversation,
+/// and which of them are on it. What others can have written there is one short line each.
+pub(crate) async fn beside(
+    store: &StorePool,
+    bot: &BotView,
+    woken: Vec<Woken>,
+) -> Result<(Value, Vec<String>), SeiError> {
+    let mut board = board(store, bot, &[]).await?;
+    let all = board["tasks"].as_array_mut().expect("it was made as one");
+    let of: Vec<String> = woken.iter().map(|one| one.work_item_id.clone()).collect();
+    let mut goals: Vec<String> = (all.iter())
+        .filter(|task| of.iter().any(|id| task["id"] == id.as_str()))
+        .filter_map(|task| task["goal"].as_str().map(str::to_owned))
+        .collect();
+    goals.extend(of);
+    all.retain(|task| {
+        let is = |name: &str| goals.iter().any(|id| task[name] == id.as_str());
+        is("id") || is("goal")
+    });
+    for (name, most) in [("title", 200), ("last_report", 500)] {
+        for task in &mut *all {
+            if let Some(text) = task[name].as_str() {
+                task[name] = json!(crate::daemon::one_line(text, most));
+            }
+        }
+    }
+    let woken = (woken.into_iter())
+        .map(|one| Woken {
+            title: crate::daemon::one_line(&one.title, 200),
+            ..one
+        })
+        .collect();
+    Ok(pack(board, woken))
+}
+
 /// The board, for somebody who only looks.
 pub async fn overview(store: &StorePool, bot: &BotView) -> Result<Value, SeiError> {
     board(store, bot, &its_projects(store, bot).await?).await

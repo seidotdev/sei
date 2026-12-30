@@ -206,6 +206,17 @@ def stream():
     send(item("completed", {"type": "agentMessage", "id": "m1", "text": "Final: " + secret + "."}))
     finish("completed")
 
+def beside(prompt):
+    # Everything needs the Bot itself, unless a test wrote down what does not.
+    with open("asked.beside", "a") as f:
+        f.write(json.dumps(prompt) + "\n")
+    if os.path.exists("beside"):
+        said = open("beside").read()
+        if said != "nothing":
+            return said
+    waits = re.findall('"duty_id":"(dty_[^"]*)"', prompt)
+    return json.dumps({"looks": [{"duty_id": one, "needs_you": not os.path.exists("beside")} for one in waits]})
+
 def flood():
     # More committed facts than a subscriber's backlog holds, as fast as the host commits them.
     item = lambda kind, i: {"method": "item/" + kind, "params": {"threadId": thread, "turnId": "u1", "item": i}}
@@ -560,7 +571,9 @@ for line in sys.stdin:
             used({"total": [40, 0, 5], "last": [40, 0, 5]})
             kept = {"<pages": "facts", "<facts>": "tasks", "<asked>": "review.codex", "<wanted>": "guess", "<notes>": "tidy"}.get(prompt.splitlines()[0].split("-")[0])
             answer = "Between us: " + prompt.splitlines()[-1]
-            if kept:
+            if prompt.startswith("<waiting>"):
+                answer = beside(prompt)
+            elif kept:
                 # It gets no variables, so what a test wrote down is in its folder.
                 answer = open(kept).read()
                 with open("asked", "a") as f:

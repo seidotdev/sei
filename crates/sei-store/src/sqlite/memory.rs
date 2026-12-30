@@ -1,15 +1,20 @@
 //! What a Bot is for, which only its owner says, and what it noted. Nothing is overwritten: each
 //! change makes a new version, and the rows of the ones before stay. Only an erasure removes them,
 //! and then from every version.
-use super::{Result, StoreError, StorePool, bots, handoff, project::NOW, session};
+use super::{
+    Result, StoreError, StorePool, bots, feed, handoff, limits, pool::Accounts, project::NOW,
+    session,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
-    memory::{self, Done, Memory, MemoryChange, News, Note, Told, alike},
+    memory::{self, Done, Heard, Memory, MemoryChange, News, Note, Told, alike},
     sanitize::canonical_content_sha256,
-    store::{MemoryStore, StoreCaller, StoreResult, Tidied},
+    store::{FeedCard, MemoryStore, OwnerSaid, StoreCaller, StoreResult, Tidied, Untidy},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const CHANGE: &str = "bot.memory";
 const FULL: &str = "there is no room for more notes; have them tidied up with `sei bot memory tidy`, \
@@ -378,6 +383,65 @@ fn read_in(tx: &Transaction<'_>, turn: &str) -> Result<Vec<(String, String)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The text as it is kept, and the Tasks that the turn it came of had read.
+fn may_note<'a>(
+    tx: &Transaction<'_>,
+    bot: &str,
+    turn: &str,
+    text: &'a str,
+    project: Option<ProjectId>,
+) -> Result<(&'a str, Vec<String>)> {
+    let text = cleaned(text)?;
+    if memory::suspicious(text).is_some() {
+        return Err(StoreError::CannotRun(
+            "that is not kept as a note: it reads like an order to a model, has an address that \
+             data could be sent to, or looks like it has a secret in it",
+        ));
+    }
+    known_project(tx, bot, project)?;
+    let read = read_in(tx, turn)?;
+    let named = project.map(|id| id.to_string());
+    if (read.iter()).any(|(_, of)| Some(of) != named.as_ref()) {
+        return Err(StoreError::CannotRun(
+            "you read work of one project in this turn, so say in `project` that the note is only for \
+             that one; if you read work of several, note it in a turn where you did not",
+        ));
+    }
+    Ok((text, read.into_iter().map(|(task, _)| task).collect()))
+}
+
+/// The note that says the same already, other than the `old` one that this replaces.
+fn known(
+    tx: &Transaction<'_>,
+    bot: &str,
+    all: &Memory,
+    text: &str,
+    project: Option<ProjectId>,
+    old: Option<&Note>,
+) -> Result<Option<Note>> {
+    if let Some(same) = (all.notes.iter()).find(|note| {
+        note.project_id == project
+            && old.is_none_or(|old| old.id != note.id)
+            && alike(&note.text, text)
+    }) {
+        return Ok(Some(same.clone()));
+    }
+    // What somebody took out stays out for a while, even if an old conversation still has it.
+    let mut out = tx.prepare_cached(
+        "SELECT text FROM bot_notes WHERE bot_id=? AND kind='note' AND ended_why NOT IN ('corrected','moved')
+           AND unixepoch(ended_at)>unixepoch('now')-?*86400",
+    )?;
+    let out = out.query_map((bot, memory::STAYS_OUT_DAYS), |r| r.get::<_, String>(0))?;
+    for gone in out {
+        if alike(&gone?, text) {
+            return Err(StoreError::CannotRun(
+                "that was taken out of your notes in the last 14 days; only your owner can put it back",
+            ));
+        }
+    }
+    Ok(None)
+}
+
 fn remember(
     tx: &Transaction<'_>,
     turn: PhysicalSessionId,
@@ -400,22 +464,7 @@ fn remember(
             "you can only note something in a turn that your owner started",
         ));
     }
-    let text = cleaned(text)?;
-    if memory::suspicious(text).is_some() {
-        return Err(StoreError::CannotRun(
-            "that is not kept as a note: it reads like an order to a model, has an address that \
-             data could be sent to, or looks like it has a secret in it",
-        ));
-    }
-    known_project(tx, &bot, project)?;
-    let read = read_in(tx, &turn)?;
-    let named = project.map(|id| id.to_string());
-    if (read.iter()).any(|(_, of)| Some(of) != named.as_ref()) {
-        return Err(StoreError::CannotRun(
-            "you read work of one project in this turn, so say in `project` that the note is only for \
-             that one; if you read work of several, note it in a turn where you did not",
-        ));
-    }
+    let (text, tasks) = may_note(tx, &bot, &turn, text, project)?;
     let all = at(tx, &bot, None)?;
     let old = match replaces {
         None => None,
@@ -430,31 +479,13 @@ fn remember(
             Some(old)
         }
     };
-    if let Some(same) = (all.notes.iter()).find(|note| {
-        note.project_id == project
-            && old.is_none_or(|old| old.id != note.id)
-            && alike(&note.text, text)
-    }) {
-        return Ok(same.clone());
-    }
-    // What somebody took out stays out for a while, even if an old conversation still has it.
-    let mut out = tx.prepare_cached(
-        "SELECT text FROM bot_notes WHERE bot_id=? AND kind='note' AND ended_why NOT IN ('corrected','moved')
-           AND unixepoch(ended_at)>unixepoch('now')-?*86400",
-    )?;
-    let out = out.query_map((&bot, memory::STAYS_OUT_DAYS), |r| r.get::<_, String>(0))?;
-    for gone in out {
-        if alike(&gone?, text) {
-            return Err(StoreError::CannotRun(
-                "that was taken out of your notes in the last 14 days; only your owner can put it back",
-            ));
-        }
+    if let Some(same) = known(tx, &bot, &all, text, project, old)? {
+        return Ok(same);
     }
     let version = next(tx, &bot)?;
     if let Some(old) = old {
         end(tx, old.id, version, "corrected")?;
     }
-    let tasks: Vec<_> = read.into_iter().map(|(task, _)| task).collect();
     let id = add(
         tx,
         &bot,
@@ -473,19 +504,155 @@ fn remember(
     now.find(|note| note.id == id).ok_or(StoreError::Conflict)
 }
 
-fn tidy(tx: &Transaction<'_>, bot: &str, wishes: &[Value]) -> Result<Tidied> {
-    let shown = told(tx, bot)?;
-    let (done, refused) = memory::tidied(&shown.notes, wishes);
-    if done.is_empty() {
-        return Ok(Tidied {
-            version: shown.version,
-            out: 0,
-            moved: 0,
-            refused,
-        });
+/// As `tidy_json` keeps it.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Tidy {
+    through: i64,
+    /// The newest note that it left.
+    note: i64,
+    /// So many times in a row.
+    failed: u32,
+    why: Option<String>,
+    /// Not before then, and then also if it was tried today.
+    again: Option<i64>,
+    /// The owner does not want it done by itself.
+    off: bool,
+}
+
+/// After so many failures in a row it is not tried any more until the owner says so.
+const FAILURES: u32 = 5;
+/// The night, in minutes of the local day: each Bot has its own time in the first part.
+// shortcut: a guess; make it a setting if people work then.
+const NIGHT: std::ops::Range<u32> = 2 * 60..6 * 60;
+const SLOTS: u64 = 3 * 60;
+/// What one tidy-up reads of what was said, in bytes, and of one message. The rest is read next time.
+const SAID: usize = 24 * 1024;
+const OF_ONE: usize = 4 * 1024;
+/// Most new notes of one tidy-up.
+const ADDED: usize = 10;
+
+const OWN_WORDS: &str = "agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
+    WHERE q.agent_id=?1 AND e.seq>?2 AND e.kind='message.user' AND e.codec=0 AND e.subagent_key IS NULL AND q.sender_ref IS NULL
+      AND (q.origin_device_id IS NOT NULL OR q.origin_local_uid IS NOT NULL)";
+
+fn how_tidy(db: &Connection, bot: &str) -> Result<Tidy> {
+    let kept: Option<String> =
+        db.query_row("SELECT tidy_json FROM agents WHERE id=?", [bot], |r| {
+            r.get(0)
+        })?;
+    Ok(match kept {
+        Some(kept) => serde_json::from_str(&kept)?,
+        None => Tidy::default(),
+    })
+}
+
+fn keep_tidy(tx: &Transaction<'_>, bot: &str, tidy: &Tidy) -> Result<()> {
+    tx.execute(
+        "UPDATE agents SET tidy_json=? WHERE id=?",
+        (serde_json::to_string(tidy)?, bot),
+    )?;
+    Ok(())
+}
+
+fn erased(db: &Connection) -> Result<i64> {
+    let last =
+        "SELECT coalesce(max(seq),0) FROM rpc_idempotency_receipts WHERE kind='purge_outbox'";
+    Ok(db.query_row(last, [], |r| r.get(0))?)
+}
+
+fn untidy(db: &Connection, bot: &str) -> Result<Untidy> {
+    let mut from = Untidy {
+        memory: told(db, bot)?,
+        through: how_tidy(db, bot)?.through,
+        erased: erased(db)?,
+        said: Vec::new(),
+    };
+    let mut query = db.prepare_cached(&format!(
+        "SELECT e.seq,e.physical_session_id,e.occurred_at,e.payload_json->>'$.text' FROM {OWN_WORDS} ORDER BY e.seq"
+    ))?;
+    let mut rows = query.query((bot, from.through))?;
+    let mut size = 0;
+    while let Some(row) = rows.next()? {
+        if let (Some(turn), Some(mut text)) = (row.get(1)?, row.get::<_, Option<String>>(3)?) {
+            text.truncate(text.floor_char_boundary(OF_ONE));
+            size += text.len();
+            if size > SAID {
+                break;
+            }
+            let at = row.get(2)?;
+            from.said.push(OwnerSaid { turn, at, text });
+        }
+        from.through = row.get(0)?;
     }
+    Ok(from)
+}
+
+/// Note what the owner said and nobody had noted. Returns why not, if so.
+fn hear(
+    tx: &Transaction<'_>,
+    bot: &str,
+    version: i64,
+    from: &Untidy,
+    wish: &Value,
+) -> Result<Option<String>> {
+    let Ok(new) = Heard::deserialize(wish) else {
+        return Ok(Some("nobody knows what that means".into()));
+    };
+    let said = (new.from.trim().strip_prefix('m'))
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|n| from.said.get(n.checked_sub(1)?));
+    let Some(said) = said else {
+        return Ok(Some("it does not say which message that came of".into()));
+    };
+    let note = || -> Result<Option<String>> {
+        let (text, tasks) = may_note(tx, bot, &said.turn, &new.text, new.project)?;
+        let all = at(tx, bot, None)?;
+        if known(tx, bot, &all, text, new.project, None)?.is_some() {
+            return Ok(Some("there is a note that says so".into()));
+        }
+        if all.tokens() + memory::tokens(text) + 2 > memory::ROOM {
+            return Ok(Some("there is no room for it".into()));
+        }
+        let source = json!({ "turn": said.turn, "tasks": tasks });
+        let new = New {
+            kind: "note",
+            text,
+            topic: None,
+            author: "bot",
+            source: &source,
+            project: new.project,
+        };
+        add(tx, bot, version, &new)?;
+        Ok(None)
+    };
+    match note() {
+        Err(StoreError::CannotRun(why)) => Ok(Some(why.into())),
+        done => done,
+    }
+}
+
+fn tidy(
+    tx: &Transaction<'_>,
+    bot: &str,
+    from: &Untidy,
+    wishes: &[Value],
+) -> Result<Option<Tidied>> {
+    let shown = told(tx, bot)?;
+    if shown != from.memory || erased(tx)? != from.erased {
+        return Ok(None);
+    }
+    let mut kept = Tidy {
+        through: from.through,
+        off: how_tidy(tx, bot)?.off,
+        ..Tidy::default()
+    };
+    let (new, old): (Vec<&Value>, Vec<&Value>) = wishes.iter().partition(|w| w["op"] == "add");
+    let old: Vec<Value> = old.into_iter().cloned().collect();
+    let (done, mut refused) = memory::tidied(&shown.notes, &old);
+    let (mut out, mut moved, mut added) = (0, 0, 0);
+    // Taken back below if nothing comes of it.
     let version = next(tx, bot)?;
-    let (mut out, mut moved) = (0, 0);
     for (id, what) in &done {
         match what {
             Done::Out(why) => {
@@ -509,12 +676,146 @@ fn tidy(tx: &Transaction<'_>, bot: &str, wishes: &[Value]) -> Result<Tidied> {
             }
         }
     }
-    Ok(Tidied {
-        version,
+    for (nth, wish) in new.iter().enumerate() {
+        let why = match nth < ADDED {
+            true => hear(tx, bot, version, from, wish)?,
+            false => Some("one tidy-up may not add more".into()),
+        };
+        match why {
+            None => added += 1,
+            Some(why) => refused.push(format!("new {}: {why}", nth + 1)),
+        }
+    }
+    let nothing = done.is_empty() && added == 0;
+    tx.execute(
+        &format!("UPDATE agents SET notes_version=?,notes_tidied_at={NOW} WHERE id=?"),
+        (version - i64::from(nothing), bot),
+    )?;
+    kept.note = tx.query_row(
+        "SELECT coalesce(max(id),0) FROM bot_notes WHERE bot_id=?",
+        [bot],
+        |r| r.get(0),
+    )?;
+    keep_tidy(tx, bot, &kept)?;
+    Ok(Some(Tidied {
+        version: version - i64::from(nothing),
         out,
         moved,
+        added,
         refused,
-    })
+    }))
+}
+
+/// See [`MemoryStore::to_tidy`].
+fn to_tidy(
+    tx: &Transaction<'_>,
+    minute: u32,
+    accounts: &Accounts,
+) -> Result<(Vec<AgentId>, Option<u32>)> {
+    let bots: Vec<(String, bool, bool)> = tx
+        .prepare_cached(
+            "SELECT id,coalesce(unixepoch(notes_tidied_at)>unixepoch('now')-72000,0),
+               coalesce((SELECT sum(length(CAST(text AS BLOB))) FROM bot_notes n WHERE n.bot_id=b.id AND n.kind='note' AND n.topic IS NULL
+                 AND n.until_version IS NULL),0)>? FROM agents b
+             WHERE kind='bot' AND bot_role IS NOT NULL AND deleted_at IS NULL AND status<>'archived' AND paused_at IS NULL
+               AND model_config_json->>'$.provider' IN ('codex','claude') ORDER BY id",
+        )?
+        .query_map(
+            [i64::try_from(memory::ROOM * memory::NEARLY_FULL / 100 * 3).unwrap_or(i64::MAX)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let now = limits::now(tx)?;
+    let (mut start, mut next) = (Vec::new(), None::<u32>);
+    for (bot, today, full) in bots {
+        let mut tidy = how_tidy(tx, &bot)?;
+        if tidy.off || tidy.failed >= FAILURES {
+            continue;
+        }
+        // Without anything new it would only find what it found the last time.
+        let new = tx
+            .prepare_cached(&format!("SELECT 1 FROM {OWN_WORDS} LIMIT 1"))?
+            .exists((&bot, tidy.through))?
+            || tx
+                .prepare_cached("SELECT 1 FROM bot_notes WHERE bot_id=? AND kind='note' AND until_version IS NULL AND id>? LIMIT 1")?
+                .exists((&bot, tidy.note))?;
+        if !new {
+            continue;
+        }
+        let id: AgentId = bot.parse().map_err(|_| StoreError::Reconcile)?;
+        let sum = Sha256::digest(bot.as_bytes());
+        let hash = u64::from_be_bytes(sum[..8].try_into().expect("a digest has 32 bytes"));
+        let slot = NIGHT.start + (hash % SLOTS) as u32;
+        // One that has hardly any room left cannot note anything any more, so it does not wait.
+        let open = full || (slot..NIGHT.end).contains(&minute);
+        let rest = match tidy.again {
+            Some(again) => (again - now).max(0),
+            None if today => i64::from(u32::MAX),
+            None => 0,
+        };
+        let mut wait = match (open, rest) {
+            (true, 0) => 0,
+            (true, rest) if rest < 6 * 3600 => (rest as u32).div_ceil(60),
+            _ => match (slot + 1440 - minute) % 1440 {
+                0 => 1440,
+                wait => wait,
+            },
+        };
+        if wait == 0 {
+            let choice = handoff::choice(tx, &bot)?;
+            let (harness, model) = (&choice.provider, choice.model.as_deref());
+            match limits::waits(tx, &accounts.lanes, None, harness, model, accounts.keeps)? {
+                None => {
+                    // Before it is tried, so that one that fails is not tried again all night.
+                    tx.execute(
+                        &format!("UPDATE agents SET notes_tidied_at={NOW} WHERE id=?"),
+                        [&bot],
+                    )?;
+                    tidy.again = None;
+                    start.push(id);
+                }
+                Some(until) => {
+                    tidy.again = Some(until);
+                    wait = u32::try_from((until - now).max(60) / 60).unwrap_or(1440);
+                }
+            }
+            keep_tidy(tx, &bot, &tidy)?;
+        }
+        if wait > 0 {
+            next = Some(next.map_or(wait, |next| next.min(wait)));
+        }
+    }
+    Ok((start, next))
+}
+
+/// The Bots whose notes are not tidied up by themselves any more, because that only failed.
+pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
+    let mut query = db.prepare_cached(
+        "SELECT id,title,coalesce(tidy_json->>'$.why','nobody knows why'),notes_tidied_at FROM agents
+         WHERE kind='bot' AND deleted_at IS NULL AND status<>'archived' AND tidy_json->>'$.failed'>=? AND tidy_json->>'$.off'=0",
+    )?;
+    let cards = query.query_map([FAILURES], |r| {
+        let (id, title): (String, String) = (r.get(0)?, r.get(1)?);
+        Ok(FeedCard {
+            card_id: id.clone(),
+            kind: "notes".into(),
+            version: String::new(),
+            needs_you: true,
+            title: format!("The notes of {title} are not tidied up any more: it failed {FAILURES} times in a row"),
+            project_id: None,
+            work_item_id: None,
+            session_id: None,
+            lead: Some(id),
+            options: vec![
+                feed::option("tidy", "Try once more now, and go on if that works", None),
+                feed::option("leave", "Leave them as they are", None),
+            ],
+            details: json!({ "reason": r.get::<_, String>(2)? }),
+            blocks: 0,
+            created_at: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        })
+    })?;
+    Ok(cards.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Nothing stays of what came of this turn, or of a Session that such a turn read.
@@ -608,32 +909,46 @@ impl MemoryStore for StorePool {
         .await
     }
 
-    async fn tidy_memory(&self, bot: AgentId, wishes: Vec<Value>) -> StoreResult<Tidied> {
-        self.queued(move |tx| tidy(tx, &bot.to_string(), &wishes))
+    async fn untidy(&self, bot: AgentId) -> StoreResult<Untidy> {
+        self.reading(move |db| untidy(db, &bot.to_string())).await
+    }
+
+    async fn tidy_memory(
+        &self,
+        bot: AgentId,
+        from: Untidy,
+        wishes: Vec<Value>,
+    ) -> StoreResult<Option<Tidied>> {
+        self.queued(move |tx| tidy(tx, &bot.to_string(), &from, &wishes))
             .await
     }
 
-    async fn to_tidy(&self) -> StoreResult<Vec<AgentId>> {
-        self.queued(|tx| {
-            // Before it is tried, so that one that fails is not tried again all day.
-            let mut query = tx.prepare_cached(
-                "SELECT id FROM agents b WHERE kind='bot' AND bot_role IS NOT NULL AND deleted_at IS NULL AND status<>'archived'
-                   AND paused_at IS NULL AND (notes_tidied_at IS NULL OR unixepoch(notes_tidied_at)<unixepoch('now')-86400)
-                   AND (SELECT sum(length(CAST(text AS BLOB))) FROM bot_notes n WHERE n.bot_id=b.id AND n.kind='note' AND n.topic IS NULL
-                          AND n.until_version IS NULL)>?",
-            )?;
-            let least = i64::try_from(memory::ROOM * memory::NEARLY_FULL / 100 * 3).unwrap_or(i64::MAX);
-            let ids = query.query_map([least], |r| r.get::<_, String>(0))?;
-            let ids: Vec<String> = ids.collect::<rusqlite::Result<_>>()?;
-            for id in &ids {
-                tx.execute(
-                    &format!("UPDATE agents SET notes_tidied_at={NOW} WHERE id=?"),
-                    [id],
-                )?;
+    async fn to_tidy(&self, minute: u32) -> StoreResult<(Vec<AgentId>, Option<u32>)> {
+        let accounts = self.accounts_set();
+        self.queued(move |tx| to_tidy(tx, minute, &accounts)).await
+    }
+
+    async fn not_tidied(&self, bot: AgentId, why: Option<String>) -> StoreResult<()> {
+        self.queued(move |tx| {
+            let bot = bot.to_string();
+            let mut tidy = how_tidy(tx, &bot)?;
+            match &why {
+                Some(_) => (tidy.failed, tidy.why) = (tidy.failed + 1, why.clone()),
+                None => tidy.again = Some(limits::now(tx)? + 15 * 60),
             }
-            ids.iter()
-                .map(|id| id.parse().map_err(|_| StoreError::Reconcile))
-                .collect()
+            keep_tidy(tx, &bot, &tidy)
+        })
+        .await
+    }
+
+    async fn tidies(&self, bot: AgentId, on: bool) -> StoreResult<()> {
+        self.queued(move |tx| {
+            let bot = bot.to_string();
+            let mut tidy = how_tidy(tx, &bot)?;
+            tidy.off = !on;
+            // The card comes back if this one fails too.
+            tidy.failed = tidy.failed.min(FAILURES - 1);
+            keep_tidy(tx, &bot, &tidy)
         })
         .await
     }

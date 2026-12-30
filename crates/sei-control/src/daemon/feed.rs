@@ -241,6 +241,18 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         sei_store::FileStore::answer_rules(&store, id, take).await?;
         return Ok(json!({ "card_id": id, "changed": take }));
     }
+    if card.kind == "notes" {
+        let store = match device(view) {
+            None => view.store.clone(),
+            Some(device) => asking(view, device, "bot.tidy_memory").await?,
+        };
+        let (bot, on) = (id.parse().map_err(|_| closed())?, choice == "tidy");
+        sei_store::MemoryStore::tidies(&store, bot, on).await?;
+        if on {
+            super::memory::begin(&view.shared, bot);
+        }
+        return Ok(json!({ "bot_id": bot, "tidies": on }));
+    }
     if card.kind == "delivery" {
         if choice == "deliver" {
             let store = match device(view) {
@@ -284,6 +296,7 @@ fn more(card: &FeedCard, choice: &str) -> Option<&'static str> {
     match choice {
         "deliver" => Some("work_item.deliver"),
         _ if card.kind == "rules" => Some("bot.change_files"),
+        _ if card.kind == "notes" => Some("bot.tidy_memory"),
         "holds" | "wrong" if card.kind == "doubt" => Some("result.judge"),
         "resume" if card.kind == "check" => Some("work_item.resume"),
         "resume" if hears.is_some() && hears != card.project_id.as_deref() => {

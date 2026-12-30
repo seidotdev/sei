@@ -35,7 +35,7 @@ sei tasks schedule <check-id> --cron "0 9 * * 1-5"
 sei tasks run <check-id>          # look now
 ```
 
-At each time Sei wakes the project's Bot, which knows how the Tasks of the Goal stand, and the Bot suggests what is missing. Use one check for each question. Only one look is taken at a time. Whatever comes up during it makes one more look afterwards, not a pile of them. If nobody saw how a look ended, for example because the machine went down, Sei asks you before that check looks again.
+At each time Sei asks the model of the project's Bot, apart from the Bot's conversation, whether there is anything to do. It is shown the Bot's instructions and notes, how the Tasks of the Goal stand, and the end of the conversation, and it has no tools. If there is nothing to do, the look is over, and the conversation stays as it is. If there is, or if the model cannot tell, Sei wakes the Bot itself, and the Bot suggests what is missing. Use one check for each question. Only one look is taken at a time. Whatever comes up during it makes one more look afterwards, not a pile of them. If nobody saw how a look ended, for example because the machine went down, Sei asks you before that check looks again.
 
 What a look costs counts toward the budget of the Goal.
 
@@ -79,7 +79,7 @@ You read about the last two once, in a card that does not count as waiting for y
 
 ### If a check finds nothing
 
-Your Bot says nothing then. Sei takes that for an answer only if the Bot looked in this very turn, the turn ended well, nothing ended after the look, and no failed run of the Goal is still open. Otherwise the Bot looks again. `sei tasks show <check-id>` tells you when it last looked.
+You hear nothing then. Sei takes that for an answer only if this very look ended well, nothing ended after it began, and no failed run of the Goal is still open. Otherwise the Bot looks itself, or once more. `sei tasks board` tells you when it last looked.
 
 ### If a check keeps failing
 

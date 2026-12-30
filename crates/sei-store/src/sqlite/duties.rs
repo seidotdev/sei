@@ -4,7 +4,9 @@
 mod wait;
 
 use super::{
-    Result, StoreError, StorePool, authorization, bots, feed, graph, handoff, origins, patrols,
+    Result, StoreError, StorePool, authorization, bots, feed, graph, handoff, limits, origins,
+    patrols,
+    pool::Accounts,
     project::{NOW, new_id},
     queue,
     runs::{self, Check},
@@ -16,12 +18,12 @@ use sei_types::{
     id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        DutyStore, DutyWait, DutyWake, GoOn, Heard, LookLater, Looking, StoreCaller, StoreResult,
-        WaitOrigin, Woken,
+        Beside, BesideEnd, DutyStore, DutyWait, DutyWake, GoOn, Heard, LookLater, Looking,
+        StoreCaller, StoreResult, WaitOrigin, Woken,
     },
 };
 use serde_json::json;
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
 pub(super) use wait::{PROMISE, given_up, waits};
 
@@ -134,7 +136,7 @@ fn batch_of(tx: &Transaction<'_>, item: &str, lead: &str, members: &str) -> Resu
 pub(super) fn wake(tx: &Transaction<'_>, duty: &str, why: &str) -> Result<()> {
     tx.execute(
         &format!("UPDATE coordination_duties SET status='awaiting_fulfillment',wake_reason=?,deliveries=0,woken_at={NOW},next_delivery_at={NOW},
-           admitted_ref=NULL,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,deadline_at=NULL,left_ms=?,updated_at={NOW} WHERE id=?"),
+           admitted_ref=NULL,read_at=NULL,go_at=NULL,light_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,deadline_at=NULL,left_ms=?,updated_at={NOW} WHERE id=?"),
         (why, TIME, duty),
     )?;
     Ok(())
@@ -277,13 +279,152 @@ pub(super) fn changed(tx: &Transaction<'_>, item: &str, what: &str) -> Result<()
     Ok(())
 }
 
+/// What nobody waits for an answer to, and was not found to need the lead's own conversation.
+static LIGHT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "(d.light_at IS NULL AND (d.duty_kind='patrol' OR (d.duty_kind='follow_up' AND d.origin_kind='bot' AND {FAILED} IS NULL)))"
+    )
+});
+/// Most that one such look is for.
+const TOGETHER: usize = 8;
+/// How long it waits, in seconds, if nobody knows until when it has to.
+const LATER: i64 = 15 * 60;
+
+/// It is looked at in so many seconds, and until then its lead is not late.
+fn put_off(tx: &Transaction<'_>, duty: &str, seconds: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE coordination_duties SET read_at=NULL,next_delivery_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?2||' seconds'),
+           deadline_at=iif(deadline_at IS NULL,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now',?3||' seconds')) WHERE id=?1",
+        (duty, seconds, seconds + TIME / 1000),
+    )?;
+    Ok(())
+}
+
+fn beside(tx: &Transaction<'_>, busy: &[AgentId], accounts: &Accounts) -> Result<Vec<Beside>> {
+    wait::due(tx)?;
+    let due = format!(
+        "d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} AND {}",
+        *LIGHT
+    );
+    let leads: Vec<String> = tx
+        .prepare(&format!(
+            "SELECT DISTINCT d.lead_agent_id FROM coordination_duties d WHERE {due} AND d.lead_agent_id NOT IN (SELECT value FROM json_each(?)) LIMIT 64"
+        ))?
+        .query_map([serde_json::to_string(busy)?], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut looks = Vec::new();
+    for lead in leads {
+        let choice = match handoff::choice(tx, &lead) {
+            // It keeps its deadline, and a person is asked after that.
+            Err(StoreError::Conflict) => continue,
+            choice => choice?,
+        };
+        let duties: Vec<String> = tx
+            .prepare(&format!(
+                "SELECT d.id FROM coordination_duties d WHERE {due} AND d.lead_agent_id=? ORDER BY d.next_delivery_at,d.id LIMIT {TOGETHER}"
+            ))?
+            .query_map([&lead], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !matches!(choice.provider.as_str(), "codex" | "claude") {
+            // It cannot be asked without its tools.
+            for duty in &duties {
+                itself(tx, duty)?;
+            }
+            continue;
+        }
+        let (harness, model) = (&choice.provider, choice.model.as_deref());
+        let until = limits::waits(tx, &accounts.lanes, None, harness, model, accounts.keeps)?;
+        if let Some(until) = until {
+            let rest = until - limits::now(tx)?;
+            for duty in &duties {
+                put_off(tx, duty, rest.max(1))?;
+            }
+            continue;
+        }
+        let at: String = tx.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
+        let ids = serde_json::to_string(&duties)?;
+        tx.execute(
+            "UPDATE coordination_duties SET read_at=? WHERE id IN (SELECT value FROM json_each(?))",
+            (&at, &ids),
+        )?;
+        looks.push(Beside {
+            duties: told_of(
+                tx,
+                "d.lead_agent_id=?1 AND d.id IN (SELECT value FROM json_each(?2))",
+                (&lead, &ids),
+            )?,
+            lead: lead.parse().map_err(|_| StoreError::Reconcile)?,
+            at,
+        });
+    }
+    Ok(looks)
+}
+
+/// The lead's own conversation looks at it now.
+fn itself(tx: &Transaction<'_>, duty: &str) -> Result<()> {
+    tx.execute(
+        &format!("UPDATE coordination_duties SET light_at={NOW},read_at=NULL,next_delivery_at={NOW} WHERE id=?"),
+        [duty],
+    )?;
+    Ok(())
+}
+
+fn beside_over(tx: &Transaction<'_>, look: &Beside, end: &BesideEnd) -> Result<()> {
+    for duty in &look.duties {
+        let duty = duty.duty_id.as_str();
+        let found: Option<(bool, String, bool)> = tx
+            .query_row(
+                &format!(
+                    "SELECT d.duty_kind='patrol',d.work_item_id,{HELD} FROM coordination_duties d
+                     WHERE d.id=? AND d.lead_agent_id=? AND d.read_at=? AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL AND {}",
+                    *LIGHT
+                ),
+                (duty, look.lead.to_string(), &look.at),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        // It was given up, or passed on to another lead, meanwhile.
+        let Some((check, item, held)) = found else {
+            continue;
+        };
+        match end {
+            // Whatever holds it also ended the look.
+            BesideEnd::Failed(_) | BesideEnd::NotNow if held => put_off(tx, duty, 0)?,
+            BesideEnd::NotNow => put_off(tx, duty, LATER)?,
+            BesideEnd::Failed(why) if check => patrols::failed(tx, duty, &item, why)?,
+            BesideEnd::Failed(_) => {
+                tx.execute(
+                    &format!("UPDATE coordination_duties SET read_at=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id=?"),
+                    [duty],
+                )?;
+            }
+            BesideEnd::Looked { needs } => {
+                if check {
+                    patrols::works(tx, &item)?;
+                }
+                let nothing = match needs.iter().any(|id| id == duty) {
+                    true => None,
+                    false if check => nothing_new(tx, duty, "beside")?,
+                    false => wait::nothing_new(tx, duty, "beside")?,
+                };
+                match nothing {
+                    Some(seen) => follow(tx, duty, "summary", &seen)?,
+                    None => itself(tx, duty)?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn wake_leads(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
     wait::due(tx)?;
     shown(tx, None)?;
     let leads: Vec<String> = tx
         .prepare(&format!(
             "SELECT DISTINCT d.lead_agent_id FROM coordination_duties d WHERE d.status='awaiting_fulfillment'
-             AND d.admitted_ref IS NULL AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} LIMIT 64"
+             AND d.admitted_ref IS NULL AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} AND NOT {} LIMIT 64",
+            *LIGHT
         ))?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
@@ -304,8 +445,9 @@ fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
         .prepare(&format!(
             "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
                SELECT d.id FROM coordination_duties d WHERE d.lead_agent_id=?1 AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL
-                 AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} ORDER BY d.next_delivery_at LIMIT 16)
-             RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key"
+                 AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} AND NOT {} ORDER BY d.next_delivery_at LIMIT 16)
+             RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key",
+            *LIGHT
         ))?
         .query_map((lead, item), |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -537,16 +679,20 @@ const TOLD_EACH: usize = 1500;
 /// What the lead's running turn was woken for.
 fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
     let lead = bots::speaking(tx, turn)?;
+    told_of(tx, OF_TURN, (&lead, turn))
+}
+
+fn told_of(tx: &Transaction<'_>, which: &str, of: (&str, &str)) -> Result<Vec<Woken>> {
     let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
         .prepare_cached(&format!(
             "SELECT w.id,{},CASE WHEN d.duty_kind='follow_up' THEN json_object('reason',d.wake_reason,'watch',json(d.watch_json),'matched_at',d.matched_at,
                  'asked',json(iif(d.origin_kind IN ('owner','device'),'true','false')),'last_heard',(SELECT max(c.response_json->>'$.at')
                    FROM rpc_idempotency_receipts c WHERE c.kind='webhook_replay' AND c.caller_key=d.watch_json->>'$.condition.channel' AND json_type(c.response_json)='object')) ELSE d.wake_reason END,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
                iif(d.duty_kind='patrol',w.objective_md,NULL),d.id,d.read_at IS NOT NULL
-             FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.read_at IS NOT NULL,d.woken_at,d.id",
+             FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {which} ORDER BY d.read_at IS NOT NULL,d.woken_at,d.id",
             bots::TITLE_FOR_BOT
         ))?
-        .query_map((lead.as_str(), turn), |r| {
+        .query_map(of, |r| {
             let parts: Option<String> = r.get(3)?;
             let woken = Woken {
                 work_item_id: r.get(0)?,
@@ -787,11 +933,12 @@ pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn slept(tx: &Transaction<'_>, time: Duration) -> Result<()> {
-    // Never more than a new one gets: this one may have begun after the sleep.
+    // Never more than a new one gets: this one may have begun after the sleep. One that was put off
+    // already has more.
     tx.execute(
         &format!(
-            "UPDATE coordination_duties SET updated_at={NOW},deadline_at=min(
-               strftime('%Y-%m-%dT%H:%M:%fZ',deadline_at,printf('+%.3f seconds',?)),strftime('%Y-%m-%dT%H:%M:%fZ','now','+{} seconds'))
+            "UPDATE coordination_duties SET updated_at={NOW},deadline_at=max(deadline_at,min(
+               strftime('%Y-%m-%dT%H:%M:%fZ',deadline_at,printf('+%.3f seconds',?)),strftime('%Y-%m-%dT%H:%M:%fZ','now','+{} seconds')))
              WHERE status='awaiting_fulfillment' AND deadline_at IS NOT NULL",
             TIME / 1000
         ),
@@ -921,6 +1068,16 @@ impl DutyStore for StorePool {
 
     async fn wake_leads(&self) -> StoreResult<Vec<DutyWake>> {
         self.queued(wake_leads).await
+    }
+
+    async fn beside(&self, busy: Vec<AgentId>) -> StoreResult<Vec<Beside>> {
+        let accounts = self.accounts_set();
+        self.queued(move |tx| beside(tx, &busy, &accounts)).await
+    }
+
+    async fn beside_over(&self, look: &Beside, end: BesideEnd) -> StoreResult<()> {
+        let look = look.clone();
+        self.queued(move |tx| beside_over(tx, &look, &end)).await
     }
 
     async fn slept(&self, time: Duration) -> StoreResult<()> {

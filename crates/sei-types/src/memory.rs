@@ -264,6 +264,18 @@ enum Wish {
     },
 }
 
+/// A new note, from what the owner said.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heard {
+    #[serde(rename = "op")]
+    _op: String,
+    pub text: String,
+    /// Which of the messages it came of.
+    pub from: String,
+    pub project: Option<crate::id::ProjectId>,
+}
+
 /// What is done to one note.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

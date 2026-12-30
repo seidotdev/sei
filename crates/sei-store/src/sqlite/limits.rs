@@ -92,7 +92,7 @@ impl Pool {
     }
 }
 
-fn now(db: &Connection) -> Result<i64> {
+pub(super) fn now(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT unixepoch('now')", [], |r| r.get(0))?)
 }
 

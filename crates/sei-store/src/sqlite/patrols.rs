@@ -161,6 +161,25 @@ pub(super) fn given_up(db: &Connection, check: &str) -> Result<Option<&'static s
         .then_some("it failed 5 times in a row, so it waits until you have it look again"))
 }
 
+/// A look worked, whatever it found.
+pub(super) fn works(tx: &Transaction<'_>, check: &str) -> Result<()> {
+    let mut kept = sources(tx, check)?;
+    (kept.failed, kept.why) = (0, None);
+    keep(tx, check, &kept)
+}
+
+/// The look `duty`, which the lead took beside its conversation, failed.
+pub(super) fn failed(tx: &Transaction<'_>, duty: &str, check: &str, why: &str) -> Result<()> {
+    let mut kept = sources(tx, check)?;
+    (kept.failed, kept.why) = (kept.failed + 1, Some(why.to_owned()));
+    keep(tx, check, &kept)?;
+    tx.execute(
+        &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind='summary',fulfillment_ref=?,deadline_at=NULL,left_ms=NULL,updated_at={NOW} WHERE id=?"),
+        (json!({ "failed": why }).to_string(), duty),
+    )?;
+    over(tx, duty)
+}
+
 /// Somebody looks now because its time came or something happened.
 pub(super) fn begin(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
     match given_up(tx, check)? {

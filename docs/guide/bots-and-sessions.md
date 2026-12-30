@@ -118,7 +118,7 @@ A file that you once took over with `sei bot memory import` stays what it is: Se
 
 ## Memory & Task-Local Learnings
 
-- **Versioned Working Memory**: Each Bot's persona (`SOUL`) and working memory (`MEMORY`) are versioned, token-budgeted, and included in Space backups. Only the Space Owner (or an approved proposal) can modify a Bot's `SOUL`, while scheduled memory tidying keeps notes concise without silently dropping owner rules.
+- **Versioned Working Memory**: Each Bot's persona (`SOUL`) and working memory (`MEMORY`) are versioned, token-budgeted, and included in Space backups. Only the Space Owner (or an approved proposal) can modify a Bot's `SOUL`, while [tidying up at night](../cli/commands.md#what-a-bot-keeps) keeps notes short without dropping rules that the owner wrote.
 - **Task-Local Failure Reuse**: Within a single Task's current reset boundary, Sei can surface up to three distinct, independently verified failure notes so a retry does not repeat the same broken approach. Untrusted external messages and pull requests are structurally prevented from writing to Bot memory.
 
 ## Budgets & Quotas

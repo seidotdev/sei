@@ -265,7 +265,7 @@ async fn find(
 }
 
 /// As JSON that cannot end the element it stands in.
-fn closed(value: &Value) -> String {
+pub(super) fn closed(value: &Value) -> String {
     value.to_string().replace('<', "\\u003c")
 }
 
@@ -313,7 +313,7 @@ pub(super) fn parsed<T: for<'a> Deserialize<'a>>(answer: &str) -> Option<T> {
 }
 
 /// One line of at most `most` bytes, without anything that a reader could follow.
-pub(super) fn plain(text: &str, most: usize) -> String {
+pub(crate) fn plain(text: &str, most: usize) -> String {
     let word = |word: &str| match word.contains("://") || word.starts_with("www.") {
         true => "(address)".to_owned(),
         false => word.chars().filter(|c| !c.is_control()).collect(),

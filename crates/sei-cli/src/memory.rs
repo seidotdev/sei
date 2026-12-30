@@ -183,8 +183,8 @@ pub async fn run(home: &Path, action: Memory) -> Done {
             let done = call(home, "bot.tidy_memory", json!({ "bot": bot }), None).await;
             let done = done.map_err(fail)?;
             println!(
-                "version {}: {} taken out, {} moved to a topic",
-                done["version"], done["out"], done["moved"]
+                "version {}: {} taken out, {} moved to a topic, {} new",
+                done["version"], done["out"], done["moved"], done["added"]
             );
             for why in done["refused"].as_array().into_iter().flatten() {
                 eprintln!(

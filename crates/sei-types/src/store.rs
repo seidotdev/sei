@@ -2435,6 +2435,27 @@ pub struct DutyWake {
     pub run_id: Option<String>,
 }
 
+/// What a Bot looks at beside its own conversation, since nobody waits for an answer.
+#[derive(Clone, Debug)]
+pub struct Beside {
+    pub lead: AgentId,
+    /// When it began to look.
+    pub at: String,
+    pub duties: Vec<Woken>,
+}
+
+/// How such a look ended.
+#[derive(Clone, Debug)]
+pub enum BesideEnd {
+    /// Its own conversation has to look at `needs`. All else needs nothing.
+    Looked {
+        needs: Vec<String>,
+    },
+    Failed(String),
+    /// It says nothing about what was looked at: the quota was used up, or the machine slept.
+    NotNow,
+}
+
 /// Something that came back to a lead, as it stands when the lead looks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Woken {
@@ -4916,6 +4937,9 @@ pub trait DutyStore {
     /// Put one input from Sei in the queue of each lead that something came back to, for all of it
     /// together. A lead whose turn did not follow up is woken again, a few times.
     async fn wake_leads(&self) -> StoreResult<Vec<DutyWake>>;
+    /// What is due to be looked at beside the conversation of a Bot that is not `busy` with that.
+    async fn beside(&self, busy: Vec<AgentId>) -> StoreResult<Vec<Beside>>;
+    async fn beside_over(&self, look: &Beside, end: BesideEnd) -> StoreResult<()>;
     /// The machine slept this long, when no Bot could follow up on anything. No duty runs out for it.
     async fn slept(&self, time: std::time::Duration) -> StoreResult<()>;
     /// What the lead's running turn was woken for, and what it was not shown yet comes first.
@@ -5300,8 +5324,29 @@ pub struct Tidied {
     pub out: usize,
     /// Notes that it only looks up now.
     pub moved: usize,
+    /// Notes that came of what its owner said.
+    pub added: usize,
     /// What was not done, and why.
     pub refused: Vec<String>,
+}
+
+/// What a Bot's notes are tidied up from.
+#[derive(Clone, Debug, Default)]
+pub struct Untidy {
+    pub memory: crate::memory::Memory,
+    /// What its owner said to it since the last time, oldest first.
+    pub said: Vec<OwnerSaid>,
+    /// The last one of these.
+    pub through: i64,
+    /// The last erasure.
+    pub erased: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OwnerSaid {
+    pub turn: String,
+    pub at: String,
+    pub text: String,
 }
 
 /// What a Bot is for and what it noted, in all versions.
@@ -5393,15 +5438,23 @@ pub trait MemoryStore {
         turn: PhysicalSessionId,
         tasks: Vec<crate::id::WorkItemId>,
     ) -> StoreResult<()>;
-    /// Do of a model's wishes what may be done.
+    /// What there is to tidy up.
+    async fn untidy(&self, bot: AgentId) -> StoreResult<Untidy>;
+    /// Do of a model's wishes what may be done. `None`, and nothing done, if the notes changed or
+    /// something was erased since `from` was read.
     async fn tidy_memory(
         &self,
         bot: AgentId,
+        from: Untidy,
         wishes: Vec<serde_json::Value>,
-    ) -> StoreResult<Tidied>;
-    /// The Bots whose notes nearly fill their room and were not tidied up today. They count as
-    /// tidied from now on.
-    async fn to_tidy(&self) -> StoreResult<Vec<AgentId>>;
+    ) -> StoreResult<Option<Tidied>>;
+    /// The Bots whose notes are tidied up now, `minute` minutes into the local day, and in how many
+    /// minutes the next one is. Only where something new was said or noted.
+    async fn to_tidy(&self, minute: u32) -> StoreResult<(Vec<AgentId>, Option<u32>)>;
+    /// It did not work, or with `None` only not now.
+    async fn not_tidied(&self, bot: AgentId, why: Option<String>) -> StoreResult<()>;
+    /// The owner wants it tried once more after it failed too often, or never again by itself.
+    async fn tidies(&self, bot: AgentId, on: bool) -> StoreResult<()>;
 }
 
 /// The Markdown files of Bots. Without a Bot they are the shared ones.
