@@ -136,6 +136,11 @@ impl Space {
         sei_link::local::prepare_home(&self.at("space")).unwrap();
         daemon.stdin(Stdio::null()).stdout(Stdio::null());
         self.daemon = Some(daemon.stderr(Stdio::null()).spawn().unwrap());
+        // That would start another one while this is not up yet, and then the wrong one is ended.
+        wait_for("the daemon", || {
+            self.done(&["daemon", "status"])
+                .starts_with("Sei daemon running")
+        });
         self.done(&["daemon", "start"]);
     }
 
