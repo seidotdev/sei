@@ -4,7 +4,7 @@ use super::{
     Result, StoreError, dispatch, group_commit,
     project::{NOW, new_id},
     replay::StoredHandoff,
-    session,
+    scope, session,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -115,7 +115,7 @@ pub(super) struct Left {
 
 /// Raise it when a Bot has to have a tool that it did not have before. Codex gives a thread its tools
 /// only when it begins, so a Bot goes on in a new one then.
-pub(super) const TOOLS: i64 = 4;
+pub(super) const TOOLS: i64 = 5;
 
 /// Whether this thread of a Bot has not the tools that it needs.
 pub(super) fn lacks_tools(
@@ -132,20 +132,22 @@ pub(super) fn lacks_tools(
     )?)
 }
 
-/// The harness's latest thread, if nothing speaks against it. An older one is never tried.
+/// The harness's latest thread, if nothing speaks against it. An older one is never tried. That of a
+/// specialist is only looked for among those that hold what is `within` and nothing else.
 pub(super) fn left(
     tx: &Transaction<'_>,
     agent: AgentId,
     choice: &Choice,
     host: Option<&str>,
+    within: Option<&str>,
 ) -> Result<Option<Left>> {
     type Row = (Option<String>, Option<String>, Option<String>, bool);
     let id = agent.to_string();
     let latest: Option<Row> = tx
         .query_row(
             "SELECT native_thread_id,model,account_ref,status='closed' AND host_id IS ?3 FROM physical_sessions
-             WHERE agent_id=?1 AND provider=?2 ORDER BY ordinal DESC LIMIT 1",
-            (&id, &choice.provider, host),
+             WHERE agent_id=?1 AND provider=?2 AND scope_json IS ?4 ORDER BY ordinal DESC LIMIT 1",
+            (&id, &choice.provider, host, within),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
@@ -162,9 +164,9 @@ pub(super) fn left(
     let full: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM usage_attempts u JOIN physical_sessions p ON p.id=u.attempt_id
            WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_thread_id=?3
-             AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=?1 AND provider=?2)
+             AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=?1 AND provider=?2 AND scope_json IS ?4)
              AND u.context_tokens*4>u.context_window*3)",
-        (&id, &choice.provider, &thread),
+        (&id, &choice.provider, &thread, within),
         |r| r.get(0),
     )?;
     if full {
@@ -259,12 +261,14 @@ struct Row {
     at: String,
 }
 
-/// The Session's own events from before this turn's input, oldest first.
+/// The Session's own events from before this turn's input, oldest first. A specialist's turn gets none
+/// that is of something else.
 fn before(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<Vec<Row>> {
     let positions = dispatch::retry_positions(
         "SELECT member_id FROM segment_paths WHERE segment_id=(SELECT head_segment_id FROM agents WHERE id=?1)",
     );
     let reset = reset(tx, agent)?;
+    let within = scope::of_turn(tx, turn)?;
     let mut query = tx.prepare(&format!(
         "{positions} SELECT e.id,e.segment_id,e.stream_seq,e.batch_end_stream_seq,e.kind,e.payload_json,
            e.subagent_key IS NULL AND e.codec=0 AND NOT ({})
@@ -275,12 +279,13 @@ fn before(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<Vec<Row>> {
            e.is_state_block,coalesce(p.provider||coalesce(' '||p.model,''),json_extract(e.payload_json,'$.producer.model'),'another tool'),e.occurred_at,e.codec
          FROM agent_events e JOIN agents a ON a.id=e.agent_id LEFT JOIN physical_sessions p ON p.id=e.physical_session_id
          WHERE e.agent_id=?1 AND e.seq>{reset}
-           AND e.seq<(SELECT min(seq) FROM timeline_events WHERE physical_session_id=?2)
+           AND e.seq<(SELECT min(seq) FROM timeline_events WHERE physical_session_id=?2) AND {}
          ORDER BY e.segment_id,e.stream_seq",
         dispatch::UNCONFIRMED_INPUT,
-        super::diary::SETTLED
+        super::diary::SETTLED,
+        scope::held("e.physical_session_id", "?3")
     ))?;
-    let mut rows = query.query((agent, turn))?;
+    let mut rows = query.query((agent, turn, within))?;
     let mut all = Vec::new();
     while let Some(r) = rows.next()? {
         let kind: String = r.get(4)?;

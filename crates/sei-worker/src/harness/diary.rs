@@ -232,7 +232,7 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
             Tool {
                 name: "sei_board",
                 description: "The projects you may suggest work in, and the Tasks you are in \
-                    charge of: their state, why one waits, and what its last run reported. \
+                    charge of there; `this_turn` says if others are left out: their state, why one waits, and what its last run reported. \
                     `checked` is the check that Sei ran itself on what that run left, so it need \
                     not be run again. \
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
@@ -311,6 +311,19 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                 ),
             },
             Tool {
+                name: "sei_go_to_project",
+                description: "Only in a turn about all projects of a Goal that you lead: go on with one of \
+                    them after this turn, to suggest what is to be done there. Nothing that you read or said \
+                    here comes along, because whoever works there does not see the other projects.",
+                schema: schema(
+                    json!({
+                        "goal": text("The Goal's ID"),
+                        "project": text("The project's ID, its exact name, or its Git URL"),
+                    }),
+                    &["goal", "project"],
+                ),
+            },
+            Tool {
                 name: "sei_add_to_task",
                 description: "Add to a Task that you lead what the user has just said about it. Only \
                     for something that they said in this turn. It counts from the next run of the \
@@ -377,7 +390,11 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                         "note": text("One fact or wish that can be understood by itself, up to \
                             1000 bytes"),
                         "project": text("If it is only for one project: its ID, exact name or Git \
-                            URL. Needed if you read the work of that project in this turn"),
+                            URL. Needed if you read the work of that project in this turn. In a turn \
+                            about one project it is for that anyway"),
+                        "for_all": { "type": "boolean", "description": "It is a general way to work that holds in \
+                            all of your projects, and says nothing of the one that it is from. The user is \
+                            shown your text and decides" },
                         "replaces": text("The `name` of an own note that this corrects"),
                     }),
                     &["note"],

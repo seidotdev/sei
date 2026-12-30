@@ -1488,8 +1488,8 @@ impl<'a> TurnHost<'a> {
                         let derived = self.derived.ok_or_else(|| invalid("no such tool"))?;
                         let project = match &self.bot {
                             Some(_) => {
-                                let bot = self.session.session_id;
-                                Some(crate::bots::project_of(self.store, bot, asked).await?)
+                                let who = (self.session.session_id, turn);
+                                Some(crate::bots::project_of(self.store, who, asked).await?)
                             }
                             None => None,
                         };

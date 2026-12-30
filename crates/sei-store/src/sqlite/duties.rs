@@ -10,7 +10,7 @@ use super::{
     project::{NOW, new_id},
     queue,
     runs::{self, Check},
-    session,
+    scope, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -319,12 +319,10 @@ fn beside(tx: &Transaction<'_>, busy: &[AgentId], accounts: &Accounts) -> Result
             Err(StoreError::Conflict) => continue,
             choice => choice?,
         };
-        let duties: Vec<String> = tx
-            .prepare(&format!(
-                "SELECT d.id FROM coordination_duties d WHERE {due} AND d.lead_agent_id=? ORDER BY d.next_delivery_at,d.id LIMIT {TOGETHER}"
-            ))?
-            .query_map([&lead], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        // The others are looked at next.
+        let Some((within, duties)) = apart(tx, &lead, &due, TOGETHER)?.into_iter().next() else {
+            continue;
+        };
         if !matches!(choice.provider.as_str(), "codex" | "claude") {
             // It cannot be asked without its tools.
             for duty in &duties {
@@ -355,9 +353,40 @@ fn beside(tx: &Transaction<'_>, busy: &[AgentId], accounts: &Accounts) -> Result
             )?,
             lead: lead.parse().map_err(|_| StoreError::Reconcile)?,
             at,
+            within: scope::read(within.as_deref())?,
         });
     }
     Ok(looks)
+}
+
+/// What is `due` for `lead`, by what it may know of together, and the longest due first. What it may not
+/// know of now is not there: it keeps its deadline, and a person is asked after that.
+fn apart(
+    tx: &Transaction<'_>,
+    lead: &str,
+    due: &str,
+    most: usize,
+) -> Result<Vec<(Option<String>, Vec<String>)>> {
+    let rows: Vec<(String, String)> = tx
+        .prepare(&format!(
+            "SELECT d.id,d.work_item_id FROM coordination_duties d WHERE {due} AND d.lead_agent_id=? ORDER BY d.next_delivery_at,d.id"
+        ))?
+        .query_map([lead], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut all: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for (duty, item) in rows {
+        let within = match scope::to_wake(tx, lead, &item)? {
+            None => None,
+            Some(None) => continue,
+            Some(within) => within,
+        };
+        match all.iter_mut().find(|(of, _)| *of == within) {
+            Some((_, duties)) if duties.len() < most => duties.push(duty),
+            Some(_) => {}
+            None => all.push((within, vec![duty])),
+        }
+    }
+    Ok(all)
 }
 
 /// The lead's own conversation looks at it now.
@@ -420,36 +449,37 @@ fn beside_over(tx: &Transaction<'_>, look: &Beside, end: &BesideEnd) -> Result<(
 fn wake_leads(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
     wait::due(tx)?;
     shown(tx, None)?;
+    let due = format!(
+        "d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} AND NOT {}",
+        *LIGHT
+    );
     let leads: Vec<String> = tx
         .prepare(&format!(
-            "SELECT DISTINCT d.lead_agent_id FROM coordination_duties d WHERE d.status='awaiting_fulfillment'
-             AND d.admitted_ref IS NULL AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} AND NOT {} LIMIT 64",
-            *LIGHT
+            "SELECT DISTINCT d.lead_agent_id FROM coordination_duties d WHERE {due} LIMIT 64"
         ))?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut woken = Vec::new();
     for lead in leads {
-        // One that cannot take it now keeps its deadline, and a person is asked after that.
-        if let Some(item) = queue::wake(tx, &lead)? {
-            woken.extend(tell(tx, &lead, &item)?);
+        for (within, duties) in apart(tx, &lead, &due, 16)? {
+            // One that cannot take it now keeps its deadline, and a person is asked after that.
+            if let Some(item) = queue::wake(tx, &lead, within.as_deref())? {
+                woken.extend(tell(tx, &item, &duties)?);
+            }
         }
     }
     Ok(woken)
 }
 
-/// Everything that is due for `lead` goes with the one input `item`.
-fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
+/// These go with the one input `item`.
+fn tell(tx: &Transaction<'_>, item: &str, duties: &[String]) -> Result<Vec<DutyWake>> {
     type Row = (String, String, String, String, Option<String>);
     let rows: Vec<Row> = tx
         .prepare(&format!(
-            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
-               SELECT d.id FROM coordination_duties d WHERE d.lead_agent_id=?1 AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL
-                 AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} AND NOT {} ORDER BY d.next_delivery_at LIMIT 16)
-             RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key",
-            *LIGHT
+            "UPDATE coordination_duties SET admitted_ref=?1,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,deliveries=deliveries+1,next_delivery_at={AFTER}
+             WHERE id IN (SELECT value FROM json_each(?2)) RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key"
         ))?
-        .query_map((lead, item), |r| {
+        .query_map((item, serde_json::to_string(duties)?), |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -679,7 +709,15 @@ const TOLD_EACH: usize = 1500;
 /// What the lead's running turn was woken for.
 fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
     let lead = bots::speaking(tx, turn)?;
-    told_of(tx, OF_TURN, (&lead, turn))
+    let within = scope::of_turn(tx, turn)?;
+    let mut its = Vec::new();
+    for one in told_of(tx, OF_TURN, (&lead, turn))? {
+        // Its Goal can have got another project since. The Bot is woken for it again, with that.
+        if scope::shows(tx, within.as_deref(), &one.work_item_id)? {
+            its.push(one);
+        }
+    }
+    Ok(its)
 }
 
 fn told_of(tx: &Transaction<'_>, which: &str, of: (&str, &str)) -> Result<Vec<Woken>> {

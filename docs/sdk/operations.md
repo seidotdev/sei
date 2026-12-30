@@ -17,14 +17,14 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 
 | Operation | In the answer |
 |---|---|
-| `project.list` | A list of `project_id`, `path` |
+| `project.list` | A list of `project_id`, `name`, `path` |
 | `project.register` | `project_id`, `root_path` |
 | `workspace.create` | `workspace` with `workspace_id`, `root_path`, `branch` |
 | `workspace.list_files` | `entries`, each with `name`, `kind` (`file`, `folder`, `link` or `other`) and `byte_length`, and in `more` how many of them are not in it |
 | `workspace.previews` | `previews`, each with `service`, `url`, `port`, `auto_open` |
 | `session.list` | A list of `session_id`, `title`, `status`, `project_id`, `provider`. It has no Bots |
 | `session.exec`, `session.resume`, `work_item.run_again` | `session` with `session_id`, and once the turn is over `outcome` with `message` and `changed_files` |
-| `agent.send` | `queue_item_id`, `status` |
+| `agent.send` | `queue_item_id`, `status`. For a specialist also `projects`: the IDs of those that the message is about |
 | `agent.queue_list` | `items`, each with `queue_item_id`, `status`, `content`, `outcome`. `needs_review` marks one whose end nobody knows, and `reason` says why |
 | `agent.ask` | `answer`, in the `result` of the run |
 | `bot.list` | A list of `id`, `slug`, `title`, `projects`, and `paused_at` if it is paused |
@@ -51,7 +51,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
-| `project.list` | query | `workspace.read` |  | The projects, each with `project_id` and `path` |
+| `project.list` | query | `workspace.read` |  | The projects, each with `project_id`, `name` and `path` |
 | `project.register` | command | `workspace.manage` * | `path` | Add the folder `path` on the machine of the Space. Gives the `project_id` |
 | `project.remove` | command | `workspace.manage` * | `project_id` | Take a project off the list. Its files and history stay |
 | `project.restore` | command | `workspace.manage` * | `project_id` | Put it back |
@@ -171,14 +171,14 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `session.recent` | query | `automation.manage` * | `cwd` | The last Session in a folder. Only for a program on the machine of the Space |
 | `session.exec` | command | `automation.manage` * | `project_id` or `workspace_id`, `prompt`, `harness?`, `model?`, `attach?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Start a Session |
 | `session.resume` | command | `automation.manage` * | `target`, `prompt`, `harness?`, `model?`, `attach?`, `rebuild?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Go on with a Session that is not at work. `rebuild` starts the conversation of the CLI anew from the history |
-| `agent.send` | command | `workspace.write` * | `target`, `content`, `attach?`, `shown?`, `urgency?`, `turn?`, `pass_env?` | Put a message in the queue. `shown` goes with a message to a Bot: the list that the user was looking at, in its order, each entry with its `id` and the `version` that they saw, so that "the second one" means that list. `urgency` is `queued`, or `steer` for guidance to the `turn` under way. `attach` lists `{"upload": …}`, or `{"event": …, "n": …}` for a file that went with an earlier message |
+| `agent.send` | command | `workspace.write` * | `target`, `content`, `about?`, `attach?`, `shown?`, `urgency?`, `turn?`, `pass_env?` | Put a message in the queue. `about` goes with a message to a specialist: `{"project": …}`, `{"goal": …}` or `"nothing"`. `shown` goes with a message to a Bot: the list that the user was looking at, in its order, each entry with its `id` and the `version` that they saw, so that "the second one" means that list. `urgency` is `queued`, or `steer` for guidance to the `turn` under way. `attach` lists `{"upload": …}`, or `{"event": …, "n": …}` for a file that went with an earlier message |
 | `agent.queue_list` | query | `workspace.read` | `target`, `queue_item_id?`, `wait?` | What waits, and what became of a message. With `wait`, the answer comes when that message is over |
 | `agent.queue_move` | command | `workspace.write` * | `queue_item_id`, `first` or `before` | Move a message to the front, or before another one |
 | `agent.queue_recall` | command | `workspace.write` | `queue_item_id` | Take a message back that was not sent yet |
 | `agent.queue_resume` | command | `workspace.write` * | `target`, `reviewed?`, `discard?` | Send on after a stop. `reviewed` names the message whose end nobody knows and that you looked at; `discard` drops all that waits |
 | `agent.steer` | command | `workspace.write` * | `queue_item_id`, `turn?` | Make a waiting message guidance for the turn under way |
 | `session.stop` | command | `workspace.write` | `session_id`, `expected_turn_id?` | Stop the turn and what it left in the background. Takes a full ID. With `expected_turn_id`, a turn that is over is refused with `CONFLICT` and `current_turn_id` in the details, and nothing is stopped or paused. A stop button sends the turn it was shown for. An older Space ignores `expected_turn_id` and stops whatever runs, so send it only when `server_capabilities` in the answer to `session.hello` lists `session.stop.expected_turn_id` |
-| `agent.ask` | observe | `workspace.write` * | `target`, `mode`, `question`, `earlier?`, `harness?`, `model?` | Ask in private. `mode` is `ephemeral` for a Bot, or `btw` beside any Session. Nothing is kept. `earlier` lists pairs of a question and its answer |
+| `agent.ask` | observe | `workspace.write` * | `target`, `mode`, `question`, `about?`, `earlier?`, `harness?`, `model?` | Ask in private. `about` is as in `agent.send`. `mode` is `ephemeral` for a Bot, or `btw` beside any Session. Nothing is kept. `earlier` lists pairs of a question and its answer |
 | `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?`, `now?` | Go on with another coding CLI from the next turn on. With `now`, stop the turn that runs, and have its Task go on at once. For a Bot, use `bot.change` with `choose` |
 | `agent.fork` | command | `workspace.write` | `target`, `at_seq`, `code?` | A new Session with the history up to there, and with the files as they were if `code` |
 | `agent.rewind` | command | `workspace.write` | `target`, `at_seq?`, `preview?`, `mode?`, `undo?`, `path_version?`, `last_seq?` | Take a conversation back. `mode` is `chat`, `code` or `both`. Ask with `preview` first, and send its `path_version` and `last_seq` with the real one |

@@ -1,11 +1,11 @@
 //! Inputs that wait for a Session. The store decides what may be sent and records it; this
 //! starts the turn, one at a time, whenever a Session comes free.
 use super::*;
-use sei_store::QueueStore;
+use sei_store::{QueueStore, ScopeStore};
 use sei_types::{
     id::{PhysicalSessionId, QueueItemId},
-    schema::{QueueItemStatus, QueueItemUrgency},
-    store::{InputOrigin, QueueEntry, QueueInput, SteerState},
+    schema::{BotRole, QueueItemStatus, QueueItemUrgency},
+    store::{About, BotView, InputOrigin, QueueEntry, QueueInput, SteerState},
 };
 
 /// Send the Session's next waiting input in the background, if there is one and it may go now.
@@ -114,7 +114,41 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
 async fn ready(shared: &Shared, session: AgentId, entry: &QueueEntry) -> Result<Ready, SeiError> {
     let summary = listener(&shared.store, &session.to_string()).await?;
     let params = json!({ "pass_env": entry.pass_env, "background": true });
+    if summary.bot.is_some() {
+        let within = Some(entry.projects.clone());
+        return bots::ready(shared, summary, entry.choice.clone(), &params, within).await;
+    }
     continuation(shared, summary, entry.choice.clone(), &params).await
+}
+
+/// What a person says that a message to a Bot is about, or else what its words name.
+pub(super) async fn about(
+    shared: &Shared,
+    bot: &BotView,
+    given: &Value,
+    words: &str,
+) -> Result<About, SeiError> {
+    let one = || {
+        error(
+            ErrorCode::InvalidParams,
+            "about is one `project`, one `goal`, or \"nothing\"",
+        )
+    };
+    Ok(match given {
+        Value::Null if bot.role == BotRole::Specialist => {
+            About::Named(crate::bots::named(words, &shared.store.projects().await?))
+        }
+        Value::Null => About::Same,
+        Value::String(nothing) if nothing == "nothing" => About::Nothing,
+        given => match (&given["project"], &given["goal"]) {
+            (name @ Value::String(_), Value::Null) => {
+                let mut its = crate::bots::by_name(&shared.store, &json!([name])).await?;
+                About::Project(its.pop().ok_or_else(one)?)
+            }
+            (Value::Null, Value::String(id)) => About::Goal(id.parse().map_err(|_| one())?),
+            _ => return Err(one()),
+        },
+    })
 }
 
 pub(super) async fn send(
@@ -152,6 +186,9 @@ pub(super) async fn send_with(
     let summary = listener(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
     let session = summary.session_id;
     let a_bot = summary.bot.is_some();
+    if !a_bot && !params["about"].is_null() {
+        return Err(invalid("only a message to a Bot says what it is about"));
+    }
     let harness = summary.provider.clone();
     let lease = match params["tools"].as_str() {
         None => None,
@@ -177,6 +214,14 @@ pub(super) async fn send_with(
         let tools = calls::offered(shared.caller, &params["offers"])?;
         in_panel.get_or_insert_with(|| json!({}))["tools"] = tools;
     }
+    let said = match a_bot {
+        // The words are of the panel.
+        true if in_panel.is_none() => {
+            let bot = bots::one(shared, &session.to_string()).await?;
+            about(shared, &bot, &params["about"], &stored).await?
+        }
+        _ => About::Same,
+    };
     let mut attach = attachments::asked(params)?;
     let panel = in_panel.map(|what| (("panel.json", sei_types::policy::IN_PANEL), what));
     let shown = shown::asked(&params["shown"], a_bot && !steer)?;
@@ -208,7 +253,7 @@ pub(super) async fn send_with(
         Some(_) => Some(shared.loans.items.lock().await),
         None => None,
     };
-    let entry = (shared.store.enqueue(&input).await).map_err(|e| match e.code {
+    let entry = (shared.store.enqueue_about(&input, &said).await).map_err(|e| match e.code {
         ErrorCode::Conflict if turn.is_some() => error(
             ErrorCode::Conflict,
             "that turn is over, so nothing was sent; it is not given to another turn",
@@ -228,7 +273,7 @@ pub(super) async fn send_with(
     let mut result = json!(entry);
     if steer && !now {
         result["next_turn"] = json!(if harness == "codex" {
-            "no turn is running, so it opens the next one"
+            "no turn is running that this could go to, so it opens the next one"
         } else {
             "this harness takes no input during a turn, so it opens the next one; the running \
              turn goes on"

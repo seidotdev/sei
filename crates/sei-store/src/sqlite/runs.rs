@@ -733,7 +733,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
                 };
                 branch::restart(tx, agent, Some(&first), task.reset_seq, reason)?;
             }
-            let opened = session::reopen(tx, agent, req.choice.as_ref(), None)?;
+            let opened = session::reopen(tx, agent, req.choice.as_ref(), None, None)?;
             if let Some(choice) = &req.choice {
                 tx.execute(
                     "UPDATE agents SET model_config_json=? WHERE id=?",

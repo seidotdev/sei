@@ -71,7 +71,7 @@ pub(super) fn record(
           AND length(CAST(q.content AS BLOB))<=?7 AND q.channel=?6 AND q.provider_switch_json IS NULL
           AND (q.model_config_json IS NULL OR ((a.kind='session' OR p.status='delivering') AND json_extract(q.model_config_json,'$.provider')=p.provider
             AND (json_extract(q.model_config_json,'$.model') IS NULL OR json_extract(q.model_config_json,'$.model')=p.model)))
-          AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND coalesce(g.payload_json->'$.conflict',g.payload_json->'$.stuck',g.payload_json->'$.look',g.payload_json->'$.plan') IS NULL AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
+          AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND coalesce(g.payload_json->'$.conflict',g.payload_json->'$.stuck',g.payload_json->'$.look',g.payload_json->'$.plan',g.payload_json->'$.duty_id') IS NULL AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
           AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
           AND q.urgency='queued' AND NOT EXISTS (
               SELECT 1 FROM agent_queue_items prior WHERE prior.agent_id=q.agent_id AND prior.status='pending'
@@ -161,7 +161,7 @@ pub(super) fn require_current_task(
         let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items w JOIN runs r ON r.task_id=w.id
             JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no
             WHERE NOT EXISTS (SELECT 1 FROM work_items goal WHERE goal.id=w.goal_id AND goal.estop_at IS NOT NULL)
-              AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.work_item_id=w.goal_id AND g.status='pending')
+              AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.work_item_id=w.goal_id AND g.status='pending' AND g.payload_json->>'$.duty_id' IS NULL)
               AND w.held_by_member_id IS NULL AND w.blocked_by IS NULL AND w.plan_status='ready'
               AND w.id=?1 AND w.active_agent_id=?2 AND w.bound_agent_id=?2 AND w.lifecycle='open' AND r.agent_id=?2
               AND r.id=?3 AND r.generation=?4 AND ra.generation=r.generation AND r.attempt_no=?5 AND ra.physical_session_id=?6

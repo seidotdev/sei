@@ -85,7 +85,8 @@ async fn asked(shared: &Arc<Shared>, look: &Beside) -> Result<Vec<String>, SeiEr
     let none = || error(ErrorCode::Conflict, "the Bot has no harness");
     let choice = bot.choice.clone().ok_or_else(none)?;
     prepare(shared, None, &choice.provider, false, &Value::Null).await?;
-    let (board, shown) = crate::bots::beside(&shared.store, &bot, look.duties.clone()).await?;
+    let (board, shown) =
+        crate::bots::beside(&shared.store, &bot, look.duties.clone(), &look.within).await?;
     let mut lines = String::new();
     for one in board["waiting"].as_array().into_iter().flatten() {
         lines.push_str(&checks::closed(one));
@@ -96,12 +97,13 @@ async fn asked(shared: &Arc<Shared>, look: &Beside) -> Result<Vec<String>, SeiEr
         work.push_str(&checks::closed(one));
         work.push('\n');
     }
-    let talk = aside::record(&shared.store, look.lead, TALK).await?;
+    let talk = aside::record(&shared.store, look.lead, TALK, &look.within).await?;
     let prompt = format!(
         "<waiting>\n{lines}</waiting>\n\n<board>\n{work}</board>\n\n<talk>\n{}\n</talk>",
         checks::closed(&json!(talk))
     );
-    let (instructions, _) = memory::instructions(shared, &bot, bots::role(&bot)).await?;
+    let within = look.within.clone();
+    let (instructions, _) = memory::instructions(shared, &bot, bots::role(&bot), within).await?;
     let (cwd, limits) = aside::room(shared)?;
     let of = look
         .duties

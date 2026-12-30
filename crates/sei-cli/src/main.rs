@@ -1715,7 +1715,8 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             json,
         } => {
             if btw {
-                return aside::ask(home, &target, "btw", content, (harness, model)).await;
+                return aside::ask(home, &target, "btw", content, (harness, model), Value::Null)
+                    .await;
             }
             let params = json!({ "target": target, "content": content, "pass_env": pass_env,
                 "urgency": urgency, "turn": turn, "cwd": here().ok(),

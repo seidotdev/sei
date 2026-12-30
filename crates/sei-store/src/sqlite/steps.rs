@@ -329,7 +329,7 @@ fn open(tx: &Transaction<'_>, session: AgentId) -> Result<(DelegatedSession, Str
     if let Some(turn) = step.state.turn {
         return Ok((turn, step.state.prompt));
     }
-    let mut turn = session::reopen(tx, session, None, None)?;
+    let mut turn = session::reopen(tx, session, None, None, None)?;
     let physical = turn.physical_session_id;
     if let Some(told) = handed::tell(tx, &step.run)? {
         step.state.prompt.push_str("\n\n");

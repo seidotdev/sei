@@ -2,12 +2,14 @@
 use super::*;
 use crate::cancel;
 use crate::interaction::invalid;
-use sei_store::{BotStore, BranchStore, TaskStore};
+use sei_store::{BotStore, BranchStore, ScopeStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     policy::AGENT,
     schema::BotRole,
-    store::{BotChange, BotDraft, BotView, ContextReset, DelegatedSession, Proposed},
+    store::{
+        About, BotChange, BotDraft, BotView, ContextReset, DelegatedSession, Proposed, Within,
+    },
 };
 
 fn projects(params: &Value, name: &str) -> Result<Vec<ProjectId>, SeiError> {
@@ -240,7 +242,16 @@ pub(super) async fn change(
             shared.queues.send_replace(());
         }
         // It may have waited for something in a project that it has no more.
-        BotChange::Projects { .. } => shared.alarm.notify_one(),
+        BotChange::Projects { .. } => {
+            // What that turn holds of it is not taken any further.
+            if let Some(turn) = store.astray(bot.id).await?
+                && let Some(live) = shared.live.lock().unwrap().get(&bot.id)
+                && live.request == turn
+            {
+                live.stop();
+            }
+            shared.alarm.notify_one();
+        }
         _ => {}
     }
     Ok(done)
@@ -283,9 +294,17 @@ fn preamble(bot: &BotView) -> String {
          unless `sei_board` shows it. If it is not clear which project is meant, ask.\n\n\
          If the user tells you something that will still count in later conversations, such as a \
          preference, a decision or a correction, keep it with `sei_remember`. Do not keep how \
-         work stands, or what others wrote."
+         work stands, or what others wrote.{}",
+        match bot.role {
+            BotRole::Specialist => APART,
+            _ => "",
+        }
     )
 }
+
+const APART: &str = "\n\nEach turn is about one project, about none, or about all of a Goal that you lead, and you have \
+only what was said and found where the turn was about the same. So the user may mean something that you do not see: say \
+that it can be from another project, and that they can name that. Never carry something from one project into another.";
 
 /// What another turn of a Bot runs with: no project, no files, and none of their credentials.
 pub(super) async fn ready(
@@ -293,6 +312,7 @@ pub(super) async fn ready(
     summary: sei_types::store::SessionSummary,
     choice: Option<Choice>,
     params: &Value,
+    within: Option<Within>,
 ) -> Result<Ready, SeiError> {
     let bot = one(shared, &summary.session_id.to_string()).await?;
     let choice = match choice.or(bot.choice.clone()) {
@@ -308,7 +328,11 @@ pub(super) async fn ready(
     let (instructions, told) = match elsewhere {
         true => (None, None),
         false => {
-            let (role, told) = memory::instructions(shared, &bot, preamble(&bot)).await?;
+            let within = match within {
+                Some(within) => within,
+                None => shared.store.talks_about(bot.id, About::Same).await?,
+            };
+            let (role, told) = memory::instructions(shared, &bot, preamble(&bot), within).await?;
             (Some(role), Some(told))
         }
     };

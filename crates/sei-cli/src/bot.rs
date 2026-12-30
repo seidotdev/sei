@@ -3,6 +3,32 @@ use crate::{aside, attended, by_a_person, call, fail, line, new_key, next_line, 
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// What a message to a specialist is about. It never mixes up what it knows of two projects.
+#[derive(clap::Args)]
+pub struct About {
+    /// The one project that this is about, by its ID, name or Git URL. Without this and the next two it
+    /// is the one that you name in the message, or else what you last talked about.
+    #[arg(long)]
+    project: Option<String>,
+    /// All projects of this Goal together, if the Bot leads it and works in each of them.
+    #[arg(long, value_name = "GOAL", conflicts_with = "project")]
+    goal: Option<String>,
+    /// No project.
+    #[arg(long, conflicts_with_all = ["project", "goal"])]
+    no_project: bool,
+}
+
+impl About {
+    fn asked(self) -> Value {
+        match (self.project, self.goal, self.no_project) {
+            (Some(project), _, _) => json!({ "project": project }),
+            (_, Some(goal), _) => json!({ "goal": goal }),
+            (_, _, true) => json!("nothing"),
+            _ => Value::Null,
+        }
+    }
+}
+
 #[derive(clap::Subcommand)]
 pub enum Bot {
     /// Create a Bot. It has no files and no shell: it answers, and suggests Tasks.
@@ -57,6 +83,8 @@ pub enum Bot {
         /// elsewhere may want that with every message.
         #[arg(long, conflicts_with_all = ["ephemeral", "btw"])]
         with_panels: bool,
+        #[command(flatten)]
+        about: About,
     },
     /// Show the open panels of an agent elsewhere, or do something about one of them.
     Panels {
@@ -297,6 +325,7 @@ pub async fn ask(
         "ephemeral",
         Some(question),
         (None, None),
+        Value::Null,
     )
     .await
 }
@@ -356,17 +385,20 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             btw,
             attach,
             with_panels,
+            about,
         } => {
             let bot = find(home, &bot).await?;
+            let about = about.asked();
             let mode = match (ephemeral, btw) {
                 (true, _) => "ephemeral",
                 (_, true) => "btw",
                 _ => {
                     let message = message.unwrap_or_default();
-                    return send(home, &bot, message, &attach, with_panels).await;
+                    return send(home, &bot, message, &attach, with_panels, about).await;
                 }
             };
-            return aside::ask(home, text(&bot, "id"), mode, message, (None, None)).await;
+            let id = text(&bot, "id");
+            return aside::ask(home, id, mode, message, (None, None), about).await;
         }
         Bot::Panels {
             bot,
@@ -649,9 +681,10 @@ async fn send(
     message: String,
     attach: &[String],
     with_panels: bool,
+    about: Value,
 ) -> Done {
     let before = open_tasks(home, bot).await?;
-    let mut params = json!({ "target": bot["id"], "content": message, "interactive": attended(),
+    let mut params = json!({ "target": bot["id"], "content": message, "interactive": attended(), "about": about,
         "attach": crate::attach::hand_over(home, attach).await? });
     if with_panels {
         params["panels"] = json!(true);
@@ -659,6 +692,20 @@ async fn send(
     let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
     if sent["redacted"] == true {
         eprintln!("a secret was removed from this message; the Bot gets it without");
+    }
+    // With one project there is nothing to mix up.
+    if let Some(its) = sent["projects"].as_array()
+        && all(&bot["projects"]).nth(1).is_some()
+    {
+        let known = (call(home, "project.list", json!({}), None).await).map_err(fail)?;
+        let names: Vec<&str> = (known.as_array().into_iter().flatten())
+            .filter(|project| its.contains(&project["project_id"]))
+            .map(|project| text(project, "name"))
+            .collect();
+        match names.is_empty() {
+            true => eprintln!("about no project"),
+            false => eprintln!("about {}", line(&names.join(", "))),
+        }
     }
     let params =
         json!({ "target": bot["id"], "queue_item_id": sent["queue_item_id"], "wait": true });

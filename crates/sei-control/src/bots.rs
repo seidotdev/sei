@@ -3,7 +3,7 @@
 use crate::interaction::invalid;
 use sei_store::{
     BotStore, ChannelStore, DutyStore, FeedStore, FileStore, FlowStore, MemoryStore, ProjectStore,
-    TaskStore, sqlite::StorePool,
+    ScopeStore, TaskStore, sqlite::StorePool,
 };
 use sei_types::{
     error::SeiError,
@@ -11,7 +11,7 @@ use sei_types::{
     memory::Note,
     store::{
         BotView, ConflictSide, DelegatedSession, LookLater, Proposal, RegisteredProject,
-        SliceReader, Subject, Woken,
+        SliceReader, Subject, Within, Woken,
     },
 };
 use sei_worker::stream::Redactor;
@@ -31,6 +31,20 @@ const LOOK: usize = 24 * 1024;
 
 const FROM_OUTSIDE: &str = "(written by somebody outside, so only the user sees it)";
 
+/// What writes something into one project.
+const WRITES: [&str; 4] = [
+    "sei_propose_task",
+    "sei_add_to_task",
+    "sei_doubt_result",
+    "sei_look_later",
+];
+const NO_PROJECT: &str = "This turn is about no project, so nothing of your projects is shown here. If the user asks \
+how something stands there, say that they can name the project";
+const ONE_PROJECT: &str =
+    "This turn is about this one project. What you did in others is not shown";
+const TOGETHER: &str = "This turn is about all projects of a Goal that you lead. Whoever works in one of them does not \
+see the others, so nothing for one is written here: use sei_go_to_project, and you go on in that one alone";
+
 type Project = (RegisteredProject, String);
 
 /// Answer a tool that only a Bot has, for the turn that runs.
@@ -44,16 +58,46 @@ pub async fn answer(
     let id = session.session_id.to_string();
     let bot = store.bots(Some(&id)).await?.pop();
     let bot = bot.ok_or_else(|| invalid("no such tool"))?;
-    let projects = its_projects(store, &bot).await?;
+    let all = its_projects(store, &bot).await?;
+    let within = store
+        .within(session.physical_session_id, ids(asked))
+        .await?;
+    // Where it may write to: nothing of one project goes along into another.
+    let projects = match &within {
+        Some(of) if of.len() > 1 => Vec::new(),
+        Some(of) if of.len() == 1 => of_these(&all, &within),
+        _ => all.clone(),
+    };
+    if let (Some(tool), Some(of)) = (tool, &within)
+        && of.len() > 1
+        && WRITES.contains(&tool)
+        && asked.get("work").is_none_or(Value::is_null)
+    {
+        return Err(invalid(TOGETHER));
+    }
     match tool {
         Some("sei_board") => {
-            let mut board = board(store, &bot, &projects).await?;
-            let paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
+            let mut board = board(store, &bot, &of_these(&all, &within), &within).await?;
+            let held = |id: &ProjectId| within.as_ref().is_none_or(|of| of.contains(id));
+            let mut paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
+            paused.retain(|flow| held(&flow.project));
             board["paused_workflows"] = json!(paused);
             let turn = session.physical_session_id;
             let woken = store.woken_for(turn).await?;
-            board["channels"] = heard(store, &bot).await?;
-            let (board, shown) = pack(board, woken);
+            board["channels"] = heard(store, &bot, &within).await?;
+            let (mut board, shown) = pack(board, woken);
+            if let Some(of) = &within {
+                board["this_turn"] = json!(match of.as_slice() {
+                    [] => NO_PROJECT,
+                    [_] => ONE_PROJECT,
+                    _ => TOGETHER,
+                });
+                let others = all.iter().filter(|(p, _)| !held(&p.project_id)).take(20);
+                let others: Vec<Value> = others
+                    .map(|(p, name)| json!({ "id": p.project_id, "name": crate::daemon::one_line(name, 80) }))
+                    .collect();
+                board["other_projects"] = json!(others);
+            }
             store.looked(turn, shown).await?;
             // A report is the text of its project, which a note of the Bot could carry elsewhere.
             let tasks = board["tasks"].as_array().into_iter().flatten();
@@ -170,14 +214,30 @@ pub async fn answer(
             })
         }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
+        Some("sei_go_to_project") => {
+            let goal = asked["goal"].as_str().and_then(|id| id.parse().ok());
+            let goal = goal.ok_or_else(|| invalid("name the Goal by its ID"))?;
+            let project = one_of(&of_these(&all, &within), asked)?;
+            let turn = session.physical_session_id;
+            store.go_to_project(turn, goal, project).await?;
+            Ok(json!({ "state": "waits",
+                "note": "You go on there after this turn, without anything that you read or said here." }))
+        }
         Some("sei_remember") => {
-            let project = match asked["project"].as_str().map(str::trim) {
-                None | Some("") => None,
-                Some(_) => Some(one_of(&projects, asked)?),
-            };
             let text = redactor
                 .all(asked["note"].as_str().unwrap_or_default())
                 .text;
+            if asked["for_all"] == true && within.as_ref().is_some_and(|of| !of.is_empty()) {
+                store
+                    .wish_for_all(session.physical_session_id, &text)
+                    .await?;
+                return Ok(json!({ "state": "asked",
+                    "note": "The user sees exactly this text and decides. Until then you do not have it as a note." }));
+            }
+            let project = match asked["project"].as_str().map(str::trim) {
+                None | Some("") => None,
+                Some(_) => Some(one_of(&all, asked)?),
+            };
             let replaces = asked["replaces"].as_str().map(str::trim);
             let replaces = replaces.filter(|name| !name.is_empty()).map(str::to_owned);
             let turn = session.physical_session_id;
@@ -185,7 +245,7 @@ pub async fn answer(
         }
         Some("sei_recall") => {
             let topic = asked["topic"].as_str().unwrap_or_default().trim();
-            let memory = store.memory_for(bot.id).await?;
+            let memory = store.memory_for(bot.id, within).await?;
             let found = memory.notes.iter();
             let found = found.filter(|note| note.topic.as_deref() == Some(topic));
             let found: Vec<Value> = found.map(note).collect();
@@ -216,8 +276,13 @@ pub async fn answer(
 
 /// What a Bot can wait for from outside: its channels, and of the last events there where they were
 /// and of which kind. What somebody wrote is no part of it.
-async fn heard(store: &StorePool, bot: &BotView) -> Result<Value, SeiError> {
+async fn heard(store: &StorePool, bot: &BotView, within: &Within) -> Result<Value, SeiError> {
     let all = store.heard_by(bot.id, 5).await?.into_iter();
+    let all = all.filter(|(channel, _)| {
+        within
+            .as_ref()
+            .is_none_or(|of| channel.project_id.is_some_and(|id| of.contains(&id)))
+    });
     let all = all.map(|(channel, last)| {
         let last = last.iter();
         let last = last
@@ -424,6 +489,26 @@ pub fn not_yours() -> SeiError {
     )
 }
 
+/// What of a request can be the ID of something. The project is looked at where it is used, because
+/// it can also be named in other ways.
+fn ids(asked: &Value) -> Vec<String> {
+    match asked {
+        Value::String(text) if text.len() <= 200 => vec![text.trim().to_owned()],
+        Value::Array(all) => all.iter().flat_map(ids).collect(),
+        Value::Object(all) => (all.iter())
+            .filter(|(name, _)| *name != "project")
+            .flat_map(|(_, one)| ids(one))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn of_these(all: &[Project], within: &Within) -> Vec<Project> {
+    let held = |id| within.as_ref().is_none_or(|of| of.contains(&id));
+    let its = all.iter().filter(|(p, _)| held(p.project_id));
+    its.cloned().collect()
+}
+
 async fn its_projects(store: &StorePool, bot: &BotView) -> Result<Vec<Project>, SeiError> {
     let mut projects = store.projects().await?;
     projects.retain(|(p, _)| bot.projects.contains(&p.project_id));
@@ -436,8 +521,9 @@ pub(crate) async fn beside(
     store: &StorePool,
     bot: &BotView,
     woken: Vec<Woken>,
+    within: &Within,
 ) -> Result<(Value, Vec<String>), SeiError> {
-    let mut board = board(store, bot, &[]).await?;
+    let mut board = board(store, bot, &[], within).await?;
     let all = board["tasks"].as_array_mut().expect("it was made as one");
     let of: Vec<String> = woken.iter().map(|one| one.work_item_id.clone()).collect();
     let mut goals: Vec<String> = (all.iter())
@@ -466,14 +552,29 @@ pub(crate) async fn beside(
 }
 
 /// The board, for somebody who only looks.
-pub async fn overview(store: &StorePool, bot: &BotView) -> Result<Value, SeiError> {
-    board(store, bot, &its_projects(store, bot).await?).await
+pub async fn overview(
+    store: &StorePool,
+    bot: &BotView,
+    within: &Within,
+) -> Result<Value, SeiError> {
+    let all = its_projects(store, bot).await?;
+    board(store, bot, &of_these(&all, within), within).await
 }
 
-async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result<Value, SeiError> {
+async fn board(
+    store: &StorePool,
+    bot: &BotView,
+    projects: &[Project],
+    within: &Within,
+) -> Result<Value, SeiError> {
     let mut reports = store.reports(bot.id).await?;
     let mut tasks = store.work_items(None).await?;
     tasks.retain(|task| task.bot_id == Some(bot.id));
+    if within.is_some() {
+        let all = tasks.iter().map(|task| task.id.clone()).collect();
+        let its = store.work_within(within.clone(), all).await?;
+        tasks.retain(|task| its.contains(&task.id));
+    }
     let more = tasks.len() > MOST_TASKS;
     let tasks = tasks.into_iter().take(MOST_TASKS).map(|task| {
         let last = task.runs.first();
@@ -511,7 +612,8 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
         "projects": projects.iter().map(|(p, title)| json!({ "id": p.project_id, "name": title,
             "source": p.canonical_key })).collect::<Vec<_>>(),
         "tasks": tasks.collect::<Vec<_>>(), "more": more,
-        "starts_alone_on": bot.dispatch.iter().filter(|grant| grant.revoked_reason.is_none())
+        "starts_alone_on": bot.dispatch.iter().filter(|grant| grant.revoked_reason.is_none()
+                && within.as_ref().is_none_or(|of| of.contains(&grant.project_id)))
             .map(|grant| json!({ "project": grant.project_id,
                 "on": grant.on.iter().map(|route| &route.choice).collect::<Vec<_>>() }))
             .collect::<Vec<_>>(),
@@ -659,12 +761,13 @@ async fn propose(
 /// The one project of its own that a Bot names.
 pub async fn project_of(
     store: &StorePool,
-    bot: AgentId,
+    (bot, turn): (AgentId, PhysicalSessionId),
     asked: &Value,
 ) -> Result<ProjectId, SeiError> {
     let bot = store.bots(Some(&bot.to_string())).await?.pop();
     let bot = bot.ok_or_else(|| invalid("no such tool"))?;
-    one_of(&its_projects(store, &bot).await?, asked)
+    let within = store.within(turn, ids(asked)).await?;
+    one_of(&of_these(&its_projects(store, &bot).await?, &within), asked)
 }
 
 fn one_of(projects: &[Project], asked: &Value) -> Result<ProjectId, SeiError> {
@@ -672,7 +775,7 @@ fn one_of(projects: &[Project], asked: &Value) -> Result<ProjectId, SeiError> {
     match exactly(wanted, projects).as_slice() {
         [one] => Ok(*one),
         [] => Err(invalid(
-            "no project of yours has that ID, name or URL; `sei_board` lists them",
+            "no project of yours that this turn is about has that ID, name or URL; `sei_board` lists them",
         )),
         _ => Err(invalid("several projects have that name; give its ID")),
     }

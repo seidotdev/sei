@@ -4,7 +4,7 @@ use super::{
     Result, StoreError, StorePool, attachments, authorization, calls, dispatch, group_commit,
     handoff,
     project::{NOW, new_id},
-    session,
+    scope, session,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -15,9 +15,9 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, DiaryChannel, QueueItemStatus, QueueItemUrgency, TrustRole},
     store::{
-        ClientCall, DelegatedSession, DispatchRequest, DispatchTarget, HostOperation, InputOrigin,
-        NewEvent, OperationKind, QueueEntry, QueueInput, QueueStore, Steer, SteerState,
-        StorageWrite, StoreCaller, StoreResult, TurnProgress,
+        About, ClientCall, DelegatedSession, DispatchRequest, DispatchTarget, HostOperation,
+        InputOrigin, NewEvent, OperationKind, QueueEntry, QueueInput, QueueStore, Steer,
+        SteerState, StorageWrite, StoreCaller, StoreResult, TurnProgress,
     },
     transcript::Sourced,
 };
@@ -26,7 +26,11 @@ use std::num::NonZeroU64;
 
 const METHOD: &str = "agent.send";
 
-fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
+pub(super) fn enqueue(
+    tx: &Transaction<'_>,
+    input: &QueueInput,
+    about: &About,
+) -> Result<QueueEntry> {
     let sender = authorization::input_origin(tx, input.session_id, input.origin)?;
     // Local callers share the receipts of the other local methods.
     let caller = match input.origin {
@@ -55,6 +59,14 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
         }
         request["attach"] = json!(input.attach);
     }
+    match about {
+        // The words are in it already.
+        About::Same | About::Named(_) => {}
+        About::Nothing => request["about"] = json!("nothing"),
+        About::Project(id) => request["about"] = json!(id),
+        About::Goal(id) => request["about"] = json!(id),
+        About::Turn(id) => request["about"] = json!(id),
+    }
     let digest = canonical_content_sha256(&request)?;
     if let Some(json) =
         session::prior_receipt(tx, &caller, &input.idempotency_key, METHOD, &digest)?
@@ -70,8 +82,14 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     if (input.turn).is_some_and(|turn| running != Some(turn.to_string())) {
         return Err(StoreError::Fenced);
     }
-    // Guidance goes to the running turn, whatever waits behind that.
-    let steer = input.steer && running.is_some();
+    // Guidance goes to the running turn, whatever waits behind that. That turn never gets to know of
+    // another project.
+    let now = match running.as_deref().filter(|_| input.steer) {
+        Some(turn) => scope::of_turn(tx, turn)?,
+        None => None,
+    };
+    let within = scope::asked(tx, &agent, about, now.as_deref())?;
+    let steer = input.steer && running.is_some() && now == within;
     let held = !steer && (blocked(tx, input.session_id)? || exists(tx, &agent, "status='paused'")?);
     // What a person says goes before what Sei has to say. That keeps its own order: two inputs in
     // one place would each wait for the other.
@@ -96,15 +114,15 @@ fn enqueue(tx: &Transaction<'_>, input: &QueueInput) -> Result<QueueEntry> {
     tx.execute(
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
-               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,attachments_json,created_at,updated_at)
+               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,attachments_json,scope_json,created_at,updated_at)
              VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2 AND NOT (origin_host=1 AND status='pending')),
-               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,?12,{NOW},{NOW})"
+               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,?12,?13,{NOW},{NOW})"
         ),
         (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
          if held { "paused" } else { "pending" }, if steer { "steer" } else { "queued" },
          // Fixed now: a later switch is for later inputs.
          serde_json::to_string(&handoff::choice(tx, &agent)?)?,
-         input.attended && uid.is_some(), attachments::stored(&files)?),
+         input.attended && uid.is_some(), attachments::stored(&files)?, within),
     )?;
     // Only the ID: a copy of the text would outlive a purge.
     session::receipt(
@@ -144,7 +162,9 @@ fn enqueue_answers(
         None => one.status == QueueItemStatus::Pending,
     });
     match with {
-        None if turn.is_none() => Ok(Some(enqueue(tx, input)?.queue_item_id)),
+        None if turn.is_none() => Ok(Some(
+            enqueue(tx, input, &About::Turn(first.turn))?.queue_item_id,
+        )),
         with => Ok(with.map(|one| one.queue_item_id)),
     }
 }
@@ -233,8 +253,12 @@ fn due_wake(db: &rusqlite::Connection, agent: &str) -> Result<Option<String>> {
 }
 
 /// Queue what wakes `lead`, or find what waits there already. Not when its queue is held, or it
-/// could not take it.
-pub(super) fn wake(tx: &Transaction<'_>, lead: &str) -> Result<Option<String>> {
+/// could not take it. A turn of a specialist is only about `within`.
+pub(super) fn wake(
+    tx: &Transaction<'_>,
+    lead: &str,
+    within: Option<&str>,
+) -> Result<Option<String>> {
     let agent: AgentId = lead.parse().map_err(|_| StoreError::Reconcile)?;
     // A Bot that nobody chose a harness for runs on nothing.
     let choice = match check_open(tx, lead).and_then(|()| handoff::choice(tx, lead)) {
@@ -245,8 +269,8 @@ pub(super) fn wake(tx: &Transaction<'_>, lead: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let waits = tx
-        .prepare_cached("SELECT id FROM agent_queue_items WHERE agent_id=? AND origin_host=1 AND status='pending'")?
-        .query_row([lead], |r| r.get(0))
+        .prepare_cached("SELECT id FROM agent_queue_items WHERE agent_id=? AND origin_host=1 AND status='pending' AND sender_ref IS NULL AND scope_json IS ?")?
+        .query_row((lead, within), |r| r.get(0))
         .optional()?;
     if waits.is_some() {
         return Ok(waits);
@@ -254,10 +278,10 @@ pub(super) fn wake(tx: &Transaction<'_>, lead: &str) -> Result<Option<String>> {
     let id = new_id::<QueueItemId>("que_").to_string();
     tx.execute(
         &format!(
-            "INSERT INTO agent_queue_items(id,agent_id,position,channel,origin_host,content,status,urgency,model_config_json,created_at,updated_at)
-             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),'cli',1,?3,'pending','queued',?4,{NOW},{NOW})"
+            "INSERT INTO agent_queue_items(id,agent_id,position,channel,origin_host,content,status,urgency,model_config_json,scope_json,created_at,updated_at)
+             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),'cli',1,?3,'pending','queued',?4,?5,{NOW},{NOW})"
         ),
-        (&id, lead, WAKE, serde_json::to_string(&choice)?),
+        (&id, lead, WAKE, serde_json::to_string(&choice)?, within),
     )?;
     Ok(Some(id))
 }
@@ -367,6 +391,7 @@ fn steer(
             "UPDATE agent_queue_items SET urgency='steer',updated_at={NOW},
                target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2)
              WHERE id=?1 AND status='pending' AND urgency='queued' AND input_event_id IS NULL AND origin_host=0
+               AND scope_json IS (SELECT scope_json FROM physical_sessions WHERE id=?3)
                AND (model_config_json IS NULL OR EXISTS(SELECT 1 FROM physical_sessions p WHERE p.id=?3
                  AND p.provider=json_extract(model_config_json,'$.provider')
                  AND (json_extract(model_config_json,'$.model') IS NULL OR p.model=json_extract(model_config_json,'$.model'))))
@@ -416,7 +441,7 @@ fn take_steer(
                  JOIN space_state s ON s.singleton=1 AND s.estop_at IS NULL AND s.transfer_state='normal'
                  WHERE q.agent_id=?1 AND q.status='pending' AND q.urgency='steer' AND q.content IS NOT NULL
                    AND q.target_task_id IS (SELECT id FROM work_items WHERE active_agent_id=?1)
-                   AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND coalesce(g.payload_json->'$.conflict',g.payload_json->'$.stuck',g.payload_json->'$.look',g.payload_json->'$.plan') IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND coalesce(g.payload_json->'$.conflict',g.payload_json->'$.stuck',g.payload_json->'$.look',g.payload_json->'$.plan',g.payload_json->'$.duty_id') IS NULL
                      AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
                    AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
                  ORDER BY q.position,q.id LIMIT 1",
@@ -616,15 +641,16 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
         String,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let row: Option<Row> = tx
         .query_row(
-            "SELECT agent_id,position,status,content,input_event_id,pass_env_json,urgency,target_task_id,model_config_json FROM agent_queue_items WHERE id=?",
+            "SELECT agent_id,position,status,content,input_event_id,pass_env_json,urgency,target_task_id,model_config_json,scope_json FROM agent_queue_items WHERE id=?",
             [item.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
         )
         .optional()?;
-    let (agent, position, status, content, input, env, urgency, task, choice) =
+    let (agent, position, status, content, input, env, urgency, task, choice, within) =
         row.ok_or(StoreError::Conflict)?;
     let status: QueueItemStatus = serde_json::from_value(json!(status))?;
     let mut entry = QueueEntry {
@@ -646,6 +672,7 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
         target_task_id: task.as_deref().and_then(|id| id.parse().ok()),
         steer: None,
         next: None,
+        projects: scope::read(within.as_deref())?,
     };
     let Some(input) = input else {
         return Ok(entry);
@@ -836,6 +863,7 @@ pub(super) fn origin(
         (Some(id), None, false) => id.parse().ok().map(InputOrigin::Device),
         (None, Some(uid), false) => Some(InputOrigin::LocalUser(uid)),
         (None, None, true) => match sender {
+            Some(scope::GO) => Some(InputOrigin::Host {}),
             Some(sender) => super::links::origin(sender),
             None => Some(InputOrigin::Host {}),
         },
@@ -896,6 +924,19 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
         }
         Err(e) => return Err(e),
     };
+    // The Bot may not know of that any more, or the Goal is over. Of what came back it is told anew.
+    let within = scope::text(&queued.projects)?;
+    if let Some(within) = &within
+        && !scope::still(tx, &agent.to_string(), within)?
+    {
+        let to = if host { "cancelled" } else { "paused" };
+        tx.execute(
+            &format!("UPDATE agent_queue_items SET status=?2,content=iif(?2='paused',content,NULL),updated_at={NOW} WHERE id=?1"),
+            (item.to_string(), to),
+        )?;
+        unwake(tx, &agent.to_string(), false)?;
+        return Ok(None);
+    }
     // It goes on waiting until the stop is released.
     match super::estop::refuse(tx, &agent.to_string()) {
         Err(StoreError::CannotRun(_)) => return Ok(None),
@@ -909,7 +950,14 @@ fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(Delegated
         .prepare_cached("SELECT 1 FROM agents WHERE id=? AND kind='bot'")?
         .exists([agent.to_string()])?;
     let rebuild = (!bot).then_some(false);
-    let mut session = match session::reopen(tx, agent, queued.choice.as_ref(), rebuild) {
+    let opened = session::reopen(
+        tx,
+        agent,
+        queued.choice.as_ref(),
+        rebuild,
+        within.as_deref(),
+    );
+    let mut session = match opened {
         // No machine can take it at the moment. It waits for one.
         Err(StoreError::Conflict | StoreError::CannotRun(_)) => return Ok(None),
         // Somebody else took the Session over since: it waits until that is settled.
@@ -974,7 +1022,8 @@ impl StorePool {
 impl QueueStore for StorePool {
     async fn enqueue(&self, input: &QueueInput) -> StoreResult<QueueEntry> {
         let input = input.clone();
-        self.queued(move |tx| enqueue(tx, &input)).await
+        self.queued(move |tx| enqueue(tx, &input, &About::Same))
+            .await
     }
 
     async fn enqueue_answers(

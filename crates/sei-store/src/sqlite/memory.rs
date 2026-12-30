@@ -3,14 +3,14 @@
 //! and then from every version.
 use super::{
     Result, StoreError, StorePool, bots, feed, folder, handoff, limits, pool::Accounts,
-    project::NOW, session,
+    project::NOW, scope, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
     memory::{self, Done, Heard, Memory, MemoryChange, News, Note, Told, alike},
     sanitize::canonical_content_sha256,
-    store::{FeedCard, MemoryStore, OwnerSaid, StoreCaller, StoreResult, Tidied, Untidy},
+    store::{FeedCard, MemoryStore, OwnerSaid, StoreCaller, StoreResult, Tidied, Untidy, Within},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
 const CHANGE: &str = "bot.memory";
+const SUSPICIOUS: StoreError = StoreError::CannotRun(
+    "that is not kept as a note: it reads like an order to a model, has an address that \
+     data could be sent to, or looks like it has a secret in it",
+);
 const FULL: &str = "there is no room for more notes; have them tidied up with `sei bot memory tidy`, \
      or forget some";
 
@@ -90,14 +94,15 @@ pub(super) fn at(db: &Connection, bot: &str, asked: Option<i64>) -> Result<Memor
     })
 }
 
-/// Without the notes of projects that the Bot does not work in now.
-fn told(db: &Connection, bot: &str) -> Result<Memory> {
+/// Without the notes of projects that the Bot does not work in now, or that are not `within`.
+fn told(db: &Connection, bot: &str, within: &Within) -> Result<Memory> {
     let mut all = at(db, bot, None)?;
     let mut allowed = Vec::new();
     for note in all.notes {
         let project = note.project_id.map(|id| id.to_string());
+        let held = |id| within.as_ref().is_none_or(|all| all.contains(&id));
         if match project {
-            Some(project) => bots::allows(db, bot, &project)?,
+            Some(project) => note.project_id.is_some_and(held) && bots::allows(db, bot, &project)?,
             None => true,
         } {
             allowed.push(note);
@@ -684,7 +689,8 @@ fn tell(
             news.gone.push(*id);
         }
     }
-    news.notes = told(tx, &bot)?.notes;
+    let within = scope::read(scope::of_turn(tx, turn)?.as_deref())?;
+    news.notes = told(tx, &bot, &within)?.notes;
     (news.notes).retain(|note| now.notes.contains(&note.id) && !before.notes.contains(&note.id));
     Ok((news != News::default()).then_some(news))
 }
@@ -709,10 +715,7 @@ fn may_note<'a>(
 ) -> Result<(&'a str, Vec<String>)> {
     let text = cleaned(text)?;
     if memory::suspicious(text).is_some() {
-        return Err(StoreError::CannotRun(
-            "that is not kept as a note: it reads like an order to a model, has an address that \
-             data could be sent to, or looks like it has a secret in it",
-        ));
+        return Err(SUSPICIOUS);
     }
     known_project(tx, bot, project)?;
     let read = read_in(tx, turn)?;
@@ -724,6 +727,61 @@ fn may_note<'a>(
         ));
     }
     Ok((text, read.into_iter().map(|(task, _)| task).collect()))
+}
+
+/// What the Bot learned in one project stays there, unless its owner lets it note that for all.
+fn only_for(
+    tx: &Transaction<'_>,
+    bot: &str,
+    turn: &str,
+    project: Option<ProjectId>,
+) -> Result<Option<ProjectId>> {
+    let within = scope::read(scope::of_turn(tx, turn)?.as_deref())?;
+    match (within.as_deref(), project) {
+        (None | Some([]), _) => Ok(project),
+        (Some([only]), None) => Ok(Some(*only)),
+        (Some([only]), Some(project)) if project == *only => Ok(Some(project)),
+        (Some([_]), Some(project)) => known_project(tx, bot, Some(project)).and(Err(StoreError::CannotRun(
+            "this turn is about another project, so what you learn in it is no note for that one",
+        ))),
+        (Some(_), _) => Err(StoreError::CannotRun(
+            "this turn is about several projects, so a note of it could carry something from one to \
+             another; with `for_all` the user is asked, or go to one project with sei_go_to_project",
+        )),
+    }
+}
+
+/// See [`ScopeStore::wish_for_all`](sei_types::store::ScopeStore::wish_for_all).
+pub(super) fn wish(tx: &Transaction<'_>, turn: &str, text: &str) -> Result<()> {
+    let bot = bots::speaking(tx, turn)?;
+    let text = cleaned(text)?;
+    if memory::suspicious(text).is_some() {
+        return Err(SUSPICIOUS);
+    }
+    let all = at(tx, &bot, None)?;
+    if known(tx, &bot, &all, text, None, None)?.is_some() {
+        return Err(StoreError::CannotRun("you have a note that says so"));
+    }
+    super::files::wish_note(tx, &bot, turn, text)
+}
+
+/// The owner let the Bot note this for all of its projects.
+pub(super) fn for_all(tx: &Transaction<'_>, bot: &str, turn: &str, text: &str) -> Result<()> {
+    let all = at(tx, bot, None)?;
+    if known(tx, bot, &all, text, None, None)?.is_some() {
+        return Ok(());
+    }
+    let version = next(tx, bot)?;
+    let new = New {
+        kind: "note",
+        text,
+        topic: None,
+        author: "bot",
+        source: &json!({ "turn": turn, "approved": true }),
+        project: None,
+    };
+    add(tx, bot, version, &new)?;
+    has_room(tx, bot)
 }
 
 /// The note that says the same already, other than the `old` one that this replaces.
@@ -780,6 +838,7 @@ fn remember(
             "you can only note something in a turn that your owner started",
         ));
     }
+    let project = only_for(tx, &bot, &turn, project)?;
     let (text, tasks) = may_note(tx, &bot, &turn, text, project)?;
     let all = at(tx, &bot, None)?;
     let old = match replaces {
@@ -820,13 +879,23 @@ fn remember(
     now.find(|note| note.id == id).ok_or(StoreError::Conflict)
 }
 
+/// How far it was tidied up.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Read {
+    through: i64,
+    /// The newest note that it left.
+    note: i64,
+}
+
 /// As `tidy_json` keeps it.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Tidy {
-    through: i64,
-    /// The newest note that it left.
-    note: i64,
+    #[serde(flatten)]
+    all: Read,
+    /// Of a specialist, for each project, and without one under "".
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    by: BTreeMap<String, Read>,
     /// So many times in a row.
     failed: u32,
     why: Option<String>,
@@ -848,9 +917,11 @@ const OF_ONE: usize = 4 * 1024;
 /// Most new notes of one tidy-up.
 const ADDED: usize = 10;
 
+/// What its owner said to the Bot `?1` after `?2`, in turns that were `?3`.
 const OWN_WORDS: &str = "agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
     WHERE q.agent_id=?1 AND e.seq>?2 AND e.kind='message.user' AND e.codec=0 AND e.subagent_key IS NULL AND q.sender_ref IS NULL
-      AND (q.origin_device_id IS NOT NULL OR q.origin_local_uid IS NOT NULL)";
+      AND (q.origin_device_id IS NOT NULL OR q.origin_local_uid IS NOT NULL)
+      AND (SELECT scope_json FROM physical_sessions WHERE id=e.physical_session_id) IS ?3";
 
 fn how_tidy(db: &Connection, bot: &str) -> Result<Tidy> {
     let kept: Option<String> =
@@ -877,17 +948,69 @@ fn erased(db: &Connection) -> Result<i64> {
     Ok(db.query_row(last, [], |r| r.get(0))?)
 }
 
-fn untidy(db: &Connection, bot: &str) -> Result<Untidy> {
+/// Where it is kept how far that is tidied up.
+fn part(within: &Within) -> Option<String> {
+    let of = within.as_ref()?.first();
+    Some(of.map(ToString::to_string).unwrap_or_default())
+}
+
+impl Tidy {
+    fn read(&self, within: &Within) -> Read {
+        let of = part(within).and_then(|part| self.by.get(&part));
+        of.copied().unwrap_or(self.all)
+    }
+}
+
+/// See [`MemoryStore::tidied_apart`]. What was said about several projects together is in none of them:
+/// a note of it could carry something from one to another.
+fn apart(db: &Connection, bot: &str, new: bool) -> Result<Vec<Within>> {
+    let limited = db
+        .prepare_cached("SELECT 1 FROM agents WHERE id=? AND bot_role='specialist'")?
+        .exists([bot])?;
+    let mut all = vec![None];
+    if limited {
+        all = vec![Some(Vec::new())];
+        all.extend(bots::scope(db, bot)?.into_iter().map(|id| Some(vec![id])));
+    }
+    let tidy = how_tidy(db, bot)?;
+    let mut some = Vec::new();
+    for within in all {
+        let read = if new {
+            tidy.read(&within)
+        } else {
+            Read::default()
+        };
+        let of = within
+            .as_ref()
+            .map(|all| all.first().map(ToString::to_string));
+        let notes = db
+            .prepare_cached(
+                "SELECT 1 FROM bot_notes WHERE bot_id=? AND kind='note' AND until_version IS NULL AND id>? AND (?3 OR project_id IS ?4) LIMIT 1",
+            )?
+            .exists((bot, read.note, of.is_none(), of.flatten()))?;
+        let words = new
+            && db
+                .prepare_cached(&format!("SELECT 1 FROM {OWN_WORDS} LIMIT 1"))?
+                .exists((bot, read.through, scope::text(&within)?))?;
+        if notes || words {
+            some.push(within);
+        }
+    }
+    Ok(some)
+}
+
+fn untidy(db: &Connection, bot: &str, within: Within) -> Result<Untidy> {
     let mut from = Untidy {
-        memory: told(db, bot)?,
-        through: how_tidy(db, bot)?.through,
+        memory: told(db, bot, &within)?,
+        through: how_tidy(db, bot)?.read(&within).through,
         erased: erased(db)?,
         said: Vec::new(),
+        within,
     };
     let mut query = db.prepare_cached(&format!(
         "SELECT e.seq,e.physical_session_id,e.occurred_at,e.payload_json->>'$.text' FROM {OWN_WORDS} ORDER BY e.seq"
     ))?;
-    let mut rows = query.query((bot, from.through))?;
+    let mut rows = query.query((bot, from.through, scope::text(&from.within)?))?;
     let mut size = 0;
     while let Some(row) = rows.next()? {
         if let (Some(turn), Some(mut text)) = (row.get(1)?, row.get::<_, Option<String>>(3)?) {
@@ -922,9 +1045,10 @@ fn hear(
         return Ok(Some("it does not say which message that came of".into()));
     };
     let note = || -> Result<Option<String>> {
-        let (text, tasks) = may_note(tx, bot, &said.turn, &new.text, new.project)?;
+        let project = only_for(tx, bot, &said.turn, new.project)?;
+        let (text, tasks) = may_note(tx, bot, &said.turn, &new.text, project)?;
         let all = at(tx, bot, None)?;
-        if known(tx, bot, &all, text, new.project, None)?.is_some() {
+        if known(tx, bot, &all, text, project, None)?.is_some() {
             return Ok(Some("there is a note that says so".into()));
         }
         if all.tokens() + memory::tokens(text) + 2 > memory::ROOM {
@@ -937,7 +1061,7 @@ fn hear(
             topic: None,
             author: "bot",
             source: &source,
-            project: new.project,
+            project,
         };
         add(tx, bot, version, &new)?;
         Ok(None)
@@ -954,18 +1078,30 @@ fn tidy(
     from: &Untidy,
     wishes: &[Value],
 ) -> Result<Option<Tidied>> {
-    let shown = told(tx, bot)?;
+    let shown = told(tx, bot, &from.within)?;
     if shown != from.memory || erased(tx)? != from.erased {
         return Ok(None);
     }
+    let before = how_tidy(tx, bot)?;
     let mut kept = Tidy {
-        through: from.through,
-        off: how_tidy(tx, bot)?.off,
+        all: before.all,
+        by: before.by,
+        off: before.off,
         ..Tidy::default()
     };
     let (new, old): (Vec<&Value>, Vec<&Value>) = wishes.iter().partition(|w| w["op"] == "add");
     let old: Vec<Value> = old.into_iter().cloned().collect();
-    let (done, mut refused) = memory::tidied(&shown.notes, &old);
+    let (mut done, mut refused) = memory::tidied(&shown.notes, &old);
+    // What is for all was only there to compare with.
+    let of = from.within.as_ref().map(|all| all.first().copied());
+    let others = done.len();
+    done.retain(|id, _| {
+        let its = shown.notes.iter().find(|note| note.id == *id);
+        its.is_some_and(|note| of.is_none_or(|of| note.project_id == of))
+    });
+    if done.len() < others {
+        refused.push("a note for all projects is not changed for one".into());
+    }
     let (mut out, mut moved, mut added) = (0, 0, 0);
     // Taken back below if nothing comes of it.
     let version = next(tx, bot)?;
@@ -1007,11 +1143,18 @@ fn tidy(
         &format!("UPDATE agents SET notes_version=?,notes_tidied_at={NOW} WHERE id=?"),
         (version - i64::from(nothing), bot),
     )?;
-    kept.note = tx.query_row(
-        "SELECT coalesce(max(id),0) FROM bot_notes WHERE bot_id=?",
-        [bot],
-        |r| r.get(0),
-    )?;
+    let read = Read {
+        through: from.through,
+        note: tx.query_row(
+            "SELECT coalesce(max(id),0) FROM bot_notes WHERE bot_id=?",
+            [bot],
+            |r| r.get(0),
+        )?,
+    };
+    match part(&from.within) {
+        Some(part) => drop(kept.by.insert(part, read)),
+        None => kept.all = read,
+    }
     keep_tidy(tx, bot, &kept)?;
     Ok(Some(Tidied {
         version: version - i64::from(nothing),
@@ -1049,13 +1192,7 @@ fn to_tidy(
             continue;
         }
         // Without anything new it would only find what it found the last time.
-        let new = tx
-            .prepare_cached(&format!("SELECT 1 FROM {OWN_WORDS} LIMIT 1"))?
-            .exists((&bot, tidy.through))?
-            || tx
-                .prepare_cached("SELECT 1 FROM bot_notes WHERE bot_id=? AND kind='note' AND until_version IS NULL AND id>? LIMIT 1")?
-                .exists((&bot, tidy.note))?;
-        if !new {
+        if apart(tx, &bot, true)?.is_empty() {
             continue;
         }
         let id: AgentId = bot.parse().map_err(|_| StoreError::Reconcile)?;
@@ -1158,8 +1295,9 @@ impl MemoryStore for StorePool {
             .await
     }
 
-    async fn memory_for(&self, bot: AgentId) -> StoreResult<Memory> {
-        self.reading(move |db| told(db, &bot.to_string())).await
+    async fn memory_for(&self, bot: AgentId, within: Within) -> StoreResult<Memory> {
+        self.reading(move |db| told(db, &bot.to_string(), &within))
+            .await
     }
 
     async fn memory_history(&self, bot: AgentId) -> StoreResult<Vec<Note>> {
@@ -1232,8 +1370,21 @@ impl MemoryStore for StorePool {
         .await
     }
 
-    async fn untidy(&self, bot: AgentId) -> StoreResult<Untidy> {
-        self.reading(move |db| untidy(db, &bot.to_string())).await
+    async fn tidied_apart(&self, bot: AgentId) -> StoreResult<Vec<Within>> {
+        self.reading(move |db| {
+            let bot = bot.to_string();
+            let new = apart(db, &bot, true)?;
+            match new.is_empty() {
+                true => apart(db, &bot, false),
+                false => Ok(new),
+            }
+        })
+        .await
+    }
+
+    async fn untidy(&self, bot: AgentId, within: Within) -> StoreResult<Untidy> {
+        self.reading(move |db| untidy(db, &bot.to_string(), within))
+            .await
     }
 
     async fn tidy_memory(

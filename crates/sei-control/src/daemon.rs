@@ -3474,8 +3474,9 @@ async fn handle(
                 all.push((project, more));
             }
             let all = all.into_iter();
-            let shown =
-                all.map(|(p, _)| json!({ "project_id": p.project_id, "path": p.root_path }));
+            let shown = all.map(|(p, name)| {
+                json!({ "project_id": p.project_id, "name": name, "path": p.root_path })
+            });
             Ok(shown.collect())
         }
         "project.inspect" => {
@@ -4206,7 +4207,7 @@ async fn continuation(
     params: &Value,
 ) -> Result<Ready, SeiError> {
     if summary.bot.is_some() {
-        return bots::ready(shared, summary, choice, params).await;
+        return bots::ready(shared, summary, choice, params, None).await;
     }
     let gone = |what| {
         error(

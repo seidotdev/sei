@@ -479,6 +479,8 @@ pub(super) fn authorize(
                         _ => None,
                     };
                     let queued = sender.is_some_and(|sender| match sender {
+                        // It sent itself there, so nobody else did.
+                        Some(sender) if sender == super::scope::GO => from.is_none(),
                         Some(sender) => from.is_some() && super::links::sender(&sender) == from,
                         None => from.is_none(),
                     });

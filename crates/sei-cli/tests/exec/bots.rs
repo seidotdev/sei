@@ -969,3 +969,134 @@ fn sei_keeps_the_other_bots_going_and_is_moved_by_no_word_of_theirs() {
         "{gone}"
     );
 }
+
+#[test]
+fn a_bot_in_two_projects_takes_nothing_from_one_into_the_other() {
+    let (dir, _repo, demo) = space();
+    let home = dir.path();
+    allow(home, &demo, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    git_repo(&home.join("other"));
+    let other = add(home, &home.join("other"));
+    let _up = resident(home, &home.join("turns.log"));
+    let good = |args: &[&str]| {
+        let (code, said, why) = remote::run(home, args);
+        assert_eq!(code, 0, "{args:?}: {why}");
+        (said, why)
+    };
+    let both = format!("{demo},{other}");
+    let new = [
+        "bot",
+        "create",
+        "tester",
+        "--specialty",
+        "Tests.",
+        "--harness",
+        "codex",
+    ];
+    good(&[&new[..], &["--projects", &both]].concat());
+    let view = || good(&["bot", "status", "tester", "--json"]).0;
+    let place = home.join("space/bots").join(known_id(&view()));
+    let read = |file: &str| fs::read_to_string(place.join(file)).unwrap_or_default();
+    // What it got since the last time, and what `sei bot send` said that it is about.
+    let past = std::cell::Cell::new(0);
+    let new_sent = || {
+        let all = read("turns.log.sent");
+        let new = all[past.get()..].to_owned();
+        past.set(all.len());
+        new
+    };
+    let say = |more: &[&str], message: &str| {
+        let (_, about) = good(&[&["bot", "send", "tester"], more, &[message]].concat());
+        (about, new_sent())
+    };
+
+    let (about, _) = say(&[], "DEMO-FACT: in demo the tests are slow");
+    assert!(about.contains("about demo"), "{about}");
+    let (about, got) = say(&[], "and how is it in other");
+    assert!(
+        about.contains("about other") && !got.contains("DEMO-FACT"),
+        "{about} {got}"
+    );
+    let (about, got) = say(&["--no-project"], "OWN-FACT: be brief");
+    assert!(
+        about.contains("about no project") && !got.contains("how is it in other"),
+        "{about} {got}"
+    );
+    let (about, _) = say(&["--project", "demo"], "go on");
+    assert!(about.contains("about demo"), "{about}");
+    let (code, _, why) = remote::run(home, &["bot", "send", "tester", "compare demo with other"]);
+    assert!(
+        code != 0 && why.contains("--project") && why.contains("--goal"),
+        "{why}"
+    );
+
+    // It leads a Goal with a part in each: it reads them together, and writes for one only in that one.
+    let goal = tasks::create(home, &demo, &["--kind", "goal", "Release"]);
+    let part = |project: &str, title| tasks::create(home, project, &["--goal", &goal, title]);
+    let (here, there) = (part(&demo, "Demo part"), part(&other, "Other part"));
+    // The part in the other project was led by the Bot of that one.
+    for id in [&goal, &there] {
+        let (plan, _) = good(&["tasks", "lead", id, "tester"]);
+        if let Some(seen) = plan.split("--seen ").nth(1) {
+            good(&["tasks", "lead", id, "tester", "--seen", seen.trim()]);
+        }
+    }
+    let ask = |more: &[&str], tool: &str, with: Value| {
+        say(more, &format!("fake:diary {tool} {with}"));
+        read("turns.log.diary")
+    };
+    let board = ask(&["--project", "demo"], "sei_board", json!({}));
+    assert!(
+        board.contains("Demo part") && !board.contains("Other part"),
+        "{board}"
+    );
+    assert!(board.contains("other_projects"), "{board}");
+    for (id, own) in [(&here, true), (&there, false)] {
+        let of = ask(&["--project", "demo"], "sei_board", json!({ "task": id }));
+        assert_eq!(of.contains("another project"), !own, "{of}");
+    }
+    let board = ask(&["--goal", &goal], "sei_board", json!({}));
+    assert!(
+        board.contains("Demo part") && board.contains("Other part"),
+        "{board}"
+    );
+    let task = json!({ "project": "other", "title": "Do it", "objective": "As in demo." });
+    let refused = ask(&["--goal", &goal], "sei_propose_task", task);
+    assert!(refused.contains("sei_go_to_project"), "{refused}");
+    ask(
+        &["--goal", &goal],
+        "sei_go_to_project",
+        json!({ "goal": goal, "project": "other" }),
+    );
+    let went = std::cell::RefCell::new(String::new());
+    wait_for("it to go there", || {
+        went.borrow_mut().push_str(&new_sent());
+        went.borrow().contains("you sent yourself here")
+    });
+    let went = went.into_inner();
+    assert!(
+        went.contains(&goal) && !went.contains("DEMO-FACT"),
+        "{went}"
+    );
+
+    // A project that is taken away while the Bot works there ends that.
+    let args = ["bot", "send", "tester", "--project", "demo", "fake:hang"];
+    let mut client = command(home, "hang", &args);
+    let mut client = client
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("its turn", || {
+        read("turns.log.sent").contains("prompt:fake:hang")
+    });
+    good(&["bot", "set", "tester", "--unbind", &demo]);
+    assert!(!client.wait().unwrap().success());
+    let (code, _, why) = remote::run(home, &["bot", "send", "tester", "--project", "demo", "hi"]);
+    assert!(
+        code != 0 && why.contains("does not work in that project"),
+        "{why}"
+    );
+    let (_, got) = say(&[], "how is it in other now");
+    assert!(!got.contains("DEMO-FACT"), "{got}");
+}

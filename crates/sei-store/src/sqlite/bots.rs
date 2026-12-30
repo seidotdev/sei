@@ -73,7 +73,7 @@ pub(super) fn allows(db: &Connection, bot: &str, project: &str) -> Result<bool> 
     )?)
 }
 
-fn scope(db: &Connection, bot: &str) -> Result<Vec<ProjectId>> {
+pub(super) fn scope(db: &Connection, bot: &str) -> Result<Vec<ProjectId>> {
     let mut query = db.prepare_cached(&format!(
         "SELECT p.id FROM projects p JOIN agents b ON b.id=? WHERE {IN_SCOPE} ORDER BY p.id"
     ))?;

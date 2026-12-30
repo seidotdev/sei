@@ -72,6 +72,7 @@ mod upkeep;
 mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;
+mod scope;
 mod seal;
 mod search;
 pub use search::SearchDb;

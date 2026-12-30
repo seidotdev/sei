@@ -1355,6 +1355,54 @@ pub struct QueueEntry {
     pub steer: Option<SteerState>,
     /// The first thing the agent did after it read the guidance. Not a claim that it obeyed.
     pub next: Option<String>,
+    /// For a specialist: the projects that its turn may know of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Within,
+}
+
+/// The projects that a context may hold. `None` is no limit, and an empty list is no project.
+pub type Within = Option<Vec<crate::id::ProjectId>>;
+
+/// What a person says a message to a specialist is about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum About {
+    /// Nothing, so it goes on with what they last talked about.
+    #[default]
+    Same,
+    /// Nothing either, but the words name these.
+    Named(Vec<crate::id::ProjectId>),
+    /// No project.
+    Nothing,
+    Project(crate::id::ProjectId),
+    /// All projects of a Goal that the Bot leads.
+    Goal(crate::id::WorkItemId),
+    /// What that turn was about, because it asked for this.
+    Turn(PhysicalSessionId),
+}
+
+pub trait ScopeStore {
+    /// Queue what a person says to a Bot, and what it is about.
+    async fn enqueue_about(&self, input: &QueueInput, about: &About) -> StoreResult<QueueEntry>;
+    /// The projects that the Bot would know of if it was asked `about` that now.
+    async fn talks_about(&self, bot: AgentId, about: About) -> StoreResult<Within>;
+    /// The projects that this turn of a Bot knows of. Refused if one of `named`, as IDs of anything,
+    /// is of another.
+    async fn within(&self, turn: PhysicalSessionId, named: Vec<String>) -> StoreResult<Within>;
+    /// The work of these that such a context may hold.
+    async fn work_within(&self, within: Within, work: Vec<String>) -> StoreResult<Vec<String>>;
+    /// The events of these that were in such a context.
+    async fn said_within(&self, within: Within, events: Vec<EventId>) -> StoreResult<Vec<EventId>>;
+    /// The Bot's running turn, if it knows of a project that the Bot does not work in any more.
+    async fn astray(&self, bot: AgentId) -> StoreResult<Option<PhysicalSessionId>>;
+    /// The Bot goes on with one project of a Goal, in a turn that knows of no other.
+    async fn go_to_project(
+        &self,
+        turn: PhysicalSessionId,
+        goal: crate::id::WorkItemId,
+        project: crate::id::ProjectId,
+    ) -> StoreResult<()>;
+    /// Ask the owner whether the Bot may note this for all of its projects.
+    async fn wish_for_all(&self, turn: PhysicalSessionId, note: &str) -> StoreResult<()>;
 }
 
 /// A file that is to go with a message.
@@ -2565,6 +2613,7 @@ pub struct Beside {
     /// When it began to look.
     pub at: String,
     pub duties: Vec<Woken>,
+    pub within: Within,
 }
 
 /// How such a look ended.
@@ -5601,6 +5650,7 @@ pub struct Untidy {
     pub through: i64,
     /// The last erasure.
     pub erased: i64,
+    pub within: Within,
 }
 
 #[derive(Clone, Debug)]
@@ -5665,8 +5715,9 @@ pub trait MemoryStore {
         bot: AgentId,
         version: Option<i64>,
     ) -> StoreResult<crate::memory::Memory>;
-    /// What the Bot is told of it: not what is only for a project it no longer works in.
-    async fn memory_for(&self, bot: AgentId) -> StoreResult<crate::memory::Memory>;
+    /// What the Bot is told of it: not what is only for a project it no longer works in, or that is
+    /// not `within`.
+    async fn memory_for(&self, bot: AgentId, within: Within) -> StoreResult<crate::memory::Memory>;
     /// Every note there ever was and that was not erased, oldest first.
     async fn memory_history(&self, bot: AgentId) -> StoreResult<Vec<crate::memory::Note>>;
     async fn change_memory(
@@ -5699,8 +5750,11 @@ pub trait MemoryStore {
         turn: PhysicalSessionId,
         tasks: Vec<crate::id::WorkItemId>,
     ) -> StoreResult<()>;
+    /// A specialist's notes are tidied up for each project by itself, so that nothing of one gets into
+    /// those of another: for each with something new, or if there is none, with any notes.
+    async fn tidied_apart(&self, bot: AgentId) -> StoreResult<Vec<Within>>;
     /// What there is to tidy up.
-    async fn untidy(&self, bot: AgentId) -> StoreResult<Untidy>;
+    async fn untidy(&self, bot: AgentId, within: Within) -> StoreResult<Untidy>;
     /// Do of a model's wishes what may be done. `None`, and nothing done, if the notes changed or
     /// something was erased since `from` was read.
     async fn tidy_memory(

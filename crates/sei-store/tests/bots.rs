@@ -5,8 +5,8 @@ use sei_store::{
     DeviceStore, DutyStore, EffectStore, FailureStore, FeedStore, FileStore, FlowStore, HostStore,
     LimitStore, LinkStore, MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore,
     PurgeStore, PushStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore,
-    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, ToolStore,
-    WorkspaceStore,
+    ScopeStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore,
+    ToolStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -25,7 +25,7 @@ use sei_types::{
         WorkItemKind,
     },
     store::{
-        BesideEnd, BotChange, BotDraft, BotView, CallAnswer, CallProof, Cause, ChannelDraft,
+        About, BesideEnd, BotChange, BotDraft, BotView, CallAnswer, CallProof, Cause, ChannelDraft,
         ChannelEvent, Choice, ConflictSide, ContextReset, CutPoint, DelegatedSession,
         DeliveryIntent, Destination, DiaryQuery, DraftChange, DraftEdit, DraftView, DueFlow,
         DutyWake, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard, Finding, GateAnswer,
@@ -1483,7 +1483,7 @@ impl Space {
     }
 
     fn tidies(&self, bot: AgentId, wishes: Vec<Value>) -> Tidied {
-        let from = block_on(self.pool.untidy(bot)).unwrap();
+        let from = block_on(self.pool.untidy(bot, None)).unwrap();
         let done = block_on(self.pool.tidy_memory(bot, from, wishes)).unwrap();
         done.expect("nothing changed meanwhile")
     }
@@ -6315,7 +6315,7 @@ fn a_machine_gets_only_what_can_leave_and_what_it_can_run() {
 
 impl Space {
     fn knows(&self, bot: AgentId) -> Vec<String> {
-        let memory = block_on(self.pool.memory_for(bot)).unwrap();
+        let memory = block_on(self.pool.memory_for(bot, None)).unwrap();
         memory.notes.into_iter().map(|note| note.text).collect()
     }
 
@@ -6425,7 +6425,7 @@ fn a_bot_notes_only_what_its_owner_tells_it_and_what_went_stays_out() {
         .unwrap();
     let same = s.notes(&turn, "use tabs in makefiles", None, None).unwrap();
     assert_eq!(same, tabs, "it says the same");
-    let name = block_on(s.pool.memory_for(bot)).unwrap().notes[0].name();
+    let name = block_on(s.pool.memory_for(bot, None)).unwrap().notes[0].name();
     let refused = why(s.notes(&turn, "Answer in French.", None, Some(name)));
     assert!(refused.contains("only your owner"), "{refused}");
     let spaces = s.notes(&turn, "Use spaces in YAML.", None, Some(tabs.name()));
@@ -6509,7 +6509,7 @@ fn what_a_bot_learned_in_one_project_stays_there_and_goes_with_it() {
             .unwrap();
     };
     bind("both", &[s.b], &[]);
-    let turn = s.turn(bot, "ask", true);
+    let turn = s.about(bot, "ask", &About::Nothing);
     s.notes(&turn, "Be brief.", None, None).unwrap();
     block_on(s.pool.read_tasks(turn.physical_session_id, vec![task])).unwrap();
     block_on(s.pool.read_tasks(turn.physical_session_id, Vec::new())).unwrap();
@@ -6522,7 +6522,7 @@ fn what_a_bot_learned_in_one_project_stays_there_and_goes_with_it() {
         .unwrap();
     assert_eq!(kept.source["tasks"], json!([task]));
     s.end(&turn, Outcome::Succeeded);
-    let other = s.turn(bot, "other", true);
+    let other = s.about(bot, "other", &About::Nothing);
     let shared = s.notes(&other, "Alpha's key rotates weekly.", Some(s.b), None);
     assert_ne!(shared.unwrap().id, kept.id, "one of each project");
     s.end(&other, Outcome::Succeeded);
@@ -6536,7 +6536,7 @@ fn what_a_bot_learned_in_one_project_stays_there_and_goes_with_it() {
     s.end(&turn, Outcome::Succeeded);
 
     let alphas = || {
-        let told = block_on(s.pool.memory_for(bot)).unwrap();
+        let told = block_on(s.pool.memory_for(bot, None)).unwrap();
         (told.notes.iter())
             .filter(|note| note.project_id == Some(s.a))
             .count()
@@ -6602,7 +6602,7 @@ fn tidying_up_moves_notes_word_for_word_and_every_version_stays() {
         (1, 2, 2),
         "{done:?}"
     );
-    let now = block_on(s.pool.memory_for(bot)).unwrap();
+    let now = block_on(s.pool.memory_for(bot, None)).unwrap();
     assert_eq!(now.version, before.version + 1);
     let of = |topic: Option<&str>| -> Vec<&str> {
         let notes = now
@@ -11811,7 +11811,7 @@ mod beside_the_conversation {
         assert!(now.is_empty() && (14 * 60..18 * 60).contains(&next.unwrap()));
         assert_eq!(due(LATE).0, [bot]);
         assert!(due(LATE).0.is_empty(), "once a night");
-        let read = || block_on(s.pool.untidy(bot)).unwrap();
+        let read = || block_on(s.pool.untidy(bot, Some(vec![s.a]))).unwrap();
         let tidy = |from, wishes| block_on(s.pool.tidy_memory(bot, from, wishes)).unwrap();
         let add = |text: &str, from: &str| json!({ "op": "add", "text": text, "from": from });
         let wishes = vec![
@@ -11832,6 +11832,9 @@ mod beside_the_conversation {
         let done = tidy(read(), wishes.clone()).unwrap();
         assert_eq!((done.added, done.refused.len()), (2, 2), "{done:?}");
         assert_eq!(s.knows(bot).len(), 3);
+        // What is for no project is tidied up by itself.
+        let rest = block_on(s.pool.untidy(bot, Some(vec![]))).unwrap();
+        assert!(rest.said.is_empty() && tidy(rest, vec![]).is_some());
         next_night();
         assert_eq!(due(LATE), (vec![], None), "nothing new was said");
 
@@ -11839,7 +11842,7 @@ mod beside_the_conversation {
         let sam = vec![add("The user is called Sam.", "m1")];
         assert_eq!(tidy(read(), sam.clone()).unwrap().added, 1);
         // What the owner took out does not come back because they said it once.
-        let sam_note = block_on(s.pool.memory_for(bot)).unwrap().notes;
+        let sam_note = block_on(s.pool.memory_for(bot, None)).unwrap().notes;
         let note = sam_note
             .iter()
             .find(|note| note.text.contains("Sam"))
@@ -13844,7 +13847,7 @@ mod folder {
     #[test]
     fn notes_keep_who_wrote_them_and_what_they_are_for() {
         let (s, bot) = started();
-        let turn = s.turn(bot, "talk", true);
+        let turn = s.about(bot, "talk", &About::Nothing);
         for (text, project) in [
             ("The build takes nine minutes on the old runner", None),
             ("Releases go out on Tuesday", None),
@@ -14150,5 +14153,501 @@ mod folder {
                 false => _ = std::fs::copy(one.path(), to).unwrap(),
             }
         }
+    }
+}
+
+/// What a specialist knows of one project stays out of its turns about others.
+mod apart {
+    use super::*;
+    use sei_types::store::{Opened, Within};
+
+    impl Space {
+        pub fn queues(&self, bot: AgentId, text: &str, about: &About) -> Answer<QueueItemId> {
+            let input = QueueInput {
+                attach: Vec::new(),
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                session_id: bot,
+                content: text.into(),
+                pass_env: Vec::new(),
+                origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
+                steer: false,
+                turn: None,
+                attended: true,
+            };
+            Ok(block_on(self.pool.enqueue_about(&input, about))?.queue_item_id)
+        }
+
+        pub fn about(&self, bot: AgentId, text: &str, about: &About) -> DelegatedSession {
+            let item = self.queues(bot, text, about).unwrap();
+            block_on(self.pool.dispatch(item)).unwrap().unwrap().0
+        }
+
+        /// What the turn is told was said before, in a thread that has nothing yet.
+        fn given(&self, turn: &DelegatedSession) -> String {
+            let opened = Opened {
+                endpoint: None,
+                who: None,
+                subscription: false,
+                rollover: false,
+                resumed: turn.resume_thread_id.is_some(),
+                account_ref: Some("me".into()),
+                model: None,
+                injects: true,
+            };
+            let all = block_on(self.pool.hand_over(turn, &opened)).unwrap().items;
+            all.into_iter().map(|one| one.text).collect()
+        }
+
+        /// It says this and ends, in a thread of this name.
+        fn rests_in(&self, turn: &DelegatedSession, says: &str, thread: &str) {
+            self.says(turn, says);
+            block_on(MemoryStore::tell(
+                &self.pool,
+                turn.physical_session_id,
+                turn.resume_thread_id.clone(),
+                sei_types::memory::Told::default(),
+                "",
+            ))
+            .unwrap();
+            let end = TurnSettlement {
+                outcome: Outcome::Succeeded,
+                reason: "test".into(),
+                native_thread_id: Some(thread.into()),
+                turn_id: Some("v1".into()),
+                model: Some("m".into()),
+                verification: None,
+                usage: None,
+                cause: None,
+            };
+            block_on(self.pool.finish_session(turn, end)).unwrap();
+            let sql = "UPDATE physical_sessions SET account_ref='me' WHERE id=?";
+            self.db()
+                .execute(sql, [turn.physical_session_id.to_string()])
+                .unwrap();
+        }
+
+        fn of(&self, turn: &DelegatedSession) -> Within {
+            block_on(self.pool.within(turn.physical_session_id, Vec::new())).unwrap()
+        }
+
+        fn sandbox_of(&self, project_id: ProjectId) -> WorkspaceId {
+            let new = WorkspaceCreate {
+                idempotency_key: format!("sandbox {project_id}"),
+                project_id,
+                title: "w".into(),
+                managed: true,
+                kind: CheckoutKind::Worktree,
+                root_path: format!("{S}/sandboxes/{project_id}/0123456789abcdef/work/x"),
+                branch: None,
+                base_ref: None,
+                repos: None,
+            };
+            let made = block_on(self.pool.create_workspace(&StoreCaller::Host, &new));
+            made.unwrap().workspace_id
+        }
+
+        /// A Goal with a Task in each of the two projects, which this Bot leads.
+        fn both(&self, bot: AgentId) -> (WorkItemId, [WorkItemId; 2]) {
+            let goal = self.goal("Release");
+            let part = |key: &str, project_id| {
+                self.add(&WorkItemDraft {
+                    goal_id: Some(goal),
+                    project_id,
+                    ..task(self, key)
+                })
+            };
+            let parts = [part("in alpha", self.a), part("in beta", self.b)];
+            self.leads(goal, bot);
+            (goal, parts)
+        }
+
+        fn leads(&self, id: WorkItemId, to: AgentId) {
+            let seen = block_on(self.pool.led_by(id, to)).unwrap().seen;
+            let key = ulid::Ulid::generate().to_string();
+            self.set(&key, id, WorkItemChange::Lead { to, seen })
+                .unwrap();
+        }
+    }
+
+    fn sorted(mut all: Vec<ProjectId>) -> Within {
+        all.sort_by_key(ToString::to_string);
+        Some(all)
+    }
+
+    #[test]
+    fn a_specialist_has_one_conversation_and_a_context_for_each_project() {
+        let s = space();
+        let bot = s.create(&draft("tests", &[s.a, s.b])).unwrap().id;
+        let (goal, parts) = s.both(bot);
+        let (a, b) = (About::Project(s.a), About::Project(s.b));
+
+        let turn = s.about(bot, "hello alpha", &a);
+        assert_eq!(s.of(&turn), Some(vec![s.a]));
+        s.rests_in(&turn, "ALPHA-FACT", "thread a");
+        let turn = s.about(bot, "hello beta", &b);
+        assert_eq!(
+            turn.resume_thread_id, None,
+            "not in the thread of the other"
+        );
+        assert!(!s.given(&turn).contains("lpha") && !s.given(&turn).contains("ALPHA"));
+        // By no way that a tool has.
+        let look =
+            |names: &[String]| block_on(s.pool.within(turn.physical_session_id, names.to_vec()));
+        assert!(look(&[parts[1].to_string(), s.b.to_string(), "nothing".into()]).is_ok());
+        for other in [parts[0].to_string(), s.a.to_string(), goal.to_string()] {
+            assert!(why(look(&[other])).contains("another project"));
+        }
+        let reads = |turn: &DelegatedSession, words: &[&str]| -> Vec<String> {
+            let query = DiaryQuery {
+                source: bot,
+                task: None,
+                subagent_key: None,
+                after_seq: None,
+                before_seq: None,
+                from_unix_seconds: None,
+                until_unix_seconds: None,
+                words: words.iter().map(ToString::to_string).collect(),
+            };
+            let reader = SliceReader::Turn(turn.physical_session_id);
+            let page = std::num::NonZeroU32::new(30).unwrap();
+            let page = block_on(s.pool.diary_slice(reader, &query, page)).unwrap();
+            page.entries.into_iter().map(|one| one.text).collect()
+        };
+        assert!(reads(&turn, &["ALPHA-FACT"]).is_empty());
+        s.rests_in(&turn, "BETA-FACT", "thread b");
+
+        // It goes on with what they last talked about, and back to the other where that was left.
+        let turn = s.about(bot, "and now", &About::Same);
+        assert_eq!(turn.resume_thread_id.as_deref(), Some("thread b"));
+        s.rests_in(&turn, "ok", "thread b");
+        let turn = s.about(bot, "back to alpha", &About::Named(vec![s.a]));
+        assert_eq!(turn.resume_thread_id.as_deref(), Some("thread a"));
+        assert_eq!(reads(&turn, &["ALPHA-FACT"]), ["ALPHA-FACT"]);
+        let said = s.last_event(&turn);
+        s.rests_in(&turn, "ok", "thread a");
+        let turn = s.about(bot, "what are you for", &About::Nothing);
+        assert_eq!(
+            (turn.resume_thread_id.as_ref(), s.given(&turn).as_str()),
+            (None, "")
+        );
+        let reader = SliceReader::Turn(turn.physical_session_id);
+        assert!(block_on(s.pool.diary_event(reader, bot, said)).is_err());
+        s.rests_in(&turn, "GENERAL", "thread none");
+
+        // The lead of all of it reads all of it together, and none of that gets back into one.
+        let turn = s.about(bot, "compare them", &About::Goal(goal));
+        assert_eq!(s.of(&turn), sorted(vec![s.a, s.b]));
+        assert!(look(&[]).is_err(), "that turn is over");
+        let given = s.given(&turn);
+        assert!(
+            ["ALPHA-FACT", "BETA-FACT", "GENERAL"]
+                .iter()
+                .all(|text| given.contains(text)),
+            "{given}"
+        );
+        s.rests_in(&turn, "ALPHA-FACT breaks BETA-FACT", "thread both");
+        let claude = Choice {
+            provider: "claude".into(),
+            model: None,
+        };
+        s.change("elsewhere", bot, BotChange::Choose(claude))
+            .unwrap();
+        let turn = s.about(bot, "go on in alpha", &a);
+        let given = s.given(&turn);
+        assert!(
+            given.contains("ALPHA-FACT") && !given.contains("BETA-FACT"),
+            "{given}"
+        );
+        s.rests_in(&turn, "ok", "claude a");
+        // From before anybody kept what a turn was about.
+        let sql = "UPDATE physical_sessions SET scope_json=NULL WHERE agent_id=? AND ordinal=1";
+        s.db().execute(sql, [bot.to_string()]).unwrap();
+        s.change("back", bot, BotChange::Choose(codex())).unwrap();
+        s.db()
+            .execute(
+                "UPDATE physical_sessions SET told_json=json_remove(told_json,'$.tools')",
+                [],
+            )
+            .unwrap();
+        let turn = s.about(bot, "again", &a);
+        assert_eq!(turn.resume_thread_id, None);
+        let given = s.given(&turn);
+        assert!(
+            given.contains("back to alpha") && !given.contains("ALPHA-FACT"),
+            "{given}"
+        );
+        s.rests_in(&turn, "ok", "thread a2");
+
+        // Only what is meant is asked, and nothing is guessed.
+        let two = About::Named(vec![s.a, s.b]);
+        assert!(why(s.queues(bot, "both", &two)).contains("--goal"));
+        let other = s.create(&draft("other", &[s.b])).unwrap().id;
+        for (about, says) in [
+            (a, "does not work in that project"),
+            (About::Goal(goal), "only if it leads"),
+        ] {
+            assert!(why(s.queues(other, "x", &about)).contains(says));
+        }
+        assert_eq!(
+            s.of(&s.about(other, "x", &About::Same)),
+            Some(vec![s.b]),
+            "it has only that one"
+        );
+        let whole = s.coordinator();
+        assert_eq!(s.of(&s.turn(whole, "x", true)), None);
+        assert!(why(s.queues(whole, "x", &b)).contains("only a specialist"));
+    }
+
+    #[test]
+    fn a_project_that_is_taken_away_stops_what_was_about_it() {
+        let s = space();
+        let bot = s.create(&draft("tests", &[s.a, s.b])).unwrap().id;
+        let (goal, _) = s.both(bot);
+        let running = s.about(bot, "compare", &About::Goal(goal));
+        let waits = |about: &About| s.queues(bot, "wait", about).unwrap();
+        let (in_a, in_b, in_both) = (
+            waits(&About::Project(s.a)),
+            waits(&About::Project(s.b)),
+            waits(&About::Goal(goal)),
+        );
+        assert_eq!(block_on(s.pool.astray(bot)).unwrap(), None);
+        s.change(
+            "off",
+            bot,
+            BotChange::Projects {
+                bind: vec![],
+                unbind: vec![s.a],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            block_on(s.pool.astray(bot)).unwrap(),
+            Some(running.physical_session_id)
+        );
+        assert!(
+            why(block_on(
+                s.pool.within(running.physical_session_id, Vec::new())
+            ))
+            .contains("no longer work")
+        );
+        s.rests_in(&running, "x", "t");
+        let state = |item| block_on(s.pool.queue_item(item)).unwrap().status;
+        let stays = |item| {
+            assert!(block_on(s.pool.dispatch(item)).unwrap().is_none());
+            assert_eq!(
+                state(item),
+                QueueItemStatus::Paused,
+                "the words of a person are not lost"
+            );
+        };
+        stays(in_a);
+        let turn = block_on(s.pool.dispatch(in_b)).unwrap().unwrap().0;
+        assert_eq!(turn.resume_thread_id, None);
+        s.rests_in(&turn, "x", "b");
+        stays(in_both);
+        // Nor does it go back there without being told.
+        assert_eq!(
+            block_on(s.pool.talks_about(bot, About::Same)).unwrap(),
+            Some(vec![s.b])
+        );
+        // What came back there waits for somebody, and is not read by it.
+        s.db()
+            .execute(
+                "UPDATE coordination_duties SET next_delivery_at='2020-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        assert!(s.wakes().unwrap().is_empty());
+        // Once the user took back what was about it, the Bot still talks about the rest.
+        for gone in [in_a, in_both] {
+            block_on(s.pool.recall(gone)).unwrap();
+        }
+        assert!(s.cards().iter().any(|card| {
+            card.title
+                .contains("does not work in this project any more")
+        }));
+        assert_eq!(
+            s.of(&s.about(bot, "and beta", &About::Same)),
+            Some(vec![s.b])
+        );
+    }
+
+    #[test]
+    fn a_bot_is_woken_for_each_project_apart() {
+        let s = space();
+        let bot = s.create(&draft("tests", &[s.a, s.b])).unwrap().id;
+        let alone = |key: &str, project_id| {
+            let id = s.add(&WorkItemDraft {
+                project_id,
+                ..task(&s, key)
+            });
+            s.leads(id, bot);
+            let run = s.run_in(id, key, s.sandbox_of(project_id)).unwrap();
+            s.ran(run, Outcome::Failed);
+            id
+        };
+        let (one, two) = (alone("first", s.a), alone("second", s.b));
+        assert_eq!(s.wakes().unwrap().len(), 2);
+        let queue = block_on(s.pool.queue(bot)).unwrap();
+        let mut seen = Vec::new();
+        for item in queue {
+            let turn = block_on(s.pool.dispatch(item.queue_item_id))
+                .unwrap()
+                .unwrap()
+                .0;
+            let read = s.reads_now(turn.physical_session_id);
+            assert_eq!(read.len(), 1, "never both together");
+            let of = if read[0].work_item_id == one.to_string() {
+                s.a
+            } else {
+                s.b
+            };
+            assert_eq!(s.of(&turn), Some(vec![of]));
+            seen.push(read[0].work_item_id.clone());
+            s.dealt_with(&turn, &read);
+            s.end(&turn, Outcome::Succeeded);
+        }
+        seen.sort();
+        let mut all = [one.to_string(), two.to_string()];
+        all.sort();
+        assert_eq!(seen, all);
+    }
+
+    #[test]
+    fn a_note_of_one_project_gets_to_the_others_only_as_the_owner_read_it() {
+        let s = space();
+        let bot = s.create(&draft("tests", &[s.a, s.b])).unwrap().id;
+        let (goal, _) = s.both(bot);
+        let knows = |of: Vec<ProjectId>| -> Vec<String> {
+            let told = block_on(s.pool.memory_for(bot, Some(of))).unwrap();
+            told.notes.into_iter().map(|note| note.text).collect()
+        };
+        let turn = s.about(bot, "keep it", &About::Project(s.a));
+        let kept = s
+            .notes(&turn, "Run the slow tests at night.", None, None)
+            .unwrap();
+        assert_eq!(kept.project_id, Some(s.a), "that is where it was learned");
+        assert!(why(s.notes(&turn, "x", Some(s.b), None)).contains("another project"));
+        let wish = |turn: &DelegatedSession, text: &str| {
+            block_on(s.pool.wish_for_all(turn.physical_session_id, text))
+        };
+        wish(&turn, "Slow tests belong into the night.").unwrap();
+        assert!(why(wish(&turn, "Another one.")).contains("not decided yet"));
+        s.rests_in(&turn, "ok", "a");
+        assert_eq!(knows(vec![s.b]), Vec::<String>::new());
+
+        let card = s
+            .cards()
+            .into_iter()
+            .find(|card| card.kind == "rules")
+            .unwrap();
+        assert_eq!(card.details["wanted"], "Slow tests belong into the night.");
+        block_on(s.pool.answer_rules(&card.card_id, true)).unwrap();
+        assert_eq!(knows(vec![s.b]), ["Slow tests belong into the night."]);
+        assert_eq!(knows(vec![]), ["Slow tests belong into the night."]);
+        assert_eq!(knows(vec![s.a]).len(), 2);
+
+        let turn = s.about(bot, "keep that", &About::Goal(goal));
+        for project in [None, Some(s.a)] {
+            assert!(
+                why(s.notes(&turn, "Both are late.", project, None)).contains("several projects")
+            );
+        }
+        wish(&turn, "Say no to this.").unwrap();
+        s.rests_in(&turn, "ok", "both");
+        let card = s
+            .cards()
+            .into_iter()
+            .find(|card| card.kind == "rules")
+            .unwrap();
+        block_on(s.pool.answer_rules(&card.card_id, false)).unwrap();
+        assert!(!knows(vec![s.a, s.b]).contains(&"Say no to this.".into()));
+
+        // Each is tidied up by itself, and what is for all is only compared with.
+        let turn = s.about(bot, "BETA words", &About::Project(s.b));
+        s.notes(&turn, "Beta is in Rust.", None, None).unwrap();
+        s.rests_in(&turn, "ok", "b");
+        let parts = block_on(s.pool.tidied_apart(bot)).unwrap();
+        assert!(
+            parts.contains(&Some(vec![s.a])) && parts.contains(&Some(vec![s.b])),
+            "{parts:?}"
+        );
+        let from = block_on(s.pool.untidy(bot, Some(vec![s.a]))).unwrap();
+        assert!(
+            from.said.iter().all(|one| !one.text.contains("BETA")),
+            "{:?}",
+            from.said
+        );
+        assert!(
+            from.memory
+                .notes
+                .iter()
+                .all(|note| note.text != "Beta is in Rust.")
+        );
+        let general = from
+            .memory
+            .notes
+            .iter()
+            .find(|note| note.project_id.is_none())
+            .unwrap();
+        let wish = |name: String| json!({ "op": "move", "notes": [name], "topic": "tests" });
+        let wishes = vec![wish(general.name()), wish(kept.name())];
+        let done = block_on(s.pool.tidy_memory(bot, from, wishes))
+            .unwrap()
+            .unwrap();
+        assert_eq!((done.moved, done.refused.len()), (1, 1), "{done:?}");
+        let left = block_on(s.pool.tidied_apart(bot)).unwrap();
+        assert!(
+            !left.contains(&Some(vec![s.a])) && left.contains(&Some(vec![s.b])),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn a_lead_of_several_projects_writes_for_one_only_from_what_is_there() {
+        let s = space();
+        let bot = s.create(&draft("tests", &[s.a, s.b])).unwrap().id;
+        let (goal, _) = s.both(bot);
+        let go = |turn: &DelegatedSession, goal, project| {
+            block_on(
+                s.pool
+                    .go_to_project(turn.physical_session_id, goal, project),
+            )
+        };
+        let turn = s.about(bot, "release it", &About::Goal(goal));
+        assert!(go(&turn, s.goal("Other"), s.a).is_err());
+        go(&turn, goal, s.b).unwrap();
+        go(&turn, goal, s.b).unwrap();
+        s.rests_in(&turn, "ALPHA-FACT blocks beta", "both");
+        let queue = block_on(s.pool.queue(bot)).unwrap();
+        let waits: Vec<_> = queue
+            .iter()
+            .filter(|one| one.status == QueueItemStatus::Pending)
+            .collect();
+        assert_eq!(waits.len(), 1, "asked twice, it goes once");
+        let turn = block_on(s.pool.dispatch(waits[0].queue_item_id))
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            (s.of(&turn), turn.resume_thread_id.as_ref()),
+            (Some(vec![s.b]), None)
+        );
+        assert!(!s.given(&turn).contains("ALPHA-FACT"));
+        let sql = "SELECT count(*) FROM timeline_events WHERE physical_session_id=? AND actor_kind='user'";
+        let said = s
+            .db()
+            .query_row(sql, [turn.physical_session_id.to_string()], |r| {
+                r.get::<_, i64>(0)
+            });
+        assert_eq!(said.unwrap(), 0, "no person said it");
+        assert!(s.notes(&turn, "x", None, None).is_err());
+        assert!(why(go(&turn, goal, s.a)).contains("several projects"));
+        s.rests_in(&turn, "ok", "b");
+        // Nobody else said what they talk about since.
+        assert_eq!(
+            block_on(s.pool.talks_about(bot, About::Same)).unwrap(),
+            sorted(vec![s.a, s.b])
+        );
     }
 }

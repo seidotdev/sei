@@ -1,5 +1,5 @@
 //! Model reads project only bounded, authorized content from a single SQLite snapshot.
-use super::{Result, StoreError, StorePool, writer::Writer};
+use super::{Result, StoreError, StorePool, scope, writer::Writer};
 use rusqlite::{OptionalExtension, named_params};
 use sei_types::{
     id::{AgentId, ProjectId},
@@ -208,7 +208,12 @@ pub(super) fn scope(
                     super::handoff::reset(tx, &id)?
                 }
                 SliceReader::Task { turn, task: about } => {
-                    let bot = super::bots::speaking(tx, &turn.to_string())?;
+                    let turn = turn.to_string();
+                    let bot = super::bots::speaking(tx, &turn)?;
+                    let within = scope::of_turn(tx, &turn)?;
+                    if !scope::shows(tx, within.as_deref(), &about.to_string())? {
+                        return Err(StoreError::Forbidden);
+                    }
                     let bot = bot.parse().map_err(|_| StoreError::Reconcile)?;
                     if task != Some(about) {
                         return Err(StoreError::Forbidden);
@@ -325,6 +330,12 @@ fn read_snapshot(
         Reader::Slice(SliceReader::Turn(_)) => ("1", SETTLED),
         Reader::Slice(SliceReader::Task { .. }) => ("e.agent_id=:source", SETTLED),
     };
+    // Only what the Bot said and heard about the same.
+    let within = match reader {
+        Reader::Slice(SliceReader::Turn(turn)) => scope::of_turn(tx, &turn.to_string())?,
+        _ => None,
+    };
+    let held = scope::held("e.physical_session_id", ":within");
     let words = serde_json::to_string(&query.words)?;
     let unconfirmed = super::dispatch::UNCONFIRMED_INPUT;
     let positions = super::dispatch::retry_positions("SELECT :segment");
@@ -342,7 +353,7 @@ fn read_snapshot(
          WHERE e.segment_id=:segment AND e.stream_seq BETWEEN :first AND :end_seq AND {whose}
            AND ({attribution}) AND NOT ({unconfirmed}) AND {settled} AND e.seq>:after AND (:before IS NULL OR e.seq<:before)
            AND e.codec=0 AND e.schema_version=1 AND {stream}
-           AND {SPEAKS}
+           AND {SPEAKS} AND {held}
            AND NOT EXISTS(SELECT 1 FROM json_each(:words) w WHERE e.kind LIKE 'tool.%'
                OR instr(lower(json_extract(e.payload_json,'$.text')),lower(w.value))=0)
            AND (:start IS NULL OR unixepoch(e.occurred_at)>=:start)
@@ -375,7 +386,7 @@ fn read_snapshot(
             ":source": source, ":task":query.task.map(|id| id.to_string()), ":segment": segment, ":end_seq": end_seq,
             ":first": first, ":after": after, ":before": query.before_seq,
             ":subagent": query.subagent_key, ":start": query.from_unix_seconds,
-            ":end": query.until_unix_seconds, ":words": words, ":limit": count + 1, ":turns": turns
+            ":end": query.until_unix_seconds, ":words": words, ":limit": count + 1, ":turns": turns, ":within": within
         })?;
         while let Some(row) = rows.next()? {
             if entries.len() == count as usize {

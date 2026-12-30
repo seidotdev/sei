@@ -4,9 +4,9 @@
 use super::*;
 use crate::interaction::invalid;
 use crate::worker::{Ended, Runtime, TurnHost};
-use sei_store::{StopStore, TimelineStore};
+use sei_store::{ScopeStore, StopStore, TimelineStore};
 use sei_types::store::{
-    BotView, Cause, DelegatedSession, DiaryQuery, SessionSummary, SliceReader, Usage,
+    BotView, Cause, DelegatedSession, DiaryQuery, SessionSummary, SliceReader, Usage, Within,
 };
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -243,12 +243,19 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
     };
     prepare(view, None, &choice.provider, false, &Value::Null).await?;
     let mut prompt = String::new();
+    let within = match &bot {
+        Some(bot) => {
+            let said = queue::about(view, bot, &params["about"], &question).await?;
+            view.store.talks_about(bot.id, said).await?
+        }
+        None => None,
+    };
     if let Some(bot) = &bot {
-        let board = crate::bots::overview(&view.store, bot).await?;
+        let board = crate::bots::overview(&view.store, bot, &within).await?;
         prompt.push_str(&format!("<board>\n{board:#}\n</board>\n\n"));
     }
     if beside {
-        let record = record(&view.store, about, SHOWN).await?;
+        let record = record(&view.store, about, SHOWN, &within).await?;
         prompt.push_str(&format!("<record>\n{}\n</record>\n\n", record));
     }
     let earlier = (earlier.iter())
@@ -270,7 +277,7 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
     prompt.push_str(&question);
     let mut instructions = told(bot.as_ref(), &target, beside);
     if let Some(bot) = &bot {
-        (instructions, _) = memory::instructions(view, bot, instructions).await?;
+        (instructions, _) = memory::instructions(view, bot, instructions, within).await?;
     }
     let (cwd, limits) = room(view)?;
     Ok(Asked {
@@ -347,11 +354,13 @@ fn told(bot: Option<&BotView>, target: &SessionSummary, beside: bool) -> String 
 }
 
 /// The newest part of what a conversation holds, as text, oldest first. It is read as it is now:
-/// from archives too, and without what was erased.
+/// from archives too, and without what was erased. Only what was said in turns that knew of nothing
+/// but what is `within`.
 pub(super) async fn record(
     store: &StorePool,
     source: AgentId,
     shown: usize,
+    within: &Within,
 ) -> Result<String, SeiError> {
     let mut parts: Vec<String> = Vec::new();
     let (mut size, mut before, mut left_out) = (0, None, None);
@@ -368,7 +377,9 @@ pub(super) async fn record(
         };
         let page = NonZeroU32::new(32).expect("at least one");
         let page = store.diary_slice(SliceReader::Owner, &query, page).await?;
-        for entry in &page.entries {
+        let all = page.entries.iter().map(|entry| entry.id).collect();
+        let held = store.said_within(within.clone(), all).await?;
+        for entry in page.entries.iter().filter(|one| held.contains(&one.id)) {
             let whole = entry.kind == "tool.result" || entry.truncated;
             let text = match whole {
                 false => entry.text.clone(),

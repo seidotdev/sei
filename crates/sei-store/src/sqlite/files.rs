@@ -432,6 +432,30 @@ fn wish(tx: &Transaction<'_>, turn: &str, path: &str, text: &str, why: &str) -> 
     Ok(())
 }
 
+/// One at a time, so that the owner sees each as it is.
+pub(super) fn wish_note(tx: &Transaction<'_>, bot: &str, turn: &str, text: &str) -> Result<()> {
+    let waits = tx
+        .prepare_cached("SELECT text FROM bot_rule_wishes WHERE bot_id=? AND path=?")?
+        .query_row((bot, MEMORY), |r| r.get::<_, String>(0))
+        .optional()?;
+    match waits {
+        Some(same) if same == text => return Ok(()),
+        Some(_) => {
+            return Err(StoreError::CannotRun(
+                "the user has not decided yet about the last note that you wanted for all projects",
+            ));
+        }
+        None => {}
+    }
+    tx.execute(
+        &format!(
+            "INSERT INTO bot_rule_wishes(id,bot_id,path,base,text,why,turn_id,made_at) VALUES(?,?,?,0,?,'',?,{NOW})"
+        ),
+        (format!("rul_{}", ulid::Ulid::generate()), bot, MEMORY, text, turn),
+    )?;
+    Ok(())
+}
+
 fn answer(tx: &Transaction<'_>, id: &str, take: bool) -> Result<()> {
     let sql = "SELECT bot_id,path,base,text,turn_id FROM bot_rule_wishes WHERE id=?";
     let wish: Option<(String, String, i64, String, String)> = tx
@@ -441,7 +465,9 @@ fn answer(tx: &Transaction<'_>, id: &str, take: bool) -> Result<()> {
         .optional()?;
     // A later suggestion for the same file has another ID.
     let (bot, path, base, text, turn) = wish.ok_or(CHANGED)?;
-    if take {
+    if take && path == MEMORY {
+        memory::for_all(tx, &bot, &turn, &text)?;
+    } else if take {
         if at(tx, Some(&bot), &path, None)?.version != base {
             return Err(CHANGED);
         }
@@ -475,6 +501,27 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     let mut cards = Vec::new();
     for row in rows {
         let ((card_id, bot), path, base, (text, why), (created_at, title)) = row?;
+        if path == MEMORY {
+            cards.push(FeedCard {
+                card_id,
+                kind: "rules".into(),
+                version: String::new(),
+                needs_you: true,
+                title: format!("{title} would like to note something for all of its projects"),
+                project_id: None,
+                work_item_id: None,
+                session_id: None,
+                lead: Some(bot),
+                options: vec![
+                    feed::option("approve", "Note it for all projects", None),
+                    feed::option("decline", "Do not note it", None),
+                ],
+                details: json!({ "path": path, "why": "whoever works with it in another project may see this then", "wanted": text }),
+                blocks: 0,
+                created_at,
+            });
+            continue;
+        }
         let now = at(db, Some(&bot), &path, None)?;
         let old = (now.version != base).then_some("the file was changed since it suggested this");
         cards.push(FeedCard {

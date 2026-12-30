@@ -1,7 +1,7 @@
 //! What work goes back to: what somebody said to a Bot, other work, or something outside. The words
 //! that a Task repeats are part of its objective, so whoever may read the Task reads them there. To
 //! read the message itself still needs the right to that conversation.
-use super::{Result, StoreError, bots, project::NOW, wording};
+use super::{Result, StoreError, bots, project::NOW, scope, wording};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{EventId, PhysicalSessionId, WorkItemId},
@@ -94,21 +94,24 @@ pub(super) fn inherit(tx: &Transaction<'_>, item: &str, from: &str) -> Result<()
     Ok(())
 }
 
-/// Where in the Bot's conversation a person said exactly this, the last time if more than once.
-fn find(tx: &Transaction<'_>, bot: &str, turn: Option<&str>, quote: &str) -> Result<String> {
+/// Where in the Bot's conversation a person said exactly this, the last time if more than once: in this
+/// very turn, or as far back as it knows.
+fn find(tx: &Transaction<'_>, bot: &str, turn: &str, now: bool, quote: &str) -> Result<String> {
+    let within = scope::of_turn(tx, turn)?;
     let found: Option<String> = tx
         .query_row(
             &format!(
-                "SELECT e.id FROM timeline_events e WHERE {SAID} AND (?2 IS NULL OR e.physical_session_id=?2)
-                   AND e.codec=0 AND instr(e.payload_json->>'$.text',?3)>0 ORDER BY e.seq DESC LIMIT 1"
+                "SELECT e.id FROM timeline_events e WHERE {SAID} AND (NOT ?4 OR e.physical_session_id=?2)
+                   AND e.codec=0 AND instr(e.payload_json->>'$.text',?3)>0 AND {} ORDER BY e.seq DESC LIMIT 1",
+                scope::held("e.physical_session_id", "?5")
             ),
-            (bot, turn, quote),
+            (bot, turn, quote, now, within),
             |r| r.get(0),
         )
         .optional()?;
-    found.ok_or(StoreError::CannotRun(match turn {
-        Some(_) => "the user did not say that in this turn; repeat it word for word",
-        None => "the user did not say that here; repeat it word for word",
+    found.ok_or(StoreError::CannotRun(match now {
+        true => "the user did not say that in this turn; repeat it word for word",
+        false => "the user did not say that here; repeat it word for word",
     }))
 }
 
@@ -154,7 +157,7 @@ pub(super) fn suggested(
 ) -> Result<()> {
     let mut began = true;
     for quote in checked(quotes)? {
-        let event = find(tx, bot, None, quote)?;
+        let event = find(tx, bot, turn, false, quote)?;
         record(
             tx,
             item,
@@ -229,7 +232,7 @@ pub(super) fn add(
     }
     let mut found = Vec::new();
     for quote in checked(quotes)? {
-        found.push((find(tx, &bot, Some(&turn), quote)?, quote));
+        found.push((find(tx, &bot, &turn, true, quote)?, quote));
     }
     let objective = with(objective.as_deref(), quotes)?;
     let new = Wording {

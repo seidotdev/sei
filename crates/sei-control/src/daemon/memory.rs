@@ -5,7 +5,7 @@ use crate::interaction::invalid;
 use sei_store::{FileStore, MemoryStore, ProjectStore, StopStore};
 use sei_types::{
     memory::{self, Memory, MemoryChange, NewNote, News, Told},
-    store::{BotView, Tidied},
+    store::{BotView, Tidied, Within},
 };
 use sha2::{Digest, Sha256};
 
@@ -106,14 +106,15 @@ pub(super) async fn change(
     Ok(shown(&after.await?))
 }
 
-/// All that a Bot is told about itself: its `role`, and its notes.
+/// All that a Bot is told about itself: its `role`, and its notes as far as they are `within`.
 pub(super) async fn instructions(
     shared: &Shared,
     bot: &BotView,
     role: String,
+    within: Within,
 ) -> Result<(String, Told), SeiError> {
     bot_files::look(shared).await;
-    let memory = shared.store.memory_for(bot.id).await?;
+    let memory = shared.store.memory_for(bot.id, within).await?;
     let role = role + &bot_files::told(&shared.store.files(Some(bot.id)).await?);
     let told = Told {
         role: data_encoding::HEXLOWER.encode(&Sha256::digest(&role)),
@@ -240,7 +241,38 @@ async fn tidied(shared: &Arc<Shared>, bot: &BotView) -> Result<Option<Tidied>, S
     if bot.paused_at.is_some() {
         return refused("this Bot is paused; `sei bot resume` lets it go on");
     }
-    let from = shared.store.untidy(bot.id).await?;
+    let parts = shared.store.tidied_apart(bot.id).await?;
+    if parts.is_empty() {
+        return refused("this Bot has no notes to tidy up");
+    }
+    let mut all: Option<Tidied> = None;
+    for within in parts {
+        let Some(one) = part(shared, bot, within).await? else {
+            return Ok(None);
+        };
+        all = Some(match all {
+            None => one,
+            Some(mut all) => {
+                all.version = one.version;
+                all.out += one.out;
+                all.moved += one.moved;
+                all.added += one.added;
+                all.refused.extend(one.refused);
+                all
+            }
+        });
+    }
+    Ok(all)
+}
+
+/// Tidy up what the Bot knows of one project, or without one.
+async fn part(
+    shared: &Arc<Shared>,
+    bot: &BotView,
+    within: Within,
+) -> Result<Option<Tidied>, SeiError> {
+    let refused = |why| Err(error(ErrorCode::Conflict, why));
+    let from = shared.store.untidy(bot.id, within).await?;
     let notes: String = (from.memory.notes.iter())
         .filter(|note| note.topic.is_none())
         .map(|note| {
@@ -260,7 +292,11 @@ async fn tidied(shared: &Arc<Shared>, bot: &BotView) -> Result<Option<Tidied>, S
         })
         .collect();
     let mut projects = shared.store.projects().await?;
-    projects.retain(|(project, _)| bot.projects.contains(&project.project_id));
+    projects.retain(|(project, _)| {
+        let id = project.project_id;
+        let held = from.within.as_ref().is_none_or(|of| of.contains(&id));
+        bot.projects.contains(&id) && held
+    });
     let projects: String = (projects.iter())
         .map(|(project, title)| {
             let one = json!({ "id": project.project_id, "name": checks::plain(title, 200) });

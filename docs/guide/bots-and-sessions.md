@@ -73,6 +73,18 @@ Storing an event and waking a Bot are separate choices. For each source a Bot li
 
 Each wake includes short summaries of the top new items, not just an unread count. Before starting a turn, Sei re-checks the trigger condition against current state: if the item was already handled, superseded by the agent's own push, or archived/deleted, the stale wake is discarded without spending tokens. Watchers also treat merge-queue removal, superseded check runs, and target deletion as terminal states so a Bot never waits forever, and changes to a Bot's configured provider or model apply on its next admitted turn. A Bot never handles the same event twice, even when two subscriptions deliver it, and your own actions (such as approving the Bot's pull request) do not wake it again. If a watcher keeps failing, it pauses and posts a Feed card instead of waking the Bot in a loop.
 
+### One Bot for Several Projects
+
+A specialist that works in several projects is one Bot, and you talk to it in one place. What it knows of one project does not get into its turns about another:
+
+- **Each turn is about something.** That is the project that you name in your message, or else what you last talked about. To say it yourself, use `sei bot send <bot> --project <project>` or `--no-project`. Before it answers, `sei bot send` says which one it is.
+- **It has only what belongs there:** what was said and found in turns about the same, its Tasks and notes there, and what it knows without a project. If you mean something from another project, name that one.
+- **A Goal across projects.** If the Bot leads the Goal and works in all of its projects, `--goal <goal-id>` lets it read all of them together, for example to compare two versions before a release. You see what it makes of that. Whoever works in one of the projects does not: to suggest a Task there, the Bot first goes on in that project alone, without what it read elsewhere.
+- **What it learns stays in the project.** If the Bot thinks that a note is good for all of its projects, a card shows you the exact text, and it counts only after you agree.
+- **When you take a project away** with `sei bot set <bot> --unbind <project-id>`, a turn about it stops. The project is not read any more. A message about it that still waited is paused, and so is what comes after it: take it back with `sei session queue recall <queue-id>`, or give the project back, and then let the rest go on with `sei session queue resume <bot-id>`.
+
+What a specialist did before Sei kept this apart, it does not remember by itself in later turns. It is still in its history, which you can read. Project coordinators and `@sei` work as before.
+
 ### When a Bot Is Stuck
 
 If two turns of a Bot in a row fail and end its conversation, for no reason that waiting or signing in helps with, a card asks whether to [start it over](../cli/commands.md#bots). You can allow that beforehand for one Bot with `sei bot policy restart <bot>`:

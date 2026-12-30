@@ -12,13 +12,14 @@ pub async fn ask(
     mode: &str,
     question: Option<String>,
     on: (Option<String>, Option<String>),
+    about: Value,
 ) -> Result<(), (u8, String)> {
     // Another agent has to say where it can be read what it wants to know.
     by_a_person().map_err(fail)?;
     let mut earlier: Vec<[String; 2]> = Vec::new();
     let mut answer = async |question: String| {
         let params = json!({ "target": target, "mode": mode, "question": question,
-            "earlier": earlier, "harness": on.0, "model": on.1 });
+            "earlier": earlier, "harness": on.0, "model": on.1, "about": about });
         let said: Value = call(home, "agent.ask", params, None).await.map_err(fail)?;
         let said = said["answer"].as_str().unwrap_or_default().to_owned();
         println!("{said}");

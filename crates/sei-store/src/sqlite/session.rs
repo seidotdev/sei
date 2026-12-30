@@ -301,7 +301,14 @@ fn resume(
     };
     super::followup::takes_input(tx, &req.session_id.to_string())?;
     let before = handoff::choice(tx, &req.session_id.to_string())?;
-    let mut resumed = reopen(tx, req.session_id, Some(&choice), Some(req.rebuild))?;
+    let within = super::scope::next(tx, &req.session_id.to_string())?;
+    let mut resumed = reopen(
+        tx,
+        req.session_id,
+        Some(&choice),
+        Some(req.rebuild),
+        within.as_deref(),
+    )?;
     if req.switch && before != choice {
         choose(tx, req.session_id, &choice)?;
         resumed.previous_choice = Some(before);
@@ -406,6 +413,7 @@ pub(super) fn reopen(
     session: AgentId,
     choice: Option<&Choice>,
     rebuild: Option<bool>,
+    within: Option<&str>,
 ) -> Result<DelegatedSession> {
     estop::refuse(tx, &session.to_string())?;
     let choice = match choice {
@@ -415,7 +423,8 @@ pub(super) fn reopen(
     // An idle Session whose latest vendor session closed with a thread continues it. One without
     // any, after a fork, a rewind or a purge, starts one: that was the point. Any other Session
     // at rest needs a new one, and only when that was asked for.
-    // On another harness or model its thread does not matter, only that its last turn did end.
+    // On another harness or model its thread does not matter, only that its last turn did end. The
+    // same goes for a turn of a specialist that is about something else.
     type Last = (
         Option<String>,
         String,
@@ -432,13 +441,13 @@ pub(super) fn reopen(
             "SELECT a.workspace_id,iif(a.kind='bot',a.id,a.parent_agent_id),
                (SELECT coalesce(max(ordinal),0) FROM physical_sessions WHERE agent_id=a.id),p.native_thread_id,
                p.host_id,
-               coalesce(p.provider=?2 AND (?3 IS NULL OR p.model IS ?3),0),p.id,p.account_ref,
+               coalesce(p.provider=?2 AND (?3 IS NULL OR p.model IS ?3) AND p.scope_json IS ?4,0),p.id,p.account_ref,
                a.status='idle' AND (p.id IS NULL OR (p.status='closed' AND p.native_thread_id IS NOT NULL)
-                 OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3)))
+                 OR NOT (p.provider=?2 AND (?3 IS NULL OR p.model IS ?3) AND p.scope_json IS ?4))
              FROM agents a LEFT JOIN physical_sessions p ON p.id=a.active_physical_session_id
              LEFT JOIN workspaces w ON w.id=a.workspace_id AND w.archived_at IS NULL AND w.deleted_at IS NULL
              WHERE a.id=?1 AND iif(a.kind='bot',a.paused_at IS NULL,w.id IS NOT NULL) AND a.status IN ('idle','error') AND a.deleted_at IS NULL",
-            (session.to_string(), &choice.provider, &choice.model),
+            (session.to_string(), &choice.provider, &choice.model, within),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
         .optional()?
@@ -461,7 +470,7 @@ pub(super) fn reopen(
     }
     let left = match same || rebuild {
         true => None,
-        false => handoff::left(tx, session, &choice, host.as_deref())?,
+        false => handoff::left(tx, session, &choice, host.as_deref(), within)?,
     };
     let thread = match &left {
         Some(left) => Some(left.thread.clone()),
@@ -483,9 +492,9 @@ pub(super) fn reopen(
     };
     let physical: PhysicalSessionId = new_id("psn_");
     tx.execute(
-        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,model,account_ref,host_id,status,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,?,'delivering',{NOW},{NOW})"),
-        (physical.to_string(), session.to_string(), ordinal + 1, &provider, &model, account, host),
+        &format!("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,model,account_ref,host_id,scope_json,status,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,'delivering',{NOW},{NOW})"),
+        (physical.to_string(), session.to_string(), ordinal + 1, &provider, &model, account, host, within),
     )?;
     tx.execute(
         &format!("UPDATE agents SET status='running',active_physical_session_id=?,updated_at={NOW} WHERE id=?"),
