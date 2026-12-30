@@ -331,7 +331,7 @@ const NAMED: &str = "d.read_at IS NOT NULL AND d.go_at IS NULL AND d.fulfillment
 /// may start.
 const ABOUT: &str = "(EXISTS(SELECT 1 FROM work_items s JOIN work_items w ON w.id=d.work_item_id
       WHERE s.id=?3 AND s.lifecycle='open' AND s.cancel_at IS NULL AND s.plan_status IN ('draft','ready')
-        AND ((s.proposed_in=?2 AND s.created_at>=d.read_at) OR (d.duty_kind='patrol' AND s.plan_status='draft' AND EXISTS(SELECT 1 FROM json_each(d.members_json) WHERE value=s.id)))
+        AND ((s.proposed_in=?2 AND EXISTS(SELECT 1 FROM json_each(s.work_refs_json,'$.after') WHERE value=d.id)) OR (d.duty_kind='patrol' AND s.plan_status='draft' AND EXISTS(SELECT 1 FROM json_each(d.members_json) WHERE value=s.id)))
         AND CASE WHEN s.goal_id IS NULL THEN s.project_id IN (SELECT o.project_id FROM work_items o WHERE w.id IN (o.id,o.goal_id,o.parent_id))
           ELSE s.goal_id IN (w.id,w.goal_id) END)
     OR EXISTS(SELECT 1 FROM gates q JOIN work_items w ON w.id=d.work_item_id
@@ -547,6 +547,18 @@ fn looked(tx: &Transaction<'_>, turn: &str, duties: &[String]) -> Result<()> {
              AND id IN (SELECT d.id FROM coordination_duties d WHERE {OF_TURN})"
         ),
         (&lead, turn, serde_json::to_string(duties)?),
+    )?;
+    Ok(())
+}
+
+/// The turn suggests `task`, and what it has read by now is what that can be an answer to.
+pub(super) fn suggested(tx: &Transaction<'_>, lead: &str, turn: &str, task: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{{}}'),'$.after',json((
+               SELECT json_group_array(d.id) FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NOT NULL))) WHERE id=?3 AND proposed_in=?2"
+        ),
+        (lead, turn, task),
     )?;
     Ok(())
 }

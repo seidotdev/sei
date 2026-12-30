@@ -2322,14 +2322,14 @@ fn a_suggestion_settles_exactly_what_it_is_about_without_a_word() {
     ] {
         assert!(why(s.through(&turn, &duties, &by)).contains("none of these"));
     }
-    let made = |at: &str| {
-        let sql = format!("UPDATE work_items SET created_at={at} WHERE id=?");
-        s.db().execute(&sql, [next.to_string()]).unwrap();
-    };
-    made("'2020-01-01T00:00:00.000Z'");
-    let before = s.through(&turn, &[one], &next.to_string());
-    assert!(before.is_err(), "it was no answer to what it read later");
-    made("strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+    // What it suggested before it had read of this is no answer to it, until it says so again.
+    let early = "UPDATE work_items SET work_refs_json=NULL WHERE id=?";
+    s.db().execute(early, [next.to_string()]).unwrap();
+    assert!(s.through(&turn, &[one], &next.to_string()).is_err());
+    let again = s.propose(&turn, "next", s.a, "What comes next").unwrap();
+    assert_eq!(again, next);
+    // It may look at the board once more after that.
+    s.reads_now(turn.physical_session_id);
     s.through(&turn, &[one], &next.to_string()).unwrap();
     s.through(&turn, &[one], &next.to_string()).unwrap();
     assert_eq!(s.card(next).details["follows"][0]["title"], "one");
@@ -4816,7 +4816,12 @@ fn a_correction_must_name_the_newest_version() {
         assert!(why(corrects(&old, title)).contains(&at(3)), "{old}");
     }
     // It does not say what it read, even if it says what the newest one does.
-    for (old, title) in [(id, "four"), (id, "three"), (&at(999), "three")] {
+    for (old, title) in [
+        (id, "four"),
+        (id, "three"),
+        (&at(999), "three"),
+        (&at(0), "one"),
+    ] {
         assert!(corrects(old, title).is_err(), "{old}");
     }
     assert_eq!(versions(&s, task_id).len(), 3);
@@ -9250,6 +9255,20 @@ fn a_person_accepts_exactly_what_they_saw_and_knows_what_did_not_pass() {
     let seen = s.card(one).version;
     check("c", "make c");
     assert!(accept("stale", &seen).is_err(), "it saw another check");
+
+    // What was rejected is erased as well, and the card before that is worth nothing.
+    let kept = |gone: Option<&str>| {
+        let all = json!([{ "artifact_id": "art_x", "version": 1, "kind": "finding", "title": "", "summary": "",
+            "digest": "", "state": "rejected", "gone": gone, "visibility": "restricted", "turn": "" }]);
+        let sql = "UPDATE work_items SET artifacts_json=? WHERE id=?";
+        s.db()
+            .execute(sql, (all.to_string(), one.to_string()))
+            .unwrap();
+    };
+    kept(None);
+    let seen = s.card(one).version;
+    kept(Some("erased"));
+    assert_ne!(s.card(one).version, seen);
 
     // Nobody says so by accident, and nothing goes on before.
     let refused = s.set("blind", one, WorkItemChange::Complete);

@@ -94,7 +94,9 @@ fn version(db: &Connection, id: &str) -> Result<String> {
         };
         json!([row.run, row.outcome, snapshot])
     };
-    let gone = results::gone(db, id)?;
+    let gone: Vec<String> = (results::gone(db, id)?.into_iter())
+        .map(|(of, _)| of)
+        .collect();
     // Without any, it is what it always was, so that no review is asked for twice.
     let about = match gone.is_empty() {
         true => json!([of.criteria, left]),

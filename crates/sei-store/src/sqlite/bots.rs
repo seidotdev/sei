@@ -621,7 +621,9 @@ fn propose(
     let key = format!("{turn}:{key}");
     let digest = canonical_content_sha256(&serde_json::to_value(asked)?)?;
     if let Some(json) = session::prior_receipt(tx, &bot, &key, PROPOSE, &digest)? {
-        return Ok(serde_json::from_str(&json)?);
+        let id: WorkItemId = serde_json::from_str(&json)?;
+        duties::suggested(tx, &bot, &turn, &id.to_string())?;
+        return Ok(id);
     }
     let project = asked.project_id.to_string();
     if !asked.race.is_empty() && asked.budget.is_none() {
@@ -658,6 +660,7 @@ fn propose(
                 id
             }
         };
+        duties::suggested(tx, &bot, &turn, &id)?;
         let id: WorkItemId = id.parse().map_err(|_| StoreError::Reconcile)?;
         session::receipt(tx, &bot, &key, PROPOSE, &digest, &id)?;
         return Ok(id);
@@ -692,6 +695,7 @@ fn propose(
     if let Some(budget) = &asked.budget {
         budget::set(tx, &id.to_string(), budget)?;
     }
+    duties::suggested(tx, &bot, &turn, &id.to_string())?;
     session::receipt(tx, &bot, &key, PROPOSE, &digest, &id)?;
     Ok(id)
 }

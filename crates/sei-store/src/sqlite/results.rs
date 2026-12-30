@@ -48,15 +48,16 @@ pub(super) fn rejected(of: &str) -> String {
 }
 
 /// What was handed in for this Task or Goal, or for what it consists of, and does not count any
-/// more.
-pub(super) fn gone(db: &Connection, id: &str) -> Result<Vec<String>> {
+/// more, each with why.
+pub(super) fn gone(db: &Connection, id: &str) -> Result<Vec<(String, String)>> {
     let mut query = db.prepare_cached(
         "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
            SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
-         SELECT x.value->>'$.artifact_id' || '@' || (x.value->>'$.version') FROM tree JOIN work_items w ON w.id=tree.id,
+         SELECT x.value->>'$.artifact_id' || '@' || (x.value->>'$.version'),
+           concat_ws(' ',nullif(x.value->>'$.state','submitted'),x.value->>'$.gone') FROM tree JOIN work_items w ON w.id=tree.id,
            json_each(w.artifacts_json) x WHERE (x.value->>'$.state'='rejected' OR x.value->>'$.gone' IS NOT NULL) ORDER BY 1",
     )?;
-    let gone = query.query_map([id], |r| r.get(0))?;
+    let gone = query.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(gone.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -362,9 +363,8 @@ fn add(
                 e.artifact_id == newest.artifact_id
                     && format!("{}@{}", e.artifact_id, e.version - 1) == old
             });
-            // Said again of the newest itself, it is nothing new.
-            let itself = || Some(newest).filter(|e| e.reference() == old);
-            let again = next.or_else(itself).filter(same);
+            let was = entries.iter().any(|e| e.reference() == old);
+            let again = next.or(Some(newest)).filter(|e| was && same(e));
             if again.is_none() {
                 corrects(newest, old)?;
             }
