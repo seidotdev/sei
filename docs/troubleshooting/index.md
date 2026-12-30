@@ -28,7 +28,7 @@ Sei diagnoses connection issues step by step:
 
 1. **Daemon running?** Run `sei daemon status` on your host computer.
 2. **Device still paired?** Run `sei device list` and verify your phone or laptop has not been revoked.
-3. **Network path reachable?** Sei automatically tries LAN → Tailscale / direct IP → encrypted Relay. If a corporate firewall blocks direct paths, name a relay with `sei space set-relay <url>`. `sei host ping <name>` shows how each path went (see [Relay Troubleshooting](../relay.md#troubleshooting)).
+3. **Network path reachable?** Sei automatically tries LAN → Tailscale / direct IP → encrypted Relay. If a corporate firewall blocks direct paths, use the official relay with `sei relay login`, or name your own with `sei space set-relay <url>`. `sei host ping <name>` shows how each path went (see [Relay Troubleshooting](../relay.md#troubleshooting)).
 4. **Clock skew?** Make sure automatic date & time is enabled on both devices. A relay refuses an invitation from a computer whose clock is wrong.
 5. **Upgraded from 0.1?** Then each device has to be [paired once more](#after-an-upgrade-from-01).
 

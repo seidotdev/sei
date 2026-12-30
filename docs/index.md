@@ -26,7 +26,7 @@
 ## Multi-Machine Setup
 
 - **[Multi-Machine Setup](./multi-machine/overview.md)** — Grow seamlessly from one computer to a multi-machine fleet of remote Workers and use several Spaces side by side.
-- **[Relay & Self-Hosting](./relay.md)** — Connect across firewalls without port forwarding, through a relay that you run yourself. A free public one is planned.
+- **[Relay & Self-Hosting](./relay.md)** — Connect across firewalls without port forwarding, through the free official relay or one that you run yourself.
 - **[Notices on Your Phone](./push.md)** — For applications: let a gateway wake a phone without letting it read anything.
 
 ---

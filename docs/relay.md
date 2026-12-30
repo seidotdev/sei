@@ -1,6 +1,6 @@
 # Relay
 
-**Sei Relay** lets your phone, laptop, and remote Workers reach your `sei daemon` from any network — without opening firewall ports, setting up a VPN, or signing into a cloud account.
+**Sei Relay** lets your phone, laptop, and remote Workers reach your `sei daemon` from any network — without opening firewall ports or setting up a VPN. Use the free official one, or run your own, which needs no account.
 
 ---
 
@@ -35,13 +35,25 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 - **Zero-knowledge relay**: The relay server only forwards encrypted packets. Even if a relay server is compromised, it cannot read your code or modify messages without detection. It does see which devices and Spaces talk to each other, from which network addresses, when, and how much passes.
 - **Zero-account public-key pairing**: Pair devices directly via QR code or a one-time pairing link — first-time pairing uses the same end-to-end encrypted connection, on which an unknown device can do nothing but use its one-time invitation, and the relay never sees plaintext data.
 - **Instant, authenticated per-device revocation**: If you lose your phone, revoke just that device (`sei device revoke <id>`) — its connection is terminated within a second without affecting your other devices. A device learns that it was revoked only from the Space itself, over the encrypted connection, so a relay cannot make it believe that.
-- **Off by default on fresh installs**: A Space uses a relay only once you named one. Running `sei daemon start --offline` disables all external relay traffic completely.
+- **Off by default on fresh installs**: A Space uses a relay only once you named one or signed in to the official one. Running `sei daemon start --offline` disables all external relay traffic completely.
 
 ---
 
 ## Using a Relay
 
-> A free official relay is planned. The owner of a Space will have to sign in there once, with `sei relay login`, and no device ever has to. A device that was away meanwhile finds the Space with `sei space retry <name>`. It does not run yet, so for now [run your own](#self-hosting-sei-relay-100-open-source) and [name it](#pointing-sei-daemon-to-your-self-hosted-relay).
+### The Official Relay
+
+It is free, and the owner of a Space signs in there once:
+
+```bash
+sei relay login
+```
+
+Open the address that it prints in any browser, sign in with Google, GitHub, Apple or a code by mail, and enter the code. Go on only if the page shows the same fingerprint as the terminal. The Space uses the relay from then on. Devices never sign in, and those that are paired need no new pairing. A device that was away meanwhile finds the Space with `sei space retry <name>`.
+
+- **What it sees**: which Spaces and devices of an account talk to each other, from which network addresses, when, and how much. It cannot read what they send. The [privacy policy](https://sei.dev/privacy) says what is kept, and for how long.
+- **What it promises**: it is shared, so each account has a limit for speed and for a day, and it can be closed or down. Direct connections and your local network go on without it.
+- **Leave it** with `sei relay logout`.
 
 ### Enable via the Desktop App (planned)
 
@@ -49,7 +61,7 @@ Your `sei daemon` makes an **outbound** connection to the relay, and your phone 
 2. Turn on **Enable Relay**.
 3. Click **Pair Device** and scan the QR code from your phone or another computer.
 
-### Enable via the CLI
+### Use Your Own Relay via the CLI
 
 ```bash
 sei space set-relay https://relay.example.com
@@ -69,7 +81,7 @@ Pairing works across different networks, for example between your Mac at home an
 
 ## Self-Hosting `sei-relay` (100% Open Source)
 
-`sei-relay` is **100% open source** and is the same program that the official relay will run. It has [its own repository](https://github.com/seidotdev/sei-relay). You need a computer that your devices reach from wherever they are, a name for it, and a certificate that browsers and phones trust.
+`sei-relay` is **100% open source** and is the same program that the official relay runs. It has [its own repository](https://github.com/seidotdev/sei-relay). You need a computer that your devices reach from wherever they are, a name for it, and a certificate that browsers and phones trust.
 
 There is no released version yet, so build it there with Docker, as its [README](https://github.com/seidotdev/sei-relay#run-your-own) says. Open TCP 443 and UDP 7842 on that computer, and start it:
 
