@@ -1,0 +1,235 @@
+//! A lead can give up a duty only once the host can wake its successor.
+use super::{
+    DutyWait, INCLUDING_WAITS, NOW, Result, StoreError, WaitOrigin, bots, canonical_content_sha256,
+    follow, wake,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+use sei_types::store::WaitFor;
+use serde_json::json;
+
+fn instant(value: &mut String) -> Result<()> {
+    let at: jiff::Timestamp = value.parse().map_err(|_| StoreError::InvalidEvent)?;
+    *value = format!("{at:.3}");
+    if value.len() != 24 {
+        return Err(StoreError::InvalidEvent);
+    }
+    Ok(())
+}
+
+fn normalize(wait: &mut DutyWait) -> Result<()> {
+    instant(&mut wait.until)?;
+    // EventView retains at most 200 bytes per field. Never match a truncated prefix.
+    let valid = |s: &str| !s.trim().is_empty() && s.len() <= 196 && !s.contains(char::is_control);
+    match &mut wait.condition {
+        WaitFor::Time { at } => {
+            instant(at)?;
+            if *at > wait.until {
+                return Err(StoreError::InvalidEvent);
+            }
+        }
+        WaitFor::Event {
+            since,
+            thread,
+            event,
+            channel,
+        } => {
+            instant(since)?;
+            if *since > wait.until || ![channel, thread, event].iter().all(|s| valid(s)) {
+                return Err(StoreError::InvalidEvent);
+            }
+        }
+        WaitFor::Merged { link } if !valid(link) => return Err(StoreError::InvalidEvent),
+        WaitFor::Workflow { flow } if !valid(flow) => return Err(StoreError::InvalidEvent),
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn handoff(
+    tx: &Transaction<'_>,
+    turn: &str,
+    duty: &str,
+    mut wait: DutyWait,
+) -> Result<String> {
+    normalize(&mut wait)?;
+    let lead = bots::speaking(tx, turn)?;
+    let prior = tx.query_row(&format!(
+        "SELECT d.work_item_id,d.fulfillment_ref FROM coordination_duties d
+         WHERE {INCLUDING_WAITS} AND d.id=?3 AND d.duty_kind IN ('batch_fanin','exception') AND d.read_at IS NOT NULL
+           AND d.go_at IS NULL AND (d.fulfillment_kind IS NULL OR d.fulfillment_kind='wait')"),
+        (&lead,turn,duty), |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
+    let (work, old) = prior.ok_or(StoreError::Fenced)?;
+    if let Some(id) = old {
+        let same = tx
+            .prepare_cached(
+                "SELECT 1 FROM coordination_duties d WHERE id=? AND duty_kind='follow_up'
+            AND lead_agent_id=? AND watch_json->>'$.until'=? AND watch_json->'$.condition'=?
+            AND suspended_reason IS NULL AND EXISTS(SELECT 1 FROM allowed_waits a WHERE a.id=d.id)",
+            )?
+            .exists((&id, &lead, &wait.until, json!(wait.condition).to_string()))?;
+        return if same {
+            Ok(id)
+        } else {
+            Err(StoreError::KeyConflict)
+        };
+    }
+    let id = insert(tx, &work, "handoff", Some(&lead), None, &wait)?;
+    follow(tx, duty, "wait", &id)?;
+    Ok(id)
+}
+
+pub(super) fn register(
+    tx: &Transaction<'_>,
+    key: &str,
+    work: &str,
+    origin: WaitOrigin,
+    mut wait: DutyWait,
+) -> Result<String> {
+    if key.trim().is_empty() || key.len() > 200 {
+        return Err(StoreError::InvalidEvent);
+    }
+    normalize(&mut wait)?;
+    let (kind, bot, device) = match origin {
+        WaitOrigin::Owner(None) => ("owner", None, None),
+        WaitOrigin::Owner(Some(id)) => ("device", None, Some(id.to_string())),
+        WaitOrigin::Bot(id) => ("bot", Some(id.to_string()), None),
+    };
+    let caller = format!(
+        "follow_up/{kind}/{}",
+        bot.as_deref().or(device.as_deref()).unwrap_or_default()
+    );
+    let digest = canonical_content_sha256(&json!([work, wait]))?;
+    let prior = tx
+        .query_row(
+            "SELECT payload_sha256,response_json FROM rpc_idempotency_receipts
+        WHERE kind='task_submit' AND caller_key=? AND idempotency_key=?",
+            (&caller, key),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((before, answer)) = prior {
+        if before != digest {
+            return Err(StoreError::KeyConflict);
+        }
+        let id: String = serde_json::from_str(&answer)?;
+        check(tx, &id)?;
+        if let Some(bot) = bot
+            && !tx
+                .prepare_cached("SELECT 1 FROM coordination_duties WHERE id=? AND lead_agent_id=?")?
+                .exists((&id, bot))?
+        {
+            return Err(StoreError::Fenced);
+        }
+        return Ok(id);
+    }
+    let id = insert(tx, work, kind, bot.as_deref(), device.as_deref(), &wait)?;
+    tx.execute("INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json)
+        VALUES('task_submit',?,?,'duty.follow_up',?,'completed',?)",(&caller,key,digest,serde_json::to_string(&id)?))?;
+    Ok(id)
+}
+
+fn check(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    if !tx.prepare_cached("SELECT 1 FROM allowed_waits a JOIN coordination_duties d ON d.id=a.id WHERE a.id=? AND d.suspended_reason IS NULL")?.exists([id])? {
+        return Err(StoreError::Fenced);
+    }
+    Ok(())
+}
+
+fn insert(
+    tx: &Transaction<'_>,
+    work: &str,
+    kind: &str,
+    bot: Option<&str>,
+    device: Option<&str>,
+    wait: &DutyWait,
+) -> Result<String> {
+    let (lead, project) = tx
+        .query_row(
+            &format!(
+            "SELECT owner_agent_id,project_id FROM work_items
+        WHERE id=?1 AND lifecycle='open' AND cancel_at IS NULL AND owner_agent_id IS NOT NULL AND project_id IS NOT NULL
+        AND (?2 IS NULL OR owner_agent_id=?2) AND (?3<>'bot' OR kind='goal' OR goal_id IS NOT NULL)
+        AND ?4>{NOW}"),
+            (work, bot, kind, &wait.until),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::CannotRun("a wait needs open work, a lead and a future deadline"))?;
+    let mut watch = json!(wait);
+    watch["project"] = json!(project);
+    watch["recipient"] = json!("current_lead");
+    watch["action"] = json!(if matches!(kind, "owner" | "device") {
+        "notify_owner"
+    } else {
+        "recheck"
+    });
+    watch["actor"] = json!(bot);
+    let fingerprint = canonical_content_sha256(&json!([work, kind, device, watch]))?;
+    if let Some(id)=tx.query_row("SELECT id FROM coordination_duties WHERE watch_key=? AND duty_kind='follow_up' AND status IN ('watching_batch','awaiting_fulfillment','escalated')",
+        [&fingerprint], |r|r.get::<_,String>(0)).optional()? {
+        check(tx,&id)?;
+        return Ok(id);
+    }
+
+    // Look back in the same write transaction that installs the watch.
+    let matched: Option<String> = match &wait.condition {
+        WaitFor::Event { channel, event, thread, since } => tx.query_row(
+            &format!(
+            "SELECT response_json->>'$.at' FROM rpc_idempotency_receipts
+             WHERE kind='webhook_replay' AND caller_key=? AND method='channel.message' AND expires_at>{NOW}
+               AND response_json->>'$.thread'=? AND response_json->>'$.kind'=?
+               AND julianday(response_json->>'$.at') BETWEEN julianday(?) AND julianday(?) ORDER BY seq LIMIT 1"),
+            (channel, thread, event, since, &wait.until), |r| r.get(0),
+        ).optional()?,
+        WaitFor::Merged { link } => tx.query_row(
+            "SELECT updated_at FROM external_links WHERE id=? AND state='merged' AND julianday(updated_at)<=julianday(?)",
+            (link, &wait.until), |r| r.get(0),
+        ).optional()?,
+        WaitFor::Workflow { flow } => tx.query_row(
+            "SELECT updated_at FROM plugin_flows WHERE id=? AND phase IN ('done','ended') AND julianday(updated_at)<=julianday(?)",
+            (flow, &wait.until), |r| r.get(0),
+        ).optional()?,
+        _ => None,
+    };
+    let next = match &wait.condition {
+        WaitFor::Time { at } => at,
+        _ => &wait.until,
+    };
+    let id = format!("dty_{}", ulid::Ulid::generate());
+    tx.execute(&format!("INSERT INTO coordination_duties
+        (id,work_item_id,batch_id,duty_kind,lead_agent_id,status,created_at,updated_at,trigger_key,watch_json,watch_key,
+         origin_kind,origin_device_id,next_delivery_at,matched_at)
+        VALUES(?1,?2,?1,'follow_up',?3,'watching_batch',{NOW},{NOW},'wait/'||?1,?4,?5,?6,?7,iif(?9 IS NULL,?8,{NOW}),?9)"),
+        params![id,work,lead,watch.to_string(),fingerprint,kind,device,next,matched])?;
+    check(tx, &id)?;
+    Ok(id)
+}
+
+pub(super) fn due(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute("UPDATE coordination_duties AS d SET suspended_reason='authority',admitted_ref=NULL,generation=generation+1
+        WHERE duty_kind='follow_up' AND status='awaiting_fulfillment' AND suspended_reason IS NULL
+          AND NOT EXISTS(SELECT 1 FROM allowed_waits a WHERE a.id=d.id)",[])?;
+    let rows = tx
+        .prepare_cached(&format!(
+        "SELECT id,matched_at IS NOT NULL OR watch_json->>'$.condition.kind'='time',EXISTS(SELECT 1 FROM allowed_waits a WHERE a.id=d.id)
+         FROM coordination_duties d WHERE duty_kind='follow_up' AND status='watching_batch'
+           AND suspended_reason IS NULL AND next_delivery_at<={NOW} ORDER BY next_delivery_at LIMIT 64"))?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, hit, allowed) in rows {
+        if allowed {
+            wake(
+                tx,
+                &id,
+                if hit {
+                    "follow_up_hit"
+                } else {
+                    "follow_up_due"
+                },
+            )?;
+        } else {
+            tx.execute("UPDATE coordination_duties SET suspended_reason='authority',generation=generation+1 WHERE id=?",[id])?;
+        }
+    }
+    Ok(())
+}

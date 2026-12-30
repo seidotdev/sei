@@ -257,6 +257,18 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 schema: schema(
                     json!({ "duties": { "type": "array", "items": { "type": "string" }, "minItems": 1,
                         "description": "The `duty_id` of each" },
+                        "wait": { "type":"object", "additionalProperties":false,
+                            "description":"Hand one read batch or exception to the host instead of through. Wake the current lead on the fact or by until. Use absolute RFC3339 dates.",
+                            "required":["condition","until"], "properties":{
+                                "until":text("Final deadline"),
+                                "condition":{"type":"object","required":["kind"],"properties":{
+                                    "kind":{"type":"string","enum":["time","completed","merged","event","workflow"]},
+                                    "at":text("time: when to wake"), "link":text("merged: workspace PR link id"),
+                                    "channel":text("event: channel id"), "thread":text("event: exact thread"),
+                                    "event":text("event: exact event kind"), "since":text("event: earliest occurrence"),
+                                    "flow":text("workflow: flow id")
+                                }}
+                            }},
                         "through": text("If what you suggested or asked in this turn is what comes \
                             next for each of these: its `work_item_id` or `gate_id`. Then you \
                             need not say more") }),

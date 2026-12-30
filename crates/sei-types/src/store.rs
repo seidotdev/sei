@@ -4523,8 +4523,59 @@ pub struct Sharing {
     pub read: bool,
 }
 
+/// Facts the host can verify without letting an event run anything.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WaitFor {
+    Time {
+        at: String,
+    },
+    Completed,
+    Merged {
+        link: String,
+    },
+    Event {
+        channel: String,
+        thread: String,
+        event: String,
+        since: String,
+    },
+    Workflow {
+        flow: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DutyWait {
+    pub condition: WaitFor,
+    pub until: String,
+}
+
+/// Supplied by the host, never taken from model arguments.
+#[derive(Clone, Copy, Debug)]
+pub enum WaitOrigin {
+    Owner(Option<crate::id::DeviceId>),
+    Bot(AgentId),
+}
+
 /// Who follows up on what was sent out. Nothing here starts a run of a Goal.
 pub trait DutyStore {
+    /// Hand one duty the current lead read to the host in the same transaction.
+    async fn hand_off_wait(
+        &self,
+        turn: PhysicalSessionId,
+        duty: String,
+        wait: DutyWait,
+    ) -> StoreResult<String>;
+    /// Register an independent reminder. A retry returns the original identity even after delivery.
+    async fn follow_up(
+        &self,
+        key: &str,
+        work: crate::id::WorkItemId,
+        origin: WaitOrigin,
+        wait: DutyWait,
+    ) -> StoreResult<String>;
     /// Watch over `tasks`, parts of `work_item`, before the first of them runs. Its lead is woken
     /// once, when all of them came back, and at once for each that failed. Returns the batch.
     async fn watch_batch(

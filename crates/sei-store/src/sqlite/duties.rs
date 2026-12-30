@@ -1,6 +1,8 @@
 //! Who has to follow up on what came back, and by when. A duty hangs on a Goal or on the Task that
 //! was split up, never on a run of its own. Its row is also what wakes the lead, so neither a
 //! restart nor a late result can lose it or do it twice.
+mod wait;
+
 use super::{
     Result, StoreError, StorePool, authorization, bots, feed, graph, handoff, patrols,
     project::{NOW, new_id},
@@ -13,7 +15,9 @@ use sei_types::{
     event::Outcome,
     id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
-    store::{DutyStore, DutyWake, GoOn, Heard, StoreCaller, StoreResult, Woken},
+    store::{
+        DutyStore, DutyWait, DutyWake, GoOn, Heard, StoreCaller, StoreResult, WaitOrigin, Woken,
+    },
 };
 use serde_json::json;
 use std::time::Duration;
@@ -269,6 +273,7 @@ pub(super) fn changed(tx: &Transaction<'_>, item: &str, what: &str) -> Result<()
 }
 
 fn wake_leads(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
+    wait::due(tx)?;
     shown(tx, None)?;
     let leads: Vec<String> = tx
         .prepare(&format!(
@@ -316,11 +321,23 @@ fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
         .collect()
 }
 
-/// What the turn `?2` of the lead `?1` was woken for.
-pub(super) const OF_TURN: &str =
-    "d.status='awaiting_fulfillment' AND d.lead_agent_id=?1 AND d.admitted_ref IN (
-    SELECT q.id FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
-    WHERE q.agent_id=?1 AND q.origin_host=1 AND e.physical_session_id=?2)";
+/// Bind a delivery to its physical turn. A different lead or a revoked source fences it.
+macro_rules! taken {
+    ($status:literal) => {
+        concat!(
+            $status,
+            " AND d.suspended_reason IS NULL AND d.lead_agent_id=?1
+        AND (d.duty_kind<>'follow_up' OR EXISTS(SELECT 1 FROM allowed_waits a WHERE a.id=d.id))
+        AND d.admitted_ref IN (
+          SELECT q.id FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
+          WHERE q.agent_id=?1 AND q.origin_host=1 AND e.physical_session_id=?2)"
+        )
+    };
+}
+
+pub(super) const OF_TURN: &str = taken!("d.status='awaiting_fulfillment'");
+const INCLUDING_WAITS: &str =
+    taken!("(d.status='awaiting_fulfillment' OR d.fulfillment_kind='wait')");
 
 /// What the lead read in the turn `?2` and named as dealt with by what it says, unless its Task goes
 /// on instead.
@@ -372,7 +389,7 @@ pub(super) fn turn_ended(
             )
             .optional()?;
         let mut dealt: bool = tx.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM coordination_duties d WHERE {OF_TURN} AND (d.go_at IS NOT NULL OR ({shows})))"),
+            &format!("SELECT EXISTS(SELECT 1 FROM coordination_duties d WHERE {INCLUDING_WAITS} AND (d.go_at IS NOT NULL OR ({shows})))"),
             (&of.0, &of.1, true),
             |r| r.get(0),
         )?;
@@ -510,7 +527,7 @@ fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
     let lead = bots::speaking(tx, turn)?;
     let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
         .prepare_cached(&format!(
-            "SELECT w.id,{},d.wake_reason,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
+            "SELECT w.id,{},CASE WHEN d.duty_kind='follow_up' THEN json_object('reason',d.wake_reason,'watch',json(d.watch_json),'matched_at',d.matched_at) ELSE d.wake_reason END,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
                iif(d.duty_kind='patrol',w.objective_md,NULL),d.id,d.read_at IS NOT NULL
              FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.read_at IS NOT NULL,d.woken_at,d.id",
             bots::TITLE_FOR_BOT
@@ -733,6 +750,7 @@ fn follow(tx: &Transaction<'_>, duty: &str, kind: &str, by: &str) -> Result<()> 
 /// Ask a person about each duty nobody followed up on in time. Once: it does not wait for its lead
 /// any more then.
 pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
+    wait::due(tx)?;
     shown(tx, None)?;
     let late: Vec<(String, String, String)> = tx
         .prepare(&format!(
@@ -783,9 +801,12 @@ fn escalate(
 pub(super) fn next(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row(
         // A delivery whose time has passed waits for the lead, not for the clock.
-        &format!("SELECT min(CASE WHEN {IN_VAIN} OR (d.admitted_ref IS NULL AND d.next_delivery_at>{NOW})
+        &format!("SELECT min(at) FROM (
+         SELECT min(next_delivery_at) AS at FROM coordination_duties WHERE duty_kind='follow_up'
+           AND status='watching_batch' AND suspended_reason IS NULL
+         UNION ALL SELECT min(CASE WHEN {IN_VAIN} OR (d.admitted_ref IS NULL AND d.next_delivery_at>{NOW})
            THEN min(d.deadline_at,d.next_delivery_at) ELSE d.deadline_at END)
-         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL AND NOT {STARTS}"),
+         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL AND NOT {STARTS})"),
         [],
         |r| r.get(0),
     )?)
@@ -794,7 +815,7 @@ pub(super) fn next(db: &Connection) -> Result<Option<String>> {
 /// A person answered: wake the lead for it once more, or let it be.
 pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<()> {
     let waits = tx
-        .prepare("SELECT 1 FROM coordination_duties WHERE id=? AND status='escalated'")?
+        .prepare("SELECT 1 FROM coordination_duties WHERE id=? AND status='escalated' AND suspended_reason IS NULL")?
         .exists([duty])?;
     match (waits, again) {
         (false, _) => Err(StoreError::Reconcile),
@@ -812,6 +833,28 @@ pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<
 }
 
 impl DutyStore for StorePool {
+    async fn hand_off_wait(
+        &self,
+        turn: PhysicalSessionId,
+        duty: String,
+        wait: DutyWait,
+    ) -> StoreResult<String> {
+        self.queued(move |tx| wait::handoff(tx, &turn.to_string(), &duty, wait))
+            .await
+    }
+
+    async fn follow_up(
+        &self,
+        key: &str,
+        work: WorkItemId,
+        origin: WaitOrigin,
+        wait: DutyWait,
+    ) -> StoreResult<String> {
+        let key = key.to_owned();
+        self.queued(move |tx| wait::register(tx, &key, &work.to_string(), origin, wait))
+            .await
+    }
+
     async fn watch_batch(
         &self,
         key: &str,

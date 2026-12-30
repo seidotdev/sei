@@ -9372,3 +9372,236 @@ fn what_the_person_rejected_carries_nothing_further() {
     };
     block_on(s.pool.begin_delivery(&again)).unwrap();
 }
+
+mod durable_waits {
+    use super::*;
+    use sei_types::store::{DutyWait, WaitFor, WaitOrigin};
+
+    fn until(condition: WaitFor) -> DutyWait {
+        DutyWait {
+            condition,
+            until: "2099-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn sleeping_and_parking_stop_only_the_delivery_clock() {
+        let s = space();
+        s.coordinator();
+        let goal = s.goal("pause");
+        let id = block_on(s.pool.follow_up(
+            "remind",
+            goal,
+            WaitOrigin::Owner(None),
+            until(WaitFor::Completed),
+        ))
+        .unwrap();
+        let db = s.db();
+        db.execute(
+            "UPDATE work_items SET lifecycle='parked' WHERE id=?",
+            [goal.to_string()],
+        )
+        .unwrap();
+        // Simulate opening a database whose external deadline passed while asleep.
+        db.execute("UPDATE coordination_duties SET watch_json=json_set(watch_json,'$.until','2020-01-01T00:00:00.000Z'),
+            next_delivery_at='2020-01-01T00:00:00.000Z' WHERE id=?",[&id]).unwrap();
+        block_on(s.pool.slept(std::time::Duration::from_secs(86400))).unwrap();
+        assert!(block_on(s.pool.next_wake()).unwrap().unwrap() < 0);
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        assert!(db.prepare("SELECT 1 FROM coordination_duties WHERE id=? AND wake_reason='follow_up_due' AND left_ms>0
+            AND deadline_at IS NULL AND watch_json->>'$.until'='2020-01-01T00:00:00.000Z'").unwrap().exists([&id]).unwrap());
+        db.execute(
+            "UPDATE work_items SET lifecycle='open' WHERE id=?",
+            [goal.to_string()],
+        )
+        .unwrap();
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].duty_id, id);
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_host_must_take_the_wait_before_the_turn_can_let_go() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let task = s
+            .suggests(bot, "first", true, Some(s.a), &[(s.a, "first")])
+            .ready
+            .unwrap();
+        s.ran(
+            s.run_in(task, "first", s.sandbox()).unwrap(),
+            Outcome::Cancelled,
+        );
+        let held = s.take_over(&task.to_string());
+        s.give_back(&held).unwrap();
+        let (turn, read) = s.woken_again(bot);
+        let old = &read[0];
+        let hand = |condition| {
+            block_on(
+                s.pool
+                    .hand_off_wait(turn.physical_session_id, old.clone(), until(condition)),
+            )
+        };
+        assert!(
+            hand(WaitFor::Merged {
+                link: "lnk_unknown".into()
+            })
+            .is_err()
+        );
+        assert_eq!(s.duty(old).0, "awaiting_fulfillment");
+        let id = hand(WaitFor::Completed).unwrap();
+        assert_eq!(s.duty(old), settled_by("wait", &id));
+        assert_eq!(hand(WaitFor::Completed).unwrap(), id);
+        assert!(
+            hand(WaitFor::Time {
+                at: "2030-12-12T12:00:00Z".into()
+            })
+            .is_err()
+        );
+        s.end(&turn, Outcome::Succeeded);
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        s.db().execute("UPDATE work_items SET lifecycle='completed',updated_at='2026-12-30T00:00:00Z' WHERE id=?",[task.to_string()]).unwrap();
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].duty_id, id);
+        s.db()
+            .execute(
+                "UPDATE work_items SET lifecycle='archived' WHERE id=?",
+                [task.to_string()],
+            )
+            .unwrap();
+        assert_eq!(s.duty(&id).0, "awaiting_fulfillment");
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retries_keep_the_receipt_but_new_requests_share_only_a_live_watch() {
+        let s = space();
+        let bot = s.coordinator();
+        let goal = s.goal("docs");
+        let at = |key: &str, when: &str| {
+            block_on(s.pool.follow_up(
+                key,
+                goal,
+                WaitOrigin::Bot(bot),
+                until(WaitFor::Time { at: when.into() }),
+            ))
+        };
+        let time = "2098-12-20T00:00:00Z";
+        let id = at("one", time).unwrap();
+        assert_eq!(at("two", "2098-12-20T01:00:00+01:00").unwrap(), id);
+        assert!(at("one", "2098-12-21T00:00:00Z").is_err());
+        assert!(block_on(s.pool.next_wake()).unwrap().unwrap() > 0);
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        s.db()
+            .execute(
+                "UPDATE coordination_duties SET status='fulfilled' WHERE id=?",
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(at("one", time).unwrap(), id);
+        assert_eq!(at("two", time).unwrap(), id);
+        assert_ne!(at("three", time).unwrap(), id);
+    }
+
+    #[test]
+    fn closing_work_cannot_swallow_an_early_or_late_merge() {
+        let s = space();
+        s.coordinator();
+        let channel = block_on(s.pool.connect_channel(&ChannelDraft {
+            kind: "github".into(),
+            credential: "repo".into(),
+            project_id: s.a,
+            bot_id: None,
+            allow: vec!["ann".into()],
+        }))
+        .unwrap()
+        .channel_id;
+        let event = |key: &str, thread: &str| {
+            let mut event = happens(key, key, "pull_request.merged");
+            event.sender = "ci[bot]".into();
+            event.thread = thread.into();
+            block_on(s.pool.event(channel.parse().unwrap(), &event)).unwrap();
+        };
+        let mut expected = Vec::new();
+        for (key, thread) in [("early", "repo#1"), ("late", "repo#2")] {
+            let work = s.add(&task(&s, key));
+            if key == "early" {
+                event(key, thread);
+            }
+            let watch = |name: &str, kind: &str| {
+                block_on(s.pool.follow_up(
+                    name,
+                    work,
+                    WaitOrigin::Owner(None),
+                    until(WaitFor::Event {
+                        channel: channel.clone(),
+                        thread: thread.into(),
+                        event: kind.into(),
+                        since: "2026-12-22T08:00:00Z".into(),
+                    }),
+                ))
+                .unwrap()
+            };
+            expected.push(watch(key, "pull_request.merged"));
+            let ci = watch(&format!("ci-{key}"), "check_run.completed");
+            s.db()
+                .execute(
+                    "UPDATE work_items SET lifecycle='completed' WHERE id=?",
+                    [work.to_string()],
+                )
+                .unwrap();
+            event(key, thread);
+            assert_eq!(s.duty(&ci).0, "watching_batch");
+        }
+        let mut actual = block_on(s.pool.wake_leads())
+            .unwrap()
+            .into_iter()
+            .map(|w| w.duty_id)
+            .collect::<Vec<_>>();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_revoked_phone_stops_only_its_own_wait_and_a_new_lead_inherits_the_alarm() {
+        let s = space();
+        let first = s.coordinator();
+        let second = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let goal = s.goal("docs");
+        let phone = paired(&s, 'V');
+        let add = |origin| {
+            block_on(s.pool.follow_up(
+                "remind",
+                goal,
+                origin,
+                until(WaitFor::Time {
+                    at: "2020-01-01T00:00:00Z".into(),
+                }),
+            ))
+            .unwrap()
+        };
+        let stopped = add(WaitOrigin::Owner(Some(phone)));
+        let active = add(WaitOrigin::Bot(first));
+        block_on(
+            s.pool
+                .revoke_device(phone, sei_types::schema::RevocationReason::LostDevice),
+        )
+        .unwrap();
+        s.db()
+            .execute(
+                "UPDATE work_items SET owner_agent_id=? WHERE id=?",
+                (second.to_string(), goal.to_string()),
+            )
+            .unwrap();
+        assert!(block_on(s.pool.next_wake()).unwrap().unwrap() <= 0);
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].lead, second);
+        assert_eq!(wakes[0].duty_id, active);
+        assert_eq!(s.duty(&stopped).0, "watching_batch");
+    }
+}

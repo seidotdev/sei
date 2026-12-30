@@ -99,6 +99,20 @@ pub async fn answer(
             let duties = duties.ok_or_else(|| invalid("name each by its `duty_id`"))?;
             let through = asked["through"].as_str().map(str::trim);
             let through = through.filter(|id| !id.is_empty()).map(str::to_owned);
+            if let Some(wait) = asked.get("wait") {
+                let [duty] = duties.as_slice() else {
+                    return Err(invalid("wait needs exactly one duty"));
+                };
+                if asked.get("through").is_some() {
+                    return Err(invalid("choose either wait or through"));
+                }
+                let wait = serde_json::from_value(wait.clone())
+                    .map_err(|_| invalid("invalid wait condition or deadline"))?;
+                let id = store
+                    .hand_off_wait(session.physical_session_id, duty.clone(), wait)
+                    .await?;
+                return Ok(json!({"state":"waiting", "duty_id":id}));
+            }
             let note = match through {
                 Some(_) => "It counts once that runs or the user can answer it.",
                 None => {

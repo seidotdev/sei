@@ -356,7 +356,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 36] = [
+const LATER: [&str; 37] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -393,6 +393,7 @@ const LATER: [&str; 36] = [
     include_str!(concat!(env!("OUT_DIR"), "/0035_endpoint_id.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0036_local_owner.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0037_result_versions.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0038_follow_up.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -457,6 +458,62 @@ pub(super) fn check_sidecars(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrading_duties_keeps_the_exact_open_deliveries() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        for step in &LATER[..steps(38)] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute_batch("PRAGMA foreign_keys=ON;
+            INSERT INTO segments(segment_uuid,created_at) VALUES('root','now');
+            INSERT INTO agents(id,kind,bot_role,head_segment_id,title,model_config_json,created_at,updated_at)
+              VALUES('agt_one','bot','specialist',1,'watch','{}','now','now');
+            INSERT INTO work_items(id,kind,origin_role,owner_agent_id,title,created_at,updated_at)
+              VALUES('wrk_one','task','owner','agt_one','task','now','now');").unwrap();
+        for (kind, status) in [
+            ("batch_fanin", "watching_batch"),
+            ("exception", "awaiting_fulfillment"),
+            ("patrol", "escalated"),
+        ] {
+            db.execute("INSERT INTO coordination_duties
+                (id,work_item_id,batch_id,duty_kind,lead_agent_id,status,created_at,updated_at,
+                members_json,trigger_key,woken_at,deliveries,next_delivery_at,admitted_ref,left_ms,since_seq,read_at,go_at)
+                VALUES('dty_'||?1,'wrk_one','batch',?1,'agt_one',?2,'start','end',
+                '[1]',?1,'wake',3,'next','queue',417,71,'read','go')",(kind,status)).unwrap();
+        }
+        let old = db
+            .prepare("SELECT * FROM coordination_duties")
+            .unwrap()
+            .column_names()
+            .collect::<Vec<_>>()
+            .join(",");
+        let snapshot = |db: &Connection| {
+            let mut query = db
+                .prepare(&format!(
+                    "SELECT {old} FROM coordination_duties ORDER BY id"
+                ))
+                .unwrap();
+            query
+                .query_map([], |row| {
+                    (0..24)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before = snapshot(&db);
+        install_schema(&mut db, 38).unwrap();
+        assert_eq!(snapshot(&db), before);
+        db.execute("UPDATE work_items SET lifecycle='parked'", [])
+            .unwrap();
+        db.execute("UPDATE work_items SET lifecycle='open'", [])
+            .unwrap();
+        assert!(db.prepare("SELECT 1 FROM coordination_duties WHERE id='dty_exception' AND deadline_at IS NOT NULL AND left_ms IS NULL").unwrap().exists([]).unwrap());
+    }
 
     #[test]
     fn a_new_database_is_seis_from_its_first_commit() {
