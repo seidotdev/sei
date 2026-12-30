@@ -3057,13 +3057,23 @@ fn no_channel_can_be_given_to_sei_itself() {
     let stopped = now();
     assert!(!stopped.on && stopped.status == "error" && stopped.waiting == 1);
     assert!(stopped.error.unwrap().contains("add it again"));
+    let told = || s.cards().into_iter().find(|card| card.kind == "channel");
+    let card = told().unwrap();
+    assert!(card.needs_you && card.title.contains("add it again"));
     assert_eq!(take("2", "second"), None);
+    let tell = || block_on(s.pool.event(id, &happens("push", "k", "push"))).unwrap();
+    let events = || block_on(s.pool.events(id, 9)).unwrap().len();
+    assert_eq!((tell(), events()), (EventFact::Ignored, 0));
     assert_eq!(now().cursor.as_deref(), Some("1"), "it is asked for again");
     assert_eq!(s.part(id), NextPart::None, "what was approved waits");
     assert!(why(block_on(s.pool.reply("k", thread, "yes"))).contains("stopped"));
 
     // Another Bot starts afresh: what @sei was given stays as it was.
     assert!(connect(None).unwrap().on);
+    assert!(told().is_none());
+    // The same notice, delivered again, counts as new now.
+    assert_eq!((tell(), events()), (EventFact::Ignored, 1));
+    assert_eq!(tell(), EventFact::Known);
     assert_eq!(s.sends(id).1, "approved");
     let new = take("2", "second").unwrap();
     assert_eq!(take("3", "third"), Some(new), "the same Bot goes on");

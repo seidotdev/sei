@@ -706,6 +706,7 @@ Paused work is listed together in the same way if it is of the same workflow of 
 | `race` | A [race](#races) has a candidate to go on with, or none of them is good. It only needs you once all of them ended. After you picked one, it stays until the others have stopped | the number of a candidate, such as `1`; `1-stop` stops the others too; `cancel` |
 | `delivery` | What a Task left was not delivered to its branch, or nobody knows whether it was. As long as that is not known, nothing else is delivered there | `seen` |
 | `undelivered` | An answer in a channel did not arrive completely, or nobody knows whether it did | `seen` |
+| `channel` | A [channel](#channels) takes in nothing, because it was given to `@sei` before that was refused. Not every service keeps what is written meanwhile | none: it goes when you add the channel again with another Bot, or remove it |
 | `storage` | The disk is full, or so nearly full that agents stand still, storing takes long, no automatic backup can be made, or Sei stopped storing because it cannot tell whether its last write was kept. The card says what to do | none: it goes when that is over |
 | `done` | A Task that you wanted to hear about was completed. It does not need you | `seen` |
 

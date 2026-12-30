@@ -480,6 +480,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
     sessions(db, &mut all)?;
     held(db, &mut all)?;
     let others = (channels::undelivered(db)?.into_iter())
+        .chain(channels::stopped(db)?)
         .chain(deliveries::cards(db)?)
         .chain(tools::cards(db)?)
         .chain(super::flows::cards(db)?)

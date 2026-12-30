@@ -795,6 +795,41 @@ pub(super) fn undelivered(db: &Connection) -> Result<Vec<FeedCard>> {
     Ok(cards)
 }
 
+/// Channels that take in nothing until a person adds them again. Not every service keeps what is
+/// written meanwhile, so it needs somebody now.
+pub(super) fn stopped(db: &Connection) -> Result<Vec<FeedCard>> {
+    let sql = format!("SELECT {VIEW},c.created_at FROM connectors c WHERE c.kind<>'mcp'");
+    let mut query = db.prepare(&sql)?;
+    let all = query.query_map([], |r| Ok((view(r)?, r.get(9)?)))?;
+    let mut cards = Vec::new();
+    for found in all {
+        let (channel, created_at) = found?;
+        if channel.error.as_deref() != Some(NOT_SEI) {
+            continue;
+        }
+        cards.push(FeedCard {
+            card_id: channel.channel_id,
+            kind: "channel".into(),
+            version: String::new(),
+            needs_you: true,
+            title: format!(
+                "{} ({}) is stopped: {NOT_SEI}",
+                name(&channel.kind),
+                channel.credential
+            ),
+            project_id: channel.project_id.map(|id| id.to_string()),
+            work_item_id: None,
+            session_id: None,
+            lead: None,
+            options: Vec::new(),
+            details: json!({}),
+            blocks: 0,
+            created_at,
+        });
+    }
+    Ok(cards)
+}
+
 const REPLY: &str = "channel.reply";
 
 impl ChannelStore for StorePool {
