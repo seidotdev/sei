@@ -5,7 +5,7 @@ use sei_types::{
     error::{ErrorCode, SeiError},
     id::{ProjectId, WorkspaceId},
     schema::CheckoutKind,
-    store::{RegisteredProject, StoreCaller, WorkspaceCreate, WorkspaceView},
+    store::{RegisteredProject, Repository, StoreCaller, WorkspaceCreate, WorkspaceView},
 };
 use sei_worker::{
     checkout::{self, Created, Member},
@@ -126,6 +126,16 @@ pub struct Trial {
     project: RegisteredProject,
     branch: String,
     pub root: PathBuf,
+}
+
+/// A repository that a workspace gets a copy of.
+#[derive(Clone)]
+pub struct Source {
+    name: String,
+    repo: PathBuf,
+    template: PathBuf,
+    /// It is the project's own folder.
+    own: bool,
 }
 
 pub struct Workspaces {
@@ -269,6 +279,55 @@ impl Workspaces {
         Ok(config.map_or(Vec::new(), |config| config.hooks.setup))
     }
 
+    /// A project's own folder.
+    pub fn own(&self, project: &RegisteredProject) -> Source {
+        let id = project.project_id.to_string();
+        Source {
+            name: repo_name(&project.root_path),
+            repo: PathBuf::from(&project.root_path),
+            template: self.home.join("templates").join(id),
+            own: true,
+        }
+    }
+
+    /// One of the repositories of `project`.
+    pub fn source(&self, project: &RegisteredProject, repository: &Repository) -> Source {
+        match repository.path == project.root_path {
+            true => self.own(project),
+            false => Source {
+                name: repository.name.clone(),
+                repo: PathBuf::from(&repository.path),
+                template: (self.home.join("templates")).join(key_hash(&repository.path)),
+                own: false,
+            },
+        }
+    }
+
+    /// Put a copy of one more repository beside those of a workspace. One that is there already,
+    /// from an attempt that did not get further, is taken as it is.
+    pub async fn beside(&self, view: &WorkspaceView, source: Source) -> Result<Member, SeiError> {
+        let root = PathBuf::from(&view.root_path);
+        let dir = match view.kind {
+            CheckoutKind::TaskFolder => root,
+            _ => root.parent().unwrap_or(&root).to_owned(),
+        };
+        let member = Member {
+            worktree_path: (dir.join(&source.name).join(&source.name))
+                .to_string_lossy()
+                .into_owned(),
+            repo_path: source.repo.to_string_lossy().into_owned(),
+            branch: view.branch.clone().unwrap_or_default(),
+            name: source.name,
+        };
+        let (made, template) = (member.clone(), source.template);
+        making(move || {
+            let (repo, at) = (Path::new(&made.repo_path), Path::new(&made.worktree_path));
+            checkout::create_worktree(repo, &template, at, &made.branch, "HEAD")
+        })
+        .await?;
+        Ok(member)
+    }
+
     #[allow(clippy::too_many_arguments)] // one argument per `workspace.create` field
     pub async fn create(
         &self,
@@ -278,7 +337,7 @@ impl Workspaces {
         kind: CheckoutKind,
         sandbox: bool,
         base: Option<String>,
-        members: Vec<ProjectId>,
+        sources: Vec<Source>,
         key: String,
     ) -> Result<Opened, SeiError> {
         let project = self.store.project(project_id).await?;
@@ -287,21 +346,16 @@ impl Workspaces {
         let branch = format!("sei/{}-{}", slug(&title), &hash[..8]);
         let base = base.unwrap_or_else(|| "HEAD".into());
         let dir = self.managed_root().join(project_id.to_string()).join(&hash);
-        let mut sources = Vec::new();
-        for member in &members {
-            let p = self.store.project(*member).await?;
-            sources.push((
-                repo_name(&p.root_path),
-                PathBuf::from(&p.root_path),
-                self.home.join("templates").join(member.to_string()),
-            ));
-        }
+        let only = match (kind, &sources[..]) {
+            (CheckoutKind::Worktree, [one]) => one.clone(),
+            _ => self.own(&project),
+        };
         let (root, branch_field, base_field, managed, repos) = match kind {
             CheckoutKind::LocalCheckout | CheckoutKind::Directory => {
                 (project.root_path.clone(), None, None, false, None)
             }
             CheckoutKind::Worktree => {
-                let name = repo_name(&project.root_path);
+                let name = &only.name;
                 let wt = match sandbox {
                     true => (self.sandboxes().join(project_id.to_string()))
                         .join(&hash)
@@ -309,12 +363,19 @@ impl Workspaces {
                         .join(name),
                     false => dir.join(name),
                 };
+                let root = wt.to_string_lossy().into_owned();
+                let member = (!only.own).then(|| Member {
+                    name: only.name.clone(),
+                    repo_path: only.repo.to_string_lossy().into_owned(),
+                    worktree_path: root.clone(),
+                    branch: branch.clone(),
+                });
                 (
-                    wt.to_string_lossy().into_owned(),
+                    root,
                     Some(branch.clone()),
                     Some(base.clone()),
                     true,
-                    None,
+                    member.map(|member| json!([member])),
                 )
             }
             CheckoutKind::TaskFolder => {
@@ -326,7 +387,7 @@ impl Workspaces {
                 }
                 let planned: Vec<Member> = sources
                     .iter()
-                    .map(|(name, repo, _)| Member {
+                    .map(|Source { name, repo, .. }| Member {
                         name: name.clone(),
                         repo_path: repo.to_string_lossy().into_owned(),
                         worktree_path: dir.join(name).join(name).to_string_lossy().into_owned(),
@@ -364,21 +425,30 @@ impl Workspaces {
             });
         }
         // Disk first; a crash before the record is written leaves a worktree the retry adopts.
-        let template = self.home.join("templates").join(project_id.to_string());
+        let from = only.repo.clone();
         let (repo, wt, b, bs) = (
-            PathBuf::from(&project.root_path),
+            only.repo.clone(),
             PathBuf::from(&root),
             branch.clone(),
             base.clone(),
         );
         let checkouts = match kind {
             CheckoutKind::Worktree if sandbox => {
-                vec![making(move || sandbox::create(&repo, &wt, &b, &bs)).await?]
+                let made = making(move || match only.own {
+                    true => sandbox::create(&repo, &wt, &b, &bs),
+                    false => sandbox::create_apart(&repo, &wt, &b, &bs),
+                });
+                vec![made.await?]
             }
-            CheckoutKind::Worktree => vec![
-                making(move || checkout::create_worktree(&repo, &template, &wt, &b, &bs)).await?,
-            ],
+            CheckoutKind::Worktree => {
+                let made =
+                    making(move || checkout::create_worktree(&repo, &only.template, &wt, &b, &bs));
+                vec![made.await?]
+            }
             CheckoutKind::TaskFolder => {
+                let sources: Vec<_> = (sources.into_iter())
+                    .map(|one| (one.name, one.repo, one.template))
+                    .collect();
                 let made =
                     making(move || checkout::create_task_folder(&wt, &sources, &b, &bs)).await?;
                 made.into_iter().map(|(_, created)| created).collect()
@@ -402,7 +472,7 @@ impl Workspaces {
         };
         let (paths, hooks) = (self)
             .furnish(
-                &project,
+                (&project, from),
                 &workspace.root_path,
                 &workspace.workspace_id.to_string(),
                 (kind == CheckoutKind::Worktree, !sandbox),
@@ -416,10 +486,10 @@ impl Workspaces {
         })
     }
 
-    /// Prepare a checkout that was just made as the approved `sei.json` says.
+    /// Prepare a checkout that was just made of `source` as the approved `sei.json` says.
     async fn furnish(
         &self,
-        project: &RegisteredProject,
+        (project, source): (&RegisteredProject, PathBuf),
         root: &str,
         id: &str,
         (worktree, services): (bool, bool),
@@ -431,7 +501,7 @@ impl Workspaces {
                 let cwd = PathBuf::from(root);
                 // Before setup, which may need the shared or copied files.
                 if worktree {
-                    let (source, wt) = (PathBuf::from(&project.root_path), cwd.clone());
+                    let wt = cwd.clone();
                     let (shared, include) =
                         (config.worktree.shared_paths.clone(), config.include.clone());
                     paths = blocking(move || checkout::link_paths(&source, &wt, &shared, &include))
@@ -479,17 +549,26 @@ impl Workspaces {
         Ok(config.map_or(Vec::new(), |config| previews_of(&config.services, &running)))
     }
 
-    /// A checkout with nothing but `commit` in it, to try something out. No Session ever works
-    /// there, and it is gone after [`Self::end_trial`].
+    /// A checkout of the repository at `repo` with nothing but `commit` in it, to try something
+    /// out. No Session ever works there, and it is gone after [`Self::end_trial`].
     pub async fn trial(
         &self,
         project_id: ProjectId,
+        repo: String,
         sandbox: bool,
         commit: String,
     ) -> Result<Trial, SeiError> {
-        let project = self.store.project(project_id).await?;
+        let mut project = self.store.project(project_id).await?;
+        let from = self.source(
+            &project,
+            &Repository {
+                name: repo_name(&repo),
+                path: repo.clone(),
+            },
+        );
+        project.root_path = repo;
         let key = format!("{TRIAL}{}", ulid::Ulid::generate());
-        let name = repo_name(&project.root_path);
+        let name = &from.name;
         let all = match sandbox {
             true => self.sandboxes(),
             false => self.managed_root(),
@@ -504,20 +583,17 @@ impl Workspaces {
             root,
             project,
         };
-        let template = self.home.join("templates").join(project_id.to_string());
-        let (repo, at, branch) = (
-            PathBuf::from(&trial.project.root_path),
-            trial.root.clone(),
-            trial.branch.clone(),
-        );
-        let made = making(move || match sandbox {
-            true => sandbox::create(&repo, &at, &branch, &commit),
-            false => checkout::create_worktree(&repo, &template, &at, &branch, &commit),
+        let source = from.repo.clone();
+        let (at, branch) = (trial.root.clone(), trial.branch.clone());
+        let made = making(move || match (sandbox, from.own) {
+            (true, true) => sandbox::create(&from.repo, &at, &branch, &commit),
+            (true, false) => sandbox::create_apart(&from.repo, &at, &branch, &commit),
+            _ => checkout::create_worktree(&from.repo, &from.template, &at, &branch, &commit),
         });
         let ready = match made.await {
             Ok(_) => {
                 let root = trial.root.to_string_lossy();
-                let ready = self.furnish(&trial.project, &root, &key, (true, false));
+                let ready = self.furnish((&trial.project, source), &root, &key, (true, false));
                 ready.await.and_then(|(_, hooks)| match hooks {
                     HookState::Ran { hooks, .. }
                         if hooks
@@ -571,8 +647,19 @@ impl Workspaces {
             });
             for (project, key, root) in left.await? {
                 let Ok(id) = project.parse() else { continue };
+                let mut project = self.store.project(id).await?;
+                // It says itself which repository it is of.
+                let at = root.clone();
+                let of = blocking(move || {
+                    let how = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+                    let of = checkout::git(&at, &how).ok();
+                    Ok(of.filter(|_| at.join(".git").is_file()))
+                });
+                if let Some(of) = of.await? {
+                    project.root_path = of;
+                }
                 let trial = Trial {
-                    project: self.store.project(id).await?,
+                    project,
                     branch: format!("sei/{key}"),
                     root,
                 };
@@ -766,7 +853,7 @@ impl Workspaces {
         let view = self.store.workspace(id).await?;
         let project = self.store.project(view.project_id).await?;
         let members: Vec<Member> = match (&view.kind, &view.repos) {
-            (CheckoutKind::TaskFolder, Some(repos)) => serde_json::from_value(repos.clone())
+            (_, Some(repos)) => serde_json::from_value(repos.clone())
                 .map_err(|e| error(ErrorCode::Internal, e.to_string()))?,
             (CheckoutKind::Worktree, _) => vec![Member {
                 name: repo_name(&project.root_path),

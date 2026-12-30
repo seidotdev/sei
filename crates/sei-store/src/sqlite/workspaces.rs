@@ -47,7 +47,7 @@ fn caller_key(
 const HERE: &str = "(a.checkout_id=c.id OR (a.checkout_id IS NULL AND a.workspace_id IN
     (SELECT o.id FROM workspaces o WHERE o.checkout_id=c.id)))";
 
-fn view(db: &Connection, id: &str) -> Result<WorkspaceView> {
+pub(super) fn view(db: &Connection, id: &str) -> Result<WorkspaceView> {
     let row = db
         .query_row(
             &format!("SELECT w.id,w.project_id,w.checkout_id,w.title,w.triage_status,c.kind,c.root_path,c.branch,

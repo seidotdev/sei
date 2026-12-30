@@ -6027,6 +6027,7 @@ fn a_turn_goes_on_with_another_account_only_at_the_same_address_and_where_that_i
         harness: "codex".into(),
         url: url.into(),
         fallback,
+        to: Default::default(),
     };
     s.pool.set_accounts(
         vec![
@@ -9757,6 +9758,7 @@ fn what_the_person_rejected_carries_nothing_further() {
         operation_id: key.into(),
         task_id: up,
         line: "main".into(),
+        repository: None,
         old: None,
         new: Some("c1".into()),
         snapshot: of.snapshot,
@@ -11714,7 +11716,7 @@ fn nobody_takes_the_place_of_who_was_named_and_who_only_looks_reaches_nobody() {
     let run = block_on(s.pool.run_task(&StoreCaller::Host, &request)).unwrap();
     let session = run.session.session_id;
     let way = block_on(s.pool.way(session)).unwrap();
-    assert_eq!(way, Some((Way::Reads, Some(head))));
+    assert_eq!(way, Some((Way::Reads, Some(head), None)));
     let allow = |to: &str| OutboundGrant::try_from(to.to_owned()).unwrap();
     let grants = vec![allow("http:tracker:POST"), allow("llm:work:opus")];
     block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, grants.clone())).unwrap();
@@ -14764,7 +14766,7 @@ mod apart {
 /// A project as a whole: paused, put away and brought back.
 mod projects {
     use super::*;
-    use sei_types::store::{EffectClaim, EffectIntent, ProjectSettings};
+    use sei_types::store::{Asked, EffectClaim, EffectIntent, ProjectSettings, Repository};
 
     impl Space {
         fn pauses(&self, key: &str, project: ProjectId) -> sei_types::store::StopView {
@@ -15061,6 +15063,7 @@ mod projects {
             }),
             goes_on_after_limit: false,
             quiet: true,
+            repositories: Vec::new(),
         };
         set(&to).unwrap();
         let title = to.title.trim().to_owned();
@@ -15087,6 +15090,151 @@ mod projects {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_task_names_where_it_works_and_only_what_the_project_has() {
+        let s = space();
+        let settings = block_on(s.pool.project_settings(s.a)).unwrap();
+        let has = |all: &[(&str, &str)]| {
+            let all = all.iter().map(|(name, path)| Repository {
+                name: (*name).into(),
+                path: (*path).into(),
+            });
+            let to = ProjectSettings {
+                repositories: all.collect(),
+                ..settings.clone()
+            };
+            block_on((s.pool).set_project_settings(&StoreCaller::Host, s.a, &to))
+        };
+        for wrong in [
+            // Two that are one folder on some machines, or one name before a branch.
+            &[("web", "/r/web"), ("Web", "/s/Web")][..],
+            &[("web", "/r/web"), ("too", "/r/web")],
+            &[("a:b", "/r/a:b")],
+            &[("..", "/r/..")],
+            &[("web", "web")],
+        ] {
+            assert!(has(wrong).is_err(), "{wrong:?}");
+        }
+        assert_eq!(block_on(s.pool.project_settings(s.a)).unwrap(), settings);
+        has(&[("web", "/r/web"), ("docs", "/r/docs")]).unwrap();
+
+        let named = |key: &str, names: &[&str], way| WorkItemDraft {
+            how: How {
+                way,
+                repositories: names.iter().map(|name| (*name).into()).collect(),
+                ..How::default()
+            },
+            ..task(&s, key)
+        };
+        let add = |new: &WorkItemDraft| block_on(s.pool.create_work_item(&StoreCaller::Host, new));
+        assert!(why(add(&named("no", &["app"], None))).contains("web, docs"));
+        let looks = named("looks", &["web", "docs"], Some(Way::Reads));
+        assert!(why(add(&looks)).contains("make one for each"));
+        let web = s.add(&named("web", &["web"], None));
+        // It stays what it was made for, whatever the project has later.
+        has(&[]).unwrap();
+        let of = block_on(s.pool.work_items(Some(web))).unwrap().remove(0);
+        let paths: Vec<_> = of
+            .repositories
+            .iter()
+            .map(|one| one.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/r/web"]);
+        let race = RaceStart {
+            start: "c0".into(),
+            left_out: vec![],
+            included: vec![],
+            fails_now: false,
+            auto_pick: false,
+            sandbox: true,
+            repairs: 0,
+            check: None,
+            candidates: vec![codex(); 2],
+        };
+        let race = block_on(s.pool.begin_race("race", web, &race));
+        assert!(why(race).contains("names where it works"));
+    }
+
+    #[test]
+    fn a_repository_that_the_project_does_not_have_is_added_only_by_who_may_do_that() {
+        use sei_store::ReachStore;
+        use sei_types::schema::{DeviceGrant, GrantTarget, Permission};
+        let s = space();
+        let run = s.add(&task(&s, "work"));
+        let place = s.workspace("own", CheckoutKind::Worktree, "/s/own/alpha".into());
+        let run = s.run_in(run, "work", place).unwrap();
+        let turn = run.session.physical_session_id;
+        let own = json!({ "name": "alpha", "worktreePath": "/s/own/alpha" });
+        let web = json!({ "name": "web", "repoPath": "/r/web", "worktreePath": "/s/own/web/web" });
+        // It is not enough that somebody made a copy.
+        let add = |turn| block_on(s.pool.add_copy(turn, own.clone(), web.clone()));
+        assert!(why(add(turn)).contains("does not have"));
+        let sha256 = "a".repeat(64);
+        let asked = Asked {
+            what: "Add /r/web".into(),
+            tool: sei_types::store::ADD_REPOSITORY.into(),
+            params: json!({ "path": "/r/web" }),
+            sha256: sha256.clone(),
+        };
+        let agreed = |turn, to: &str| block_on(s.pool.repository_agreed(turn, to)).unwrap();
+        block_on(s.pool.ask_repository(turn, asked)).unwrap();
+        assert!(!agreed(turn, &sha256) && s.cards().iter().all(|card| card.kind != "gate"));
+        s.end(&run.session, Outcome::Succeeded);
+        let mut cards = s.cards();
+        cards.retain(|card| card.kind == "gate");
+        let [card] = &cards[..] else {
+            panic!("{cards:?}")
+        };
+        assert_eq!(card.options[0].label, "Add it to the project");
+
+        let whole = GrantTarget::Space(block_on(s.pool.space_id()).unwrap());
+        let device = |n: char, rights: &[Permission]| {
+            let id = paired(&s, n);
+            let rights = (rights.iter()).map(|&permission| DeviceGrant {
+                permission,
+                target: whole,
+            });
+            block_on(s.pool.set_access(id, rights.collect(), None)).unwrap();
+            StoreCaller::Device {
+                id,
+                member_id: "owner".into(),
+            }
+        };
+        let answer = |by: &StoreCaller| {
+            let answer = GateAnswer {
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                gate_id: card.card_id.parse().unwrap(),
+                approve: true,
+                note: None,
+                choice: None,
+            };
+            block_on(s.pool.resolve_gate(by, &answer))
+        };
+        let usual = [Permission::GateApprove, Permission::WorkspaceWrite];
+        let refused = answer(&device('V', &usual)).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::ScopeForbidden);
+        let all = [&usual[..], &[Permission::WorkspaceManage]].concat();
+        answer(&device('W', &all)).unwrap();
+        assert_eq!(s.due(), 1);
+        let (turn, prompt) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+        assert!(prompt.contains("sei_add_repository"), "{prompt}");
+        let turn = turn.physical_session_id;
+        assert!(agreed(turn, &sha256) && !agreed(turn, &"b".repeat(64)));
+        let mut to = block_on(s.pool.project_settings(s.a)).unwrap();
+        to.repositories.push(Repository {
+            name: "web".into(),
+            path: "/r/web".into(),
+        });
+        block_on((s.pool).set_project_settings(&StoreCaller::Host, s.a, &to)).unwrap();
+        add(turn).unwrap();
+        let now = block_on(s.pool.reach(turn))
+            .unwrap()
+            .workspace
+            .repos
+            .unwrap();
+        assert_eq!(now.as_array().unwrap().len(), 2);
     }
 
     #[test]

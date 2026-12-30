@@ -1895,6 +1895,9 @@ struct Place {
     /// Set for work that only reads the code of this commit.
     #[serde(default)]
     reads: Option<String>,
+    /// And the repository that has it, if it is not the project's own.
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 impl Place {
@@ -2078,8 +2081,15 @@ async fn one_turn(
         host.clean = Some(approved_env(shared, place.project, &Value::Null).await?.1);
     }
     if let (Some(project), Some(commit)) = (place.project, &place.reads) {
-        let root = shared.store.project(project).await?.root_path;
+        let root = match &place.repo {
+            Some(repo) => repo.clone(),
+            None => shared.store.project(project).await?.root_path,
+        };
         host.code = Some((root.into(), commit.clone()));
+    }
+    // Those can be given a folder more than they began with.
+    if ["codex", "claude"].contains(&place.choice.provider.as_str()) && host.there.is_none() {
+        host.reach = Some((&shared.workspaces, shared.host));
     }
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
@@ -2378,6 +2388,12 @@ async fn run_turn(
     }
     wanted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut cwd = place.cwd.clone();
+    let also = match session.workspace_id {
+        Some(id) if host.there.is_none() && place.reads.is_none() => {
+            crate::reach::beyond(&shared.store.workspace(id).await?, Path::new(&cwd))
+        }
+        _ => Vec::new(),
+    };
     let mut program = place.program.to_string_lossy().into_owned();
     if let Some(there) = host.there {
         let ready = async {
@@ -2450,6 +2466,7 @@ async fn run_turn(
                 && runtime.harness == place.choice.provider
                 && runtime.context["place"]["choice"]["effort"].as_str()
                     == place.choice.effort.as_deref()
+                && runtime.context["also"] == json!(also)
                 && runtime.print == print
                 && session.resume_thread_id.is_some()
                 && runtime.thread == session.resume_thread_id;
@@ -2545,7 +2562,7 @@ async fn run_turn(
         // Names travel over the link; the values only in the Worker's environment, or for a
         // server that an editor lends, in the Worker's memory.
         let activity = json!({
-            "cwd": cwd, "prompt": told, "attached": attached, "pass_env": place.requested,
+            "cwd": cwd, "also": also, "prompt": told, "attached": attached, "pass_env": place.requested,
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
@@ -2563,7 +2580,7 @@ async fn run_turn(
         // Before it has the turn: from then on this daemon may go at any time.
         loaded.runtime.context = json!({ "request": host.turn.request,
             "foreground": host.turn.foreground, "place": place, "gate": gate, "print": print,
-            "plugin": plugin });
+            "plugin": plugin, "also": also });
         loaded.runtime.note(session);
         (host.turn.pinned).store(loaded.runtime.pinned, std::sync::atomic::Ordering::Relaxed);
         // On record before the Worker can have it, so that no other daemon sends it again.
@@ -3579,6 +3596,10 @@ async fn handle(
                 .map(|r| r.as_str().and_then(|r| r.parse().ok()))
                 .collect::<Option<Vec<ProjectId>>>()
                 .ok_or_else(|| error(ErrorCode::InvalidParams, "repos must be project IDs"))?;
+            let mut sources = Vec::new();
+            for id in repos.iter().filter(|_| kind == CheckoutKind::TaskFolder) {
+                sources.push(shared.workspaces.own(&shared.store.project(*id).await?));
+            }
             let worker = hosts::chosen(shared, params).await?;
             let opened = shared
                 .workspaces
@@ -3589,7 +3610,7 @@ async fn handle(
                     kind,
                     params["checkout"] == "sandbox",
                     params["base"].as_str().map(str::to_owned),
-                    repos,
+                    sources,
                     key.unwrap_or_else(|| ulid::Ulid::generate().to_string()),
                 )
                 .await?;
@@ -3907,6 +3928,8 @@ async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
         "any_harness",
         "goes_on_after_limit",
         "quiet",
+        "add_repository",
+        "drop_repository",
     ];
     knows(params, &known)?;
     let id = project_id(params)?;
@@ -3944,6 +3967,23 @@ async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
         if !params[name].is_null() {
             let said = params[name].as_bool();
             *to = said.ok_or_else(|| wrong("it is either on or off"))?;
+        }
+    }
+    if let Some(path) = params["add_repository"].as_str() {
+        let (path, host) = (std::path::PathBuf::from(path), shared.host);
+        let found = tokio::task::spawn_blocking(move || crate::reach::repository(&path, host));
+        let found = found.await.map_err(internal)??;
+        if !to.repositories.contains(&found) {
+            to.repositories.push(found);
+        }
+    }
+    if let Some(name) = params["drop_repository"].as_str() {
+        let left = to.repositories.len();
+        to.repositories.retain(|one| one.name != name);
+        if to.repositories.len() == left {
+            return Err(wrong(
+                "the project has no other repository of that name; its own folder always stays",
+            ));
         }
     }
     if to != before {
@@ -4004,7 +4044,7 @@ async fn accept_exec(
             sei_os::fs::home(&at).map_err(internal)?;
             tasks::folder(shared, project, at, format!("{key}/workspace"), &title).await?
         }
-        None => own_checkout(shared, project, false, None, &title, &key).await?,
+        None => own_checkout(shared, project, &[], (false, None), &title, &key).await?,
     };
     // Refused while a rollback is changing the checkout, before the input is accepted.
     let hold = shared.checkpoints.hold(workspace.checkout_id)?;
@@ -4051,6 +4091,7 @@ async fn accept_exec(
                 told: None,
                 allow: Vec::new(),
                 reads: None,
+                repo: None,
             },
             joined: None,
         }),
@@ -4118,26 +4159,39 @@ async fn give_project(shared: &Shared, params: &Value) -> Result<Value, SeiError
     Ok(json!({ "session_id": session.session_id, "project": project }))
 }
 
-/// The project's own checkout, the default local isolation, or a sandbox of its own.
+/// The project's own checkout, the default local isolation, or a sandbox of its own. `named` are
+/// the repositories to work in: of another than the project's own there is always a copy.
 async fn own_checkout(
     shared: &Shared,
     project: ProjectId,
-    sandbox: bool,
-    base: Option<String>,
+    named: &[sei_types::store::Repository],
+    (sandbox, base): (bool, Option<String>),
     title: &str,
     key: &str,
 ) -> Result<sei_types::store::WorkspaceView, SeiError> {
+    let own = shared.store.project(project).await?;
+    if named.len() > 1 && (sandbox || base.is_some()) {
+        return Err(error(
+            ErrorCode::InvalidParams,
+            "work in several repositories gets a copy of each as it is now, and no sandbox",
+        ));
+    }
+    let sources: Vec<_> = (named.iter())
+        .map(|one| shared.workspaces.source(&own, one))
+        .collect();
     let opened = shared.workspaces.create(
         &StoreCaller::Host,
         project,
         Some(title.to_owned()),
-        match sandbox || base.is_some() {
-            true => CheckoutKind::Worktree,
-            false => CheckoutKind::LocalCheckout,
+        match named {
+            [_, _, ..] => CheckoutKind::TaskFolder,
+            [one] if one.path != own.root_path => CheckoutKind::Worktree,
+            _ if sandbox || base.is_some() => CheckoutKind::Worktree,
+            _ => CheckoutKind::LocalCheckout,
         },
         sandbox,
         base,
-        Vec::new(),
+        sources,
         format!("{key}/workspace"),
     );
     Ok(opened.await?.workspace)
@@ -4434,9 +4488,13 @@ async fn continuation(
     if way.is_some() {
         crate::ways::alone(params)?;
     }
-    if let Some((sei_types::store::Way::Reads, commit)) = way {
+    if let Some((sei_types::store::Way::Reads, commit, repo)) = way {
         let commit = commit.ok_or_else(|| gone("commit"))?;
-        return reads(shared, project, &workspace, choice, commit).await;
+        let repo = match repo {
+            Some(repo) => repo,
+            None => shared.store.project(project).await?.root_path,
+        };
+        return reads(shared, project, &workspace, choice, (commit, repo)).await;
     }
     let (requested, redactor) = approved_env(shared, project, params).await?;
     let sandboxed = sandboxed(&workspace);
@@ -4454,6 +4512,7 @@ async fn continuation(
             told: None,
             allow: Vec::new(),
             reads: None,
+            repo: None,
         },
         redactor,
         workspace: Some(workspace.workspace_id),
@@ -4467,7 +4526,7 @@ async fn reads(
     project: ProjectId,
     workspace: &sei_types::store::WorkspaceView,
     choice: Choice,
-    commit: String,
+    (commit, repo): (String, String),
 ) -> Result<Ready, SeiError> {
     crate::ways::reader(&choice.provider)?;
     let (_, redactor) = approved_env(shared, project, &Value::Null).await?;
@@ -4486,6 +4545,7 @@ async fn reads(
             told: None,
             allow: Vec::new(),
             reads: Some(commit),
+            repo: Some(repo),
         },
         redactor,
         workspace: Some(workspace.workspace_id),

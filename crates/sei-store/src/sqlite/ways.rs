@@ -2,14 +2,14 @@
 //! something out, apart from others that are asked the same, and what it needs or would like to
 //! know from other Tasks. Nothing of this gives a right.
 use super::{
-    Result, StoreError, bots, inputs, results,
+    Result, StoreError, bots, inputs, project, results,
     runs::{Check, against, refused},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, WorkItemId},
     sanitize::canonical_content_sha256,
-    store::{Choice, How, Named, Need, StoreResult, Way},
+    store::{Choice, How, Named, Need, Repository, StoreResult, Way},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +40,9 @@ struct Kept {
     /// Stands for all that a group was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     question: Option<String>,
+    /// Where it works, as that was when it was made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repositories: Vec<Repository>,
 }
 
 type Row = (Option<Way>, Option<String>, Kept);
@@ -88,8 +91,14 @@ pub(super) fn set(
     if how.way == Some(Way::Reads) && against(tx, task, &[(checks, "")])?.is_some() {
         return Err(StoreError::CannotRun(READS_ONLY));
     }
+    if how.way.is_some() && how.repositories.len() > 1 {
+        return Err(StoreError::CannotRun(
+            "a Task that only looks into something does so in one repository; make one for each",
+        ));
+    }
     let mut kept = Kept {
         worker: how.worker.clone(),
+        repositories: named(tx, task, &how.repositories)?,
         ..Kept::default()
     };
     let apart = match &how.apart {
@@ -114,8 +123,14 @@ pub(super) fn set(
                 |r| r.get::<_, String>(0),
             ).map(|all| serde_json::from_str(&all))??;
             let uses = inputs::kept(tx, task)?;
-            let question =
-                canonical_content_sha256(&json!([question, uses, how.way, how.refers, how.needs]))?;
+            let question = canonical_content_sha256(&json!([
+                question,
+                uses,
+                how.way,
+                how.refers,
+                how.needs,
+                kept.repositories
+            ]))?;
             joins(tx, &apart, &question)?;
             kept.question = Some(question);
             Some(apart)
@@ -160,6 +175,62 @@ pub(super) fn set(
         )?;
     }
     Ok(())
+}
+
+/// The repositories of these names that the project of `task` has now.
+fn named(tx: &Transaction<'_>, task: &str, names: &[String]) -> Result<Vec<Repository>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project: String = tx.query_row(
+        "SELECT project_id FROM work_items WHERE id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let all = project::repositories(tx, &project)?;
+    let mut found: Vec<Repository> = Vec::new();
+    for name in names {
+        let one = all.iter().find(|one| one.name == *name).ok_or_else(|| {
+            let names: Vec<_> = all.iter().map(|one| one.name.as_str()).collect();
+            StoreError::Refused(format!(
+                "the project has no repository {name}; it has {}",
+                names.join(", ")
+            ))
+        })?;
+        if !found.contains(one) {
+            found.push(one.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// Where the Task works, if somebody said so.
+pub(super) fn repositories(db: &Connection, task: &str) -> Result<Vec<Repository>> {
+    Ok(load(db, task)?.2.repositories)
+}
+
+/// The names of the repositories that whoever works on `task` has now, also those that came later.
+pub(super) fn at_hand(db: &Connection, task: &str) -> Result<Vec<String>> {
+    let there: Option<String> = db
+        .prepare_cached(
+            "SELECT c.repos_json FROM work_items w JOIN agents a ON a.id=w.bound_agent_id JOIN workspaces k ON k.id=a.workspace_id
+             JOIN checkouts c ON c.id=k.checkout_id WHERE w.id=?",
+        )?
+        .query_row([task], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let there: Vec<Value> = match there {
+        Some(there) => serde_json::from_str(&there)?,
+        None => {
+            return Ok(repositories(db, task)?
+                .into_iter()
+                .map(|one| one.name)
+                .collect());
+        }
+    };
+    Ok((there.iter().filter_map(|one| one["name"].as_str()))
+        .map(str::to_owned)
+        .collect())
 }
 
 pub(super) const READS_ONLY: &str =
@@ -417,7 +488,10 @@ fn begins(tx: &Transaction<'_>, task: WorkItemId, head: &str) -> Result<String> 
 }
 
 /// The way of the Task that this Session works on, and the commit.
-pub(super) fn of_session(db: &Connection, session: &str) -> Result<Option<(Way, Option<String>)>> {
+type Is = (Way, Option<String>, Option<String>);
+
+/// What the Task of this Session is for, at which commit, and of which repository if that is named.
+pub(super) fn of_session(db: &Connection, session: &str) -> Result<Option<Is>> {
     let task: Option<String> = db
         .prepare_cached(&format!(
             "SELECT w.id FROM work_items w WHERE w.bound_agent_id=? AND {IS} ORDER BY w.rowid DESC LIMIT 1"
@@ -426,7 +500,8 @@ pub(super) fn of_session(db: &Connection, session: &str) -> Result<Option<(Way, 
         .optional()?;
     let Some(task) = task else { return Ok(None) };
     let (way, _, kept) = load(db, &task)?;
-    Ok(way.map(|way| (way, kept.base)))
+    let repository = kept.repositories.into_iter().next().map(|one| one.path);
+    Ok(way.map(|way| (way, kept.base, repository)))
 }
 
 impl super::StorePool {
@@ -435,10 +510,7 @@ impl super::StorePool {
         self.queued(move |tx| begins(tx, task, &head)).await
     }
 
-    pub(super) async fn way_of(
-        &self,
-        session: AgentId,
-    ) -> StoreResult<Option<(Way, Option<String>)>> {
+    pub(super) async fn way_of(&self, session: AgentId) -> StoreResult<Option<Is>> {
         self.reading(move |db| of_session(db, &session.to_string()))
             .await
     }

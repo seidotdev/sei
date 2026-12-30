@@ -8,7 +8,7 @@ use sei_types::{
     schema::{GrantTarget, Permission},
     store::{
         Adopt, LOOSE, ProjectRegistration, ProjectSettings, ProjectState, ProjectStore,
-        RegisteredProject, SpaceInit, StoreCaller, StoreResult,
+        RegisteredProject, Repository, SpaceInit, StoreCaller, StoreResult,
     },
 };
 use serde_json::json;
@@ -514,7 +514,35 @@ fn settings(db: &rusqlite::Connection, id: &str) -> Result<ProjectSettings> {
             .transpose()?,
         goes_on_after_limit: !asks,
         quiet,
+        repositories: others(db, id)?,
     })
+}
+
+fn others(db: &rusqlite::Connection, id: &str) -> Result<Vec<Repository>> {
+    let kept: Option<Option<String>> = db
+        .prepare_cached("SELECT members_json FROM project_hosts WHERE project_id=?")?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    let kept = kept.flatten().map(|kept| serde_json::from_str(&kept));
+    Ok(kept.transpose()?.unwrap_or_default())
+}
+
+/// The last part of a path, which a repository goes by.
+fn last_name(path: &str) -> String {
+    let name = std::path::Path::new(path).file_name();
+    name.map_or_else(|| "repo".into(), |name| name.to_string_lossy().into_owned())
+}
+
+/// All repositories of a project here, first its own folder.
+pub(super) fn repositories(db: &rusqlite::Connection, id: &str) -> Result<Vec<Repository>> {
+    let path: String = db
+        .prepare_cached("SELECT root_path FROM project_hosts WHERE project_id=?")?
+        .query_row([id], |r| r.get(0))?;
+    let own = Repository {
+        name: last_name(&path),
+        path,
+    };
+    Ok([vec![own], others(db, id)?].concat())
 }
 
 fn set_settings(
@@ -544,6 +572,29 @@ fn set_settings(
         &format!("UPDATE projects SET title=?2,default_model_json=?3,updated_at={NOW} WHERE id=?1 AND deleted_at IS NULL"),
         (id, title, works_on),
     )?;
+    let mut names = std::collections::BTreeSet::new();
+    let mut paths = std::collections::BTreeSet::new();
+    let others = (!to.repositories.is_empty()).then(|| serde_json::to_string(&to.repositories));
+    tx.execute(
+        "UPDATE project_hosts SET members_json=?2 WHERE project_id=?1",
+        (id, others.transpose()?),
+    )?;
+    for one in repositories(tx, id)? {
+        // It is the name of a folder, and stands before the name of a branch.
+        let plain = !one.name.is_empty()
+            && !one.name.starts_with('.')
+            && !one.name.contains(['/', '\\', ':'])
+            && !one.name.contains(char::is_control);
+        if !plain || !std::path::Path::new(&one.path).is_absolute() {
+            return Err(StoreError::InvalidEvent);
+        }
+        if !names.insert(one.name.to_lowercase()) || !paths.insert(one.path) {
+            return Err(StoreError::Refused(format!(
+                "the project has a repository {} already",
+                one.name
+            )));
+        }
+    }
     set_listed(tx, id, "asks_after_limit", &!to.goes_on_after_limit)?;
     set_listed(tx, id, "quiet", &to.quiet)
 }

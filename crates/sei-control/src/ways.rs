@@ -66,6 +66,11 @@ pub async fn asked(store: &StorePool, params: &Value, project: ProjectId) -> Res
         apart: text("apart"),
         needs: ids("needs")?,
         refers: ids("refers")?,
+        repositories: match &params["repositories"] {
+            Value::Null => Vec::new(),
+            names => serde_json::from_value(names.clone())
+                .map_err(|_| invalid("repositories lists their names"))?,
+        },
     })
 }
 

@@ -3,7 +3,7 @@ use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
     estop, failures, feed, followup, graph, handed, handoff, inputs, origins, patrols,
     project::{NOW, new_id},
-    race, review, schedule, seal, session, steps, ways,
+    race, reach, review, schedule, seal, session, steps, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -678,6 +678,10 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     }
     let input = canonical_content_sha256(&json!(task.prompt()))?;
     let mut prompt = task.prompt();
+    if let Some(places) = reach::places(tx, req.workspace_id)? {
+        prompt.push_str("\n\n");
+        prompt.push_str(&places);
+    }
     // One that begins anew is not told what was before.
     if task.bound.is_some()
         && req.fresh_context.is_none()
@@ -985,6 +989,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             way: None,
             worker: None,
             apart: false,
+            repositories: Vec::new(),
             needs: Vec::new(),
             led_to: Vec::new(),
             delegated: None,
@@ -1005,6 +1010,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         view.origins = origins::of(db, &view.id)?;
         view.inputs = inputs::of(db, &view.id)?;
         (view.way, view.worker, view.apart) = ways::of(db, &view.id)?;
+        view.repositories = ways::repositories(db, &view.id)?;
         view.needs = ways::needs(db, &view.id)?;
         view.led_to = followup::led_to(db, &view.id)?;
         view.delegated = handed::of(db, &view.id)?;
@@ -1031,7 +1037,10 @@ impl TaskStore for StorePool {
         self.way_begins(task, head).await
     }
 
-    async fn way(&self, session: AgentId) -> StoreResult<Option<(Way, Option<String>)>> {
+    async fn way(
+        &self,
+        session: AgentId,
+    ) -> StoreResult<Option<(Way, Option<String>, Option<String>)>> {
         self.way_of(session).await
     }
 

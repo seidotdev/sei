@@ -439,6 +439,10 @@ pub(super) async fn remove(view: &View, params: &Value) -> Result<Value, SeiErro
     Ok(json!({ "worker": host.name, "removed": true, "was_connected": host.online }))
 }
 
+/// Why some work stays here.
+pub(super) const MORE: &str =
+    "work in other repositories than the project's own folder stays on this machine";
+
 /// Have a Session at rest go on on another machine from now on, or on this one.
 pub(super) async fn move_session(view: &View, params: &Value) -> Result<Value, SeiError> {
     let session: AgentId = (params["session_id"].as_str())
@@ -464,6 +468,9 @@ pub(super) async fn move_session(view: &View, params: &Value) -> Result<Value, S
         unload(view, loaded).await;
     }
     let old = view.store.workspace(workspace).await?;
+    if !to.here && old.repos.is_some() {
+        return Err(conflict(MORE));
+    }
     for from in view.store.hosts().await? {
         let Some(id) = from.host_id.filter(|id| *id != host && !from.here) else {
             continue;
@@ -554,7 +561,7 @@ async fn copied(
     let (commit, head) = view.checkpoints.commit_of(captured.id).await?;
     let key = format!("move:{session}:{}", captured.id);
     let base = Some(commit.clone());
-    let made = own_checkout(view, old.project_id, true, base, &old.title, &key).await?;
+    let made = own_checkout(view, old.project_id, &[], (true, base), &old.title, &key).await?;
     crate::checkpoint::uncommit(made.root_path.clone().into(), commit, head).await?;
     Ok(made)
 }

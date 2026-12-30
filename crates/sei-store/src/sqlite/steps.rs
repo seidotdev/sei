@@ -2,7 +2,7 @@
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
 use super::{
     Result, StoreError, StorePool, bots, duties, effects, gates, graph, handed, hosts, limits,
-    project::NOW, runs, session,
+    project::NOW, reach, runs, session,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -10,8 +10,8 @@ use sei_types::{
     id::{AgentId, PhysicalSessionId},
     schema::ActorKind,
     store::{
-        AFTER_LIMIT, Asked, DelegatedSession, DueStep, Lane, NextStep, RunState, StoreResult,
-        TurnSettlement, When,
+        ADD_REPOSITORY, AFTER_LIMIT, Asked, DelegatedSession, DueStep, Lane, NextStep, RunState,
+        StoreResult, TurnSettlement, When,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,9 @@ struct State {
     /// It rests because of a usage limit.
     #[serde(default)]
     limited: bool,
+    /// What its turn asks the user for, once that has ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asks: Vec<Asked>,
 }
 
 struct Step {
@@ -167,6 +170,23 @@ pub(super) fn phase(outcome: Outcome, passed: bool, checked: bool) -> &'static s
     }
 }
 
+/// Have the user asked for this when the turn has ended.
+pub(super) fn ask(
+    tx: &Transaction<'_>,
+    agent: &str,
+    turn: PhysicalSessionId,
+    asked: Asked,
+) -> Result<()> {
+    let mut step = (current(tx, agent)?.filter(|step| step.is_of(turn))).ok_or(
+        StoreError::CannotRun("only a run of a Task can wait for the user's answer"),
+    )?;
+    if !step.state.asks.contains(&asked) {
+        step.state.asks.push(asked);
+        step.store(tx)?;
+    }
+    Ok(())
+}
+
 /// The step ends with its turn, or rests until it can go on. The run ends with its last step.
 /// `outcome` is what the turn's end means for the step.
 pub(super) fn settle(
@@ -187,15 +207,51 @@ pub(super) fn settle(
     let said = json!({ "outcome": outcome, "reason": end.reason, "turn_id": end.turn_id });
     // A turn whose end nobody saw, or that somebody ended, is never followed by another.
     let next = next.filter(|_| phase == "failed");
+    // What came or is asked for goes before a check of work that is not finished.
+    let over = matches!(phase, "cancelled" | "faulted");
+    let came = reach::came(tx, &agent)?.filter(|_| !over);
+    let asks = Some(std::mem::take(&mut step.state.asks)).filter(|asks| !asks.is_empty() && !over);
+    let next = match (asks, &came) {
+        (Some(asks), _) => Some(NextStep {
+            prompt: format!(
+                "{}The user agreed that you get what you asked for. Call `{ADD_REPOSITORY}` again exactly as \
+                 before.",
+                came.map_or(String::new(), |came| format!("{came}\n\n"))
+            ),
+            launch: step.state.launch.clone(),
+            when: When::Approved(asks),
+        }),
+        (None, Some(came))
+            if next
+                .as_ref()
+                .is_none_or(|next| matches!(next.when, When::Now)) =>
+        {
+            Some(NextStep {
+                prompt: came.clone(),
+                launch: step.state.launch.clone(),
+                when: When::Now,
+            })
+        }
+        (None, came) => next.map(|mut next| {
+            if let Some(came) = came {
+                next.prompt = format!("{came}\n\n{}", next.prompt);
+            }
+            next
+        }),
+    };
     let how = (outcome, next.is_some());
+    let more = next.is_some() && phase == "completed";
     let next = match handed::turn_ended(tx, &step.run, end.turn_id.as_deref(), how)? {
         // What the check says about work that is not finished is of no use.
         true if next
             .as_ref()
             .is_none_or(|next| matches!(next.when, When::Now)) =>
         {
+            let told = next
+                .map(|next| format!("\n\n{}", next.prompt))
+                .filter(|_| more);
             Some(NextStep {
-                prompt: handed::GO_ON.into(),
+                prompt: format!("{}{}", handed::GO_ON, told.unwrap_or_default()),
                 launch: step.state.launch.clone(),
                 when: When::Now,
             })

@@ -12,8 +12,8 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, GateStatus, GrantTarget, Permission},
     store::{
-        AFTER_LIMIT, Asked, ContextReset, GateAnswer, GateAnswered, GateView, QUESTION,
-        StoreCaller, StoreResult,
+        ADD_REPOSITORY, AFTER_LIMIT, Asked, ContextReset, GateAnswer, GateAnswered, GateView,
+        QUESTION, StoreCaller, StoreResult,
     },
 };
 use serde_json::{Value, json};
@@ -38,6 +38,11 @@ pub(super) fn open(
             "approval",
             "The usage limit is over. Is this run to go on?",
             "Go on",
+        ),
+        Some(ADD_REPOSITORY) => (
+            "approval",
+            "A run asks for a repository that its project does not have",
+            "Add it to the project",
         ),
         _ => (
             "approval",
@@ -214,15 +219,17 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         Option<i64>,
         Option<String>,
         bool,
+        bool,
     );
-    let (status, run, duty, agent, task, action, conflict, question, stuck, plan, look): Row = tx
+    let (status, run, duty, agent, task, action, conflict, question, stuck, plan, look, adds): Row = tx
         .query_row(
             "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id,
                payload_json->>'$.request_sha256' IS NOT NULL,payload_json->'$.conflict',
                COALESCE(payload_json->>'$.requests[0].tool'='question',0),payload_json->>'$.stuck.previous_seq',
-               payload_json->'$.plan',payload_json->'$.look' IS NOT NULL FROM gates WHERE id=?",
+               payload_json->'$.plan',payload_json->'$.look' IS NOT NULL,
+               COALESCE(payload_json->>'$.requests[0].tool'='sei_add_repository',0) FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
@@ -296,6 +303,14 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     governance::resolve(tx, said.gate_id, GateStatus::Pending, status, kept)?;
     if said.approve && action {
         channels::approved(tx, &id)?;
+    }
+    if said.approve
+        && adds
+        && let StoreCaller::Device { id, member_id } = caller
+    {
+        // It takes what it takes to add one without being asked.
+        let auth = authorization::device_authority(tx, *id, member_id)?;
+        auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
     }
     if said.approve && (stuck.is_some() || plan.is_some()) {
         // It takes what the same takes by name.

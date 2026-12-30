@@ -88,13 +88,14 @@ pub(super) fn place(
     let Some(workspace) = workspace else {
         return Ok(Some(local));
     };
-    let (root, project, now): (String, String, String) = tx.query_row(
-        "SELECT c.root_path,w.project_id,w.host_id FROM workspaces w JOIN checkouts c ON c.id=w.checkout_id
+    let (root, project, now, others): (String, String, String, bool) = tx.query_row(
+        "SELECT c.root_path,w.project_id,w.host_id,c.repos_json IS NOT NULL FROM workspaces w JOIN checkouts c ON c.id=w.checkout_id
          WHERE w.id=?",
         [workspace],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    if now == local && here {
+    // Another machine only ever gets the project's own repository.
+    if now == local && (here || others) {
         return Ok(Some(local));
     }
     if sei_types::sandbox::place(std::path::Path::new(&root)).is_none() {

@@ -57,13 +57,13 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `project.restore` | command | `workspace.manage` * | `project_id` | Put it back. What was archived comes back paused |
 | `project.archive` | command | `workspace.manage` * | `project_id` | Stop its work and put it away. Its schedules rest, and the permissions given for it end |
 | `project.adopt` | command | `workspace.manage` * | `target`, `project_id?`, `title?` | Give the Session `target`, which belongs to no project, to that project, or make its folder a new one called `title` |
-| `project.settings` | command | `workspace.manage` * | `project_id`, `title?`, `harness?`, `model?`, `effort?`, `any_harness?`, `goes_on_after_limit?`, `quiet?` | What new work of the project runs on, whether it goes on by itself after a usage limit, and whether you hear of ordinary progress. Without anything to change it only tells |
+| `project.settings` | command | `workspace.manage` * | `project_id`, `title?`, `harness?`, `model?`, `effort?`, `any_harness?`, `goes_on_after_limit?`, `quiet?`, `add_repository?`, `drop_repository?` | What new work of the project runs on, whether it goes on by itself after a usage limit, whether you hear of ordinary progress, and which other repositories it has: added by the path of the folder, dropped by name. Without anything to change it only tells |
 | `project.inspect` | query | `workspace.manage` * | `project_id` | The project's own configuration, its `config_sha256` and whether you approved it |
 | `project.approve_config` | command | `workspace.manage` * | `project_id`, `config_sha256` | Approve exactly that configuration |
 | `project.harness_env` | command | `system.control` * | `project_id`, `allow?` | The names of the variables that coding CLIs may receive. `allow` replaces the list |
 | `project.outbound` | command | `workspace.manage` * | `project_id`, `allow?` | The credentials that Sessions in a sandbox may use, such as `llm:work:m1`. `allow` replaces the list |
 | `project.results` | command | `workspace.manage` * | `project_id`, `share?`, `read?` | Whether results of its Tasks are shared with other projects, and whether its Tasks see theirs |
-| `project.apply` | command | `workspace.manage` * | `project_id`, `line?`, `commit?` | Without `commit`, look at what was delivered and is not in the folder yet. With the `commit` of that answer, bring it in |
+| `project.apply` | command | `workspace.manage` * | `project_id`, `repository?`, `line?`, `commit?` | Without `commit`, look at what was delivered and is not in the folder yet. With the `commit` of that answer, bring it in |
 
 ## Bots
 
@@ -133,7 +133,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.end` | command | `automation.manage` * | `work_item_id` | End a Goal that goes on until you end it |
 | `work_item.look` | command | `automation.manage` * | `work_item_id` | Say that you looked at a Goal that stands still |
 | `work_item.lead` | command | `automation.manage` * | `work_item_id`, `bot`, `seen?` | Give it to another Bot. Without `seen`, only look at what would move. With the `seen` of that answer, do it |
-| `work_item.deliver` | command | `automation.manage` * | `work_item_id`, `to?` | Deliver the checked result to the main line, or to the branch `to` |
+| `work_item.deliver` | command | `automation.manage` * | `work_item_id`, `repository?`, `to?` | Deliver the checked result to the main line, or to the branch `to` |
 | `work_item.failures` | query | `automation.manage` * | `work_item_id` | What the next run is told about earlier failures |
 | `work_item.note_failure` | command | `automation.manage` * | `work_item_id`, `failure_id`, `ignored?`, `says?` | Correct one of them, or leave it out |
 | `work_item.submit` | command | `automation.manage` * | `program`, `project_id`, `title`, `objective?`, `done_when?` | Hand in a draft in the name of a program |
@@ -162,6 +162,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `draft`, `ongoing`, `notify` | Only a draft; a Goal that goes on until you end it; a card when it is done |
 | `review`, `no_review` | An independent review is needed; you need not accept it yourself |
 | `from_task_id` | The Task that it came out of |
+| `repositories` | The names of the project's repositories that it works in. Without any, the project's own folder |
 
 ## Sessions and messages
 

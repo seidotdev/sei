@@ -316,6 +316,8 @@ pub struct TurnSpec {
     pub program: PathBuf,
     /// The workspace the turn works in; the harness may write only inside it.
     pub cwd: PathBuf,
+    /// Copies of other repositories that it may write in as well. Codex and Claude Code take some.
+    pub also: Vec<PathBuf>,
     /// It gets Sei's tools only, no files and no shell: a Bot's turn, or one that only reads.
     pub delegates: bool,
     /// It works on a Task and reads the project's code through Sei. It is no Bot's then.

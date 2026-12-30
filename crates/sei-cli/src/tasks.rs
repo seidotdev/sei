@@ -79,6 +79,10 @@ pub enum Tasks {
         /// A Task whose result helps but is not waited for. Repeat for each.
         #[arg(long, value_name = "TASK")]
         refers_to: Vec<String>,
+        /// A repository of the project to work in, by its name, instead of the project's own folder.
+        /// Repeat for each: with several, the Task gets a copy of each.
+        #[arg(long, value_name = "NAME")]
+        repo: Vec<String>,
         #[command(flatten)]
         verify: Verify,
         title: String,
@@ -325,6 +329,9 @@ pub enum Tasks {
         /// The branch, instead of the one that the project's folder is on.
         #[arg(long, value_name = "BRANCH")]
         to: Option<String>,
+        /// Which of the repositories that it worked in, by its name. Each is delivered by itself.
+        #[arg(long, value_name = "NAME")]
+        repo: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -516,6 +523,13 @@ pub fn how(of: &Value, say: impl Fn(String)) {
         Some("tries") => say("tries it out in a sandbox, so there is nothing to deliver".into()),
         _ => {}
     }
+    let repositories = of["repositories"].as_array().into_iter().flatten();
+    let names: Vec<_> = repositories
+        .filter_map(|one| one["name"].as_str())
+        .collect();
+    if !names.is_empty() {
+        say(line(&format!("works in {}", names.join(", "))));
+    }
     let who = &of["worker"];
     if let Some(harness) = who["provider"].as_str() {
         let model = who["model"].as_str().map(|model| format!(":{model}"));
@@ -582,6 +596,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             with,
             apart,
             refers_to,
+            repo,
             verify,
             title,
         } => {
@@ -589,7 +604,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 "goal_id": goal, "title": title, "objective": objective, "read": read, "done_when": done_when,
                 "depends_on": depends_on, "uses": uses, "draft": draft, "from_task_id": from_task,
                 "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "review": review, "notify": notify, "ongoing": ongoing,
-                "way": way, "with": with, "apart": apart, "refers": refers_to,
+                "way": way, "with": with, "apart": apart, "refers": refers_to, "repositories": repo,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
             sent.map_err(fail)
@@ -1003,9 +1018,14 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             let asked = json!({ "work_item_id": task, "version": seen });
             change(home, "work_item.complete", asked).await
         }
-        Tasks::Deliver { task, to, json } => {
+        Tasks::Deliver {
+            task,
+            to,
+            repo,
+            json,
+        } => {
             by_a_person().map_err(fail)?;
-            let params = json!({ "work_item_id": task, "to": to });
+            let params = json!({ "work_item_id": task, "to": to, "repository": repo });
             let done = call(home, "work_item.deliver", params, Some(new_key())).await;
             let done = done.map_err(fail)?;
             if json {
@@ -1027,7 +1047,12 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                         };
                         println!("its check {how}: {why}");
                     }
-                    println!("delivered to {to}; `sei project apply` brings your branch there");
+                    let repo = to.split_once(':');
+                    let repo = repo.map(|(name, _)| format!(" --repo {name}"));
+                    println!(
+                        "delivered to {to}; `sei project apply{}` brings your branch there",
+                        repo.unwrap_or_default()
+                    );
                 }
                 _ => {}
             }

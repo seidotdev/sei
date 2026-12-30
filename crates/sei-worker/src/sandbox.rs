@@ -195,11 +195,30 @@ impl Sandbox {
         self.dir.ancestors().nth(3).unwrap_or(&self.dir)
     }
 
-    /// `<space>/mirrors/<project>.git`.
+    /// `<space>/mirrors/<project>.git`, or for another repository of the project
+    /// `<space>/mirrors/<project>+<its name>.git`.
     fn mirror(&self) -> PathBuf {
+        let apart = self.apart();
+        match apart.exists() {
+            true => apart,
+            false => self.mirrors().join(format!("{}.git", self.project())),
+        }
+    }
+
+    fn mirrors(&self) -> PathBuf {
+        self.space().join("mirrors")
+    }
+
+    fn project(&self) -> String {
         let project = self.dir.parent().unwrap_or(&self.dir);
-        let name = project.file_name().unwrap_or_default().to_string_lossy();
-        self.space().join("mirrors").join(format!("{name}.git"))
+        let name = project.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
+    fn apart(&self) -> PathBuf {
+        let name = self.repo.file_name().unwrap_or_default().to_string_lossy();
+        self.mirrors()
+            .join(format!("{}+{name}.git", self.project()))
     }
 
     /// What the user lets all sandboxes read, as far as it is still there.
@@ -426,10 +445,17 @@ impl Sandbox {
             .is_some_and(|all| fs::remove_dir(all).is_ok())
         {
             // It was the project's last one.
-            return match fs::remove_dir_all(mirror) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
+            let others_of = format!("{}+", self.project());
+            let others = fs::read_dir(self.mirrors()).into_iter().flatten().flatten();
+            let others = others
+                .filter(|dir| dir.file_name().to_string_lossy().starts_with(&others_of))
+                .map(|dir| dir.path());
+            return others
+                .chain([mirror])
+                .try_for_each(|dir| match fs::remove_dir_all(dir) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                });
         }
         let base = format!("refs/sei/base/{}", self.key());
         git(&mirror, &["update-ref", "-d", &base]).map(drop)
@@ -524,6 +550,11 @@ pub fn homes(all: &Path) -> Vec<PathBuf> {
 /// One is made or removed at a time, because those of a project share its mirror.
 static CHANGING: Mutex<()> = Mutex::new(());
 
+/// As [`create`], for a repository that is not the project's own folder. Its history stays apart.
+pub fn create_apart(source: &Path, at: &Path, branch: &str, base: &str) -> io::Result<Created> {
+    create_in(source, at, (branch, base), true)
+}
+
 /// Make `at` a sandbox with the files of `source` as they are in `base`, on a new `branch`.
 ///
 /// Its repository is its own. The history comes from a mirror that Sei keeps and that is only
@@ -531,6 +562,15 @@ static CHANGING: Mutex<()> = Mutex::new(());
 // shortcut: files in Git LFS and submodules are not fetched; do that through the mirror when
 // a project needs it.
 pub fn create(source: &Path, at: &Path, branch: &str, base: &str) -> io::Result<Created> {
+    create_in(source, at, (branch, base), false)
+}
+
+fn create_in(
+    source: &Path,
+    at: &Path,
+    (branch, base): (&str, &str),
+    apart: bool,
+) -> io::Result<Created> {
     let _one = CHANGING.lock().unwrap();
     fs::create_dir_all(at)?;
     let sandbox = Sandbox::of(at)?
@@ -539,6 +579,9 @@ pub fn create(source: &Path, at: &Path, branch: &str, base: &str) -> io::Result<
     if sandbox.complete() {
         sandbox.check()?;
         return Ok(Created::Adopted);
+    }
+    if apart {
+        fs::create_dir_all(sandbox.apart())?;
     }
     match fill(&sandbox, source, branch, base) {
         Ok(()) => Ok(Created::Sandbox),

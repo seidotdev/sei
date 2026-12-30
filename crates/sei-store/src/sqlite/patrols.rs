@@ -15,8 +15,8 @@ use sei_types::{
     policy::OutboundGrant,
     sanitize::canonical_content_sha256,
     store::{
-        CheckCounts, CheckRecord, CheckStore, CheckView, FeedCard, Finding, LastRound, Noticed,
-        Round, RoundEnd, StoreResult, Subject, Timing,
+        CheckCounts, CheckRecord, CheckStore, CheckView, FeedCard, Finding, Lane, LastRound,
+        Noticed, Round, RoundEnd, StoreResult, Subject, Timing,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -648,6 +648,7 @@ pub(super) fn allow(
     id: &str,
     days: Option<u32>,
     device: Option<DeviceId>,
+    lanes: &[Lane],
 ) -> Result<()> {
     let refused = against(
         tx,
@@ -673,7 +674,8 @@ pub(super) fn allow(
     }
     let check = of(tx, id)?;
     let choice = bots::choice(tx, &check.lead)?.ok_or(StoreError::Conflict)?;
-    let policy = json!({ "on": routes::of(tx, &check.project, std::slice::from_ref(&choice))? });
+    let policy =
+        json!({ "on": routes::of(tx, lanes, &check.project, std::slice::from_ref(&choice))? });
     let (member, device) = bots::giver(tx, device)?;
     tx.execute(
         &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)

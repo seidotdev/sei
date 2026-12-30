@@ -1249,6 +1249,8 @@ pub(crate) struct TurnHost<'a> {
     pub desk: Option<crate::daemon::Desk>,
     /// Set for work that only reads: the repository, and the commit of it that counts.
     pub code: Option<(std::path::PathBuf, String)>,
+    /// Makes a copy of one more repository, where the harness can take that.
+    pub reach: Option<(&'a crate::workspace::Workspaces, sei_types::id::HostId)>,
     /// What finds the results that others share.
     pub derived: Option<&'a crate::derived::Derived>,
     /// The folder of the Space, for what `@sei` is told of this machine.
@@ -1300,6 +1302,7 @@ impl<'a> TurnHost<'a> {
             daily: None,
             bot: None,
             code: None,
+            reach: None,
             clean: None,
             aside: None,
             desk: None,
@@ -1525,6 +1528,15 @@ impl<'a> TurnHost<'a> {
                             let clean =
                                 self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
                             crate::ways::delegate(self.store, turn, clean, asked).await
+                        }
+                        None if tool == Some(sei_types::store::ADD_REPOSITORY) => {
+                            let ready = self.reach.zip(self.clean.as_ref());
+                            let ((at, on), clean) = ready.ok_or_else(|| {
+                                invalid(
+                                    "only codex and claude on this machine can get a folder more",
+                                )
+                            })?;
+                            crate::reach::add(self.store, at, on, turn, clean, asked).await
                         }
                         None if tool == Some("sei_reply") => {
                             use sei_store::ChannelStore;

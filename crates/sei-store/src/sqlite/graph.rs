@@ -11,7 +11,7 @@ use rusqlite::{Connection, Transaction};
 use sei_types::{
     id::{AgentId, DeviceId, WorkItemId},
     sanitize::canonical_content_sha256,
-    store::{CancelProgress, GoalView, MutualWait, StoreCaller, StoreResult, WorkItemChange},
+    store::{CancelProgress, GoalView, Lane, MutualWait, StoreCaller, StoreResult, WorkItemChange},
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -823,12 +823,12 @@ pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
 /// `seen` is the version of the card that this answers, if it answers one.
 pub(super) fn change(
     tx: &Transaction<'_>,
-    caller: &str,
-    device: Option<DeviceId>,
+    (caller, device): (&str, Option<DeviceId>),
     key: &str,
     id: WorkItemId,
     change: &WorkItemChange,
     seen: Option<&str>,
+    lanes: &[Lane],
 ) -> Result<Vec<MutualWait>> {
     let method = match change {
         WorkItemChange::Approve => "work_item.approve",
@@ -907,7 +907,7 @@ pub(super) fn change(
                 }
             }
             WorkItemChange::Look => patrols::look(tx, &id, "the user asked for it")?,
-            WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days, device)?,
+            WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days, device, lanes)?,
             WorkItemChange::End => {
                 patrols::end(tx, &id)?;
                 duties::changed(tx, &id, "it has ended, so nothing new is begun for it")?;
@@ -1076,9 +1076,10 @@ impl StorePool {
     ) -> StoreResult<Vec<MutualWait>> {
         let (caller, key, to) = (caller.clone(), key.to_owned(), to.clone());
         let device = self.writer.acting.map(|acting| acting.device);
+        let lanes = self.accounts_set().lanes;
         self.queued(move |tx| {
             let caller = session::caller_key(tx, &caller)?;
-            change(tx, &caller, device, &key, id, &to, None)
+            change(tx, (&caller, device), &key, id, &to, None, &lanes)
         })
         .await
     }

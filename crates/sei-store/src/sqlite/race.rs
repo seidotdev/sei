@@ -216,6 +216,11 @@ fn begin(
             if let Some(why) = runs::against(tx, &id, &own)? {
                 return Err(StoreError::CannotRun(why));
             }
+            if !super::ways::repositories(tx, &id)?.is_empty() {
+                return Err(StoreError::CannotRun(
+                    "a race is about the project's own repository, and this Task names where it works",
+                ));
+            }
         }
         Some(last) => {
             runs::refused(tx, task, Check::Act)?;

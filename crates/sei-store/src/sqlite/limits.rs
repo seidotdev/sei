@@ -337,6 +337,18 @@ pub(super) fn next_of(db: &Connection, agent: &str) -> Result<Option<RunsOn>> {
         .optional()?)
 }
 
+/// Who pays first for work in this project, if that is not the harness's own login.
+pub(super) fn first<'a>(
+    db: &Connection,
+    lanes: &'a [Lane],
+    project: &str,
+    harness: &str,
+) -> Result<Option<&'a Lane>> {
+    let all = accounts(db, lanes, &load(db)?, Some(project), harness)?;
+    let name = all.into_iter().next().flatten();
+    Ok(name.and_then(|name| lanes.iter().find(|lane| lane.name == name)))
+}
+
 fn pick(tx: &Transaction<'_>, lanes: &[Lane], id: PhysicalSessionId) -> Result<Pick> {
     let (limits, of) = (load(tx)?, turn(tx, id)?);
     let project = of.project.as_deref();

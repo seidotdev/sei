@@ -13,8 +13,8 @@ use sei_types::{
     id::{DeviceId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        AFTER_LIMIT, CardOption, ConflictSide, FeedCard, FeedStore, MutualWait, QUESTION,
-        StoreResult, WorkItemChange,
+        ADD_REPOSITORY, AFTER_LIMIT, CardOption, ConflictSide, FeedCard, FeedStore, MutualWait,
+        QUESTION, StoreResult, WorkItemChange,
     },
 };
 use serde_json::{Value, json};
@@ -144,6 +144,9 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 () if asked["duty_id"].is_string() => ("Have it looked at again", "Let it be"),
                 () if asked["requests"][0]["tool"] == QUESTION => ("Answer, in the note", "Deny"),
                 () if asked["requests"][0]["tool"] == AFTER_LIMIT => ("Go on", "End the run"),
+                () if asked["requests"][0]["tool"] == ADD_REPOSITORY => {
+                    ("Add it to the project", "Deny")
+                }
                 () => ("Approve once", "Deny"),
             };
             let options = vec![option("approve", yes, None), option("deny", no, None)];
@@ -748,8 +751,11 @@ impl FeedStore for StorePool {
     ) -> StoreResult<Vec<MutualWait>> {
         let (key, change, seen) = (key.to_owned(), change.clone(), seen.to_owned());
         let by = device.map_or("host".to_owned(), |device| device.to_string());
-        self.queued(move |tx| graph::change(tx, &by, device, &key, id, &change, Some(&seen)))
-            .await
+        let lanes = self.accounts_set().lanes;
+        self.queued(move |tx| {
+            graph::change(tx, (&by, device), &key, id, &change, Some(&seen), &lanes)
+        })
+        .await
     }
 
     async fn report_conflict(

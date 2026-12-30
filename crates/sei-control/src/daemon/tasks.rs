@@ -8,8 +8,8 @@ use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
     store::{
-        AtLimit, DelegatedSession, DueStep, GateAnswer, NextStep, QUESTION, RunRequest, RunState,
-        Way, When, WorkItemChange, WorkItemDraft, WorkItemView,
+        AtLimit, DelegatedSession, DueStep, GateAnswer, NextStep, QUESTION, Repository, RunRequest,
+        RunState, Way, When, WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
 use std::time::SystemTime;
@@ -135,8 +135,27 @@ pub(super) async fn copy(
     let title = Some(&params["title"]).filter(|title| !title.is_null());
     let asked = json!({ "project_id": of.project_id, "title": title.unwrap_or(&json!(of.title)),
         "objective": of.objective, "done_when": of.done_when, "verify": check["command"],
-        "repair_attempts": check["repair_attempts"], "draft": params["draft"], "copied_from": id });
+        "repair_attempts": check["repair_attempts"], "draft": params["draft"], "copied_from": id,
+        "repositories": called(&of.repositories) });
     make(shared, &asked, key, None).await
+}
+
+/// The names of these repositories.
+fn called(all: &[Repository]) -> Vec<&str> {
+    all.iter().map(|one| one.name.as_str()).collect()
+}
+
+/// The one repository that a Task works in, or `None` for several.
+async fn only(
+    shared: &Shared,
+    project: ProjectId,
+    all: &[Repository],
+) -> Result<Option<String>, SeiError> {
+    Ok(match all {
+        [] => Some(shared.store.project(project).await?.root_path),
+        [one] => Some(one.path.clone()),
+        _ => None,
+    })
 }
 
 /// Something new that goes on from a Task that is done, or from its Session. What that one was asked
@@ -170,11 +189,18 @@ pub(super) async fn go_on_from(
         }
     };
     // Only what can still be had, and it has to be kept for that.
-    plan.undelivered &= plan.session_id.is_none()
-        && match (plan.from.parse(), plan.project_id) {
-            (Ok(task), Some(project)) => deliveries::early(shared, task, project).await.is_ok(),
-            _ => false,
-        };
+    let mut there = Vec::new();
+    let mut undelivered = false;
+    if let (Ok(task), Some(project)) = (plan.from.parse(), plan.project_id) {
+        let of = shared.store.work_items(Some(task)).await?.pop();
+        there = of.map(|of| of.repositories).unwrap_or_default();
+        if let Some(repo) = only(shared, project, &there).await? {
+            undelivered = deliveries::early(shared, task, project, &repo)
+                .await
+                .is_ok();
+        }
+    }
+    plan.undelivered &= plan.session_id.is_none() && undelivered;
     let mut told = json!({ "goes_on": plan });
     if params["dry_run"] == true {
         return Ok(told);
@@ -199,6 +225,10 @@ pub(super) async fn go_on_from(
         ("refers", json!([plan.from])),
     ] {
         asked[name] = value;
+    }
+    // It is about the same code, unless they say another.
+    if asked["repositories"].is_null() {
+        asked["repositories"] = json!(called(&there));
     }
     let made = make(shared, &asked, key, None).await?;
     let task = item(&made, "work_item_id")?;
@@ -570,11 +600,13 @@ async fn accept(
                 _ => picks(shared, project, params).await?,
             };
             crate::ways::reader(&choice.provider)?;
-            let commit = begins(shared, project, task_id).await?;
+            let repo = only(shared, project, &task.repositories).await?;
+            let repo = repo.ok_or_else(|| invalid("it reads one repository"))?;
+            let commit = begins(shared, &repo, task_id).await?;
             let at = shared.path.join("reading").join(&task.id);
             let once = format!("reads/{}", task.id);
             let workspace = folder(shared, project, at, once, &task.title).await?;
-            let ready = reads(shared, project, &workspace, choice.clone(), commit).await?;
+            let ready = reads(shared, project, &workspace, choice.clone(), (commit, repo)).await?;
             (ready, Some(choice))
         }
         None => {
@@ -584,9 +616,10 @@ async fn accept(
                 _ => picks(shared, project, params).await?,
             };
             let choice = seat.as_ref().map_or(choice, |seat| seat.choice.clone());
-            let begins = match task.way {
-                Some(_) => Some(begins(shared, project, task_id).await?),
-                None => None,
+            let repo = only(shared, project, &task.repositories).await?;
+            let begins = match (task.way, &repo) {
+                (Some(_), Some(repo)) => Some(begins(shared, repo, task_id).await?),
+                _ => None,
             };
             let (requested, redactor) = approved_env(shared, project, params).await?;
             let existing = match wanted.or(task.workspace_id) {
@@ -599,7 +632,12 @@ async fn accept(
                         "a workspace has its own code; leave out one of the two",
                     ));
                 }
-                Some(on) => Some(deliveries::early(shared, on, project).await?),
+                Some(on) => {
+                    let repo = repo.as_deref().ok_or_else(|| {
+                        invalid("a Task in several repositories starts from what is delivered")
+                    })?;
+                    Some(deliveries::early(shared, on, project, repo).await?)
+                }
                 None => None,
             };
             let early = early.or(seat.as_ref().map(|s| (s.start.clone(), s.sandbox)));
@@ -619,7 +657,8 @@ async fn accept(
                 Some(workspace) => workspace,
                 None => {
                     let base = early.map(|(commit, _)| commit);
-                    own_checkout(shared, project, sandbox, base, &task.title, &key).await?
+                    let at = &task.repositories;
+                    own_checkout(shared, project, at, (sandbox, base), &task.title, &key).await?
                 }
             };
             if workspace.project_id != project {
@@ -638,6 +677,7 @@ async fn accept(
                 told: None,
                 allow: Vec::new(),
                 reads: None,
+                repo: None,
             };
             let workspace = Some(workspace.workspace_id);
             let ready = Ready {
@@ -707,17 +747,17 @@ async fn accept(
 }
 
 /// The commit that the next run of a Task begins at which only looks into something.
-async fn begins(shared: &Shared, project: ProjectId, id: WorkItemId) -> Result<String, SeiError> {
+async fn begins(shared: &Shared, repo: &str, id: WorkItemId) -> Result<String, SeiError> {
     use sei_types::store::StartsFrom;
     let given = match shared.store.starts_from(id).await? {
         Some(StartsFrom::Commit(commit)) => Some(commit),
-        Some(StartsFrom::Work(by, of)) => Some(deliveries::as_left(shared, by, *of).await?),
+        Some(StartsFrom::Work(by, of)) => Some(deliveries::as_left(shared, by, *of, repo).await?),
         None => None,
     };
     if let Some(commit) = given {
         return shared.store.begins_at(id, &commit).await;
     }
-    let root = std::path::PathBuf::from(shared.store.project(project).await?.root_path);
+    let root = std::path::PathBuf::from(repo);
     let head = race::disk(move || {
         sei_worker::delivery::commit_at(&root, "HEAD")?
             .ok_or_else(|| std::io::Error::other("the project has no commit to look at yet"))
@@ -1129,7 +1169,7 @@ async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
     let most = shared.feed.most();
     for next in shared.store.due_schedules(most).await? {
         if next.run["bot"] == true {
-            match bots::try_start(shared, next.task_id).await {
+            match bots::try_start(shared, next.task_id, false).await {
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::DaemonShuttingDown => {}
                 Err(e) => shared.store.skip_schedule(&next, &e.message).await?,

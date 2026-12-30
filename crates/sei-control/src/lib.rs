@@ -21,6 +21,7 @@ pub(crate) use log::log;
 pub mod plugin;
 pub mod project;
 mod provider;
+mod reach;
 mod remote;
 mod results;
 pub use provider::Config;

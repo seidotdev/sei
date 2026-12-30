@@ -85,6 +85,14 @@ fn space() -> Space {
 }
 
 impl Space {
+    async fn sources(&self, projects: [ProjectId; 2]) -> Vec<sei_control::workspace::Source> {
+        let mut all = Vec::new();
+        for id in projects {
+            all.push(self.workspaces.own(&self.store.project(id).await.unwrap()));
+        }
+        all
+    }
+
     async fn project(&self, root: &Path, key: &str) -> ProjectId {
         self.store
             .register_project(
@@ -789,7 +797,7 @@ async fn multi_repo_task_folder_rolls_back_on_partial_creation_failure() {
             CheckoutKind::TaskFolder,
             false,
             Some("only-web".into()),
-            vec![second, lead],
+            s.sources([second, lead]).await,
             "k2".into(),
         )
         .await
@@ -823,7 +831,7 @@ async fn multi_repo_task_folder_rolls_back_on_partial_creation_failure() {
             CheckoutKind::TaskFolder,
             false,
             None,
-            vec![lead, second],
+            s.sources([lead, second]).await,
             "k3".into(),
         )
         .await
@@ -1039,7 +1047,8 @@ async fn a_purged_snapshot_leaves_the_repository_even_when_its_worktree_is_gone(
         assert_eq!(db.execute(sql, [id.to_string()]).unwrap(), 1);
     };
     // Kept for a delivery as well, in Sei's own repository and, to start from, in this one.
-    let lines = sei_control::checkpoint::kept(&space.home, project);
+    let root_of = repo.to_str().unwrap();
+    let lines = sei_control::checkpoint::kept(&space.home, (project, root_of), root_of);
     git(&repo, &["init", "-q", "--bare", lines.to_str().unwrap()]);
     let work = |id: &CheckpointId| format!("refs/sei/candidates/t/{id}");
     let to = format!("HEAD:{}", work(&ids[0]));
@@ -1307,7 +1316,7 @@ async fn multi_repo_rollback_recovers_atomically_if_second_repo_fails() {
             CheckoutKind::TaskFolder,
             false,
             None,
-            vec![lead, second],
+            s.sources([lead, second]).await,
             "k".into(),
         )
         .await

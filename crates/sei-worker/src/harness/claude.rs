@@ -90,7 +90,8 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
     args.extend(spec.model.iter().map(|model| format!("--model={model}")));
     args.extend((spec.effort.iter()).map(|effort| format!("--effort={effort}")));
     if !spec.delegates {
-        args.push(format!("--add-dir={}", spec.cwd.display()));
+        let all = [&spec.cwd].into_iter().chain(&spec.also);
+        args.extend(all.map(|dir| format!("--add-dir={}", dir.display())));
     }
     if spec.delegates {
         // No tool is left but Sei's own, and what a Bot goes by is told, never read from its folder.

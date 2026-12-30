@@ -314,11 +314,11 @@ pub(super) fn carry_out(tx: &Transaction<'_>, gate: &str, plan: BotPlan) -> Resu
         }
         BotPlan::Choose { bot, choice } => {
             let change = sei_types::store::BotChange::Choose(choice);
-            bots::change(tx, &by, None, gate, bot, &change)?;
+            bots::change(tx, &by, None, gate, bot, &change, &[])?;
         }
         BotPlan::Pause { bot } => {
             let change = sei_types::store::BotChange::Pause;
-            bots::change(tx, &by, None, gate, bot, &change)?;
+            bots::change(tx, &by, None, gate, bot, &change, &[])?;
         }
     }
     Ok(())

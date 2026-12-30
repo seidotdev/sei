@@ -15,6 +15,7 @@ use sei_worker::{
     delivery,
 };
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::{
     collections::HashMap,
     io,
@@ -131,9 +132,17 @@ pub async fn uncommit(dir: PathBuf, commit: String, head: Option<String>) -> Res
     }
 }
 
-/// Where the lines of a project are, see [`delivery::Lines`].
-pub fn kept(home: &Path, project: ProjectId) -> PathBuf {
-    home.join("deliveries").join(format!("{project}.git"))
+/// Where the lines of the repository at `repo` are, see [`delivery::Lines`]. It is the project's own
+/// folder, or another one that the project has.
+pub fn kept(home: &Path, (project, root): (ProjectId, &str), repo: &str) -> PathBuf {
+    let name = match repo == root {
+        true => format!("{project}.git"),
+        false => {
+            let of = format!("{:x}", sha2::Sha256::digest(repo.as_bytes()));
+            format!("{project}-{}.git", &of[..16])
+        }
+    };
+    home.join("deliveries").join(name)
 }
 
 /// Held while something is made in one of these repositories that has no name in it yet, and alone
@@ -152,17 +161,25 @@ pub async fn forget_purged(home: &Path, store: &StorePool) -> Result<(), SeiErro
         let mut dirs: Vec<PathBuf> = repos.into_iter().map(|r| r.repo_path.into()).collect();
         let ws = store.workspace(snapshot.workspace_id).await?;
         let members = ws.repos.map(serde_json::from_value::<Vec<Member>>);
-        dirs.extend((members.into_iter().flatten().flatten()).map(|m| m.repo_path.into()));
-        dirs.push(store.project(ws.project_id).await?.root_path.into());
-        let kept = kept(home, ws.project_id);
-        used.insert(kept.clone());
+        let root = store.project(ws.project_id).await?.root_path;
+        let mut repos: Vec<String> = (members.into_iter().flatten().flatten())
+            .map(|m| m.repo_path)
+            .collect();
+        repos.push(root.clone());
+        let lines: Vec<_> = repos
+            .iter()
+            .map(|repo| kept(home, (ws.project_id, &root), repo))
+            .filter(|dir| dir.exists())
+            .collect();
+        dirs.extend(repos.into_iter().map(PathBuf::from));
+        used.extend(lines.iter().cloned());
         let id = snapshot.id.to_string();
         blocking(move || {
             dirs.iter().try_for_each(|dir| {
                 disk::forget(dir, &id)?;
                 delivery::forget(dir, &id)
             })?;
-            delivery::forget(&kept, &id)
+            (lines.iter()).try_for_each(|kept| delivery::forget(kept, &id))
         })
         .await?;
         gone.push(snapshot.id);
@@ -223,7 +240,7 @@ impl Checkpoints {
     /// The directories a workspace's snapshot covers, with whether they are Git repositories.
     fn targets(ws: &WorkspaceView) -> Result<(bool, Vec<PathBuf>), SeiError> {
         match ws.kind {
-            CheckoutKind::TaskFolder => {
+            _ if ws.repos.is_some() || ws.kind == CheckoutKind::TaskFolder => {
                 let members: Vec<Member> =
                     serde_json::from_value(ws.repos.clone().unwrap_or(Value::Null))
                         .map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
@@ -236,9 +253,7 @@ impl Checkpoints {
                 ))
             }
             CheckoutKind::Directory => Ok((false, vec![ws.root_path.clone().into()])),
-            CheckoutKind::Worktree | CheckoutKind::LocalCheckout => {
-                Ok((true, vec![ws.root_path.clone().into()]))
-            }
+            _ => Ok((true, vec![ws.root_path.clone().into()])),
         }
     }
 
@@ -549,13 +564,36 @@ impl Checkpoints {
         }
     }
 
-    /// Where the one repository of a snapshot is, and the commit that it is kept as.
-    pub async fn snapshot_of(&self, of: CheckpointId) -> Result<(String, String), SeiError> {
-        let found = self.store.find_checkpoint(of).await?;
-        let (commit, _) = self.commit_of(of).await?;
-        match refs_of(&found)? {
-            Refs::Git { mut repos } => Ok((repos.remove(0).repo_path, commit)),
-            Refs::FsCas { root, .. } => Ok((root, commit)),
+    /// The commit that the repository at `at` is kept as in a snapshot, which may have others.
+    pub async fn commit_at(&self, of: CheckpointId, at: PathBuf) -> Result<String, SeiError> {
+        let found = refs_of(&self.store.find_checkpoint(of).await?)?;
+        let Refs::Git { repos } = found else {
+            return Ok(self.commit_of(of).await?.0);
+        };
+        if let [only] = &repos[..] {
+            return Ok(only.commit.clone());
+        }
+        // Where the folder is gone, it is as it was called.
+        let top = at.clone();
+        let top = blocking(move || Ok(disk::toplevel(&top).unwrap_or(top))).await?;
+        let one = (repos.into_iter())
+            .find(|one| Path::new(&one.repo_path) == top || Path::new(&one.repo_path) == at);
+        let one = one.ok_or_else(|| {
+            error(
+                ErrorCode::Conflict,
+                "the snapshot does not have that repository",
+            )
+        })?;
+        Ok(one.commit)
+    }
+
+    /// Where each repository of a snapshot is, and the commit that it is kept as.
+    pub async fn commits_of(&self, of: CheckpointId) -> Result<Vec<(String, String)>, SeiError> {
+        match refs_of(&self.store.find_checkpoint(of).await?)? {
+            Refs::Git { repos } => Ok((repos.into_iter())
+                .map(|one| (one.repo_path, one.commit))
+                .collect()),
+            Refs::FsCas { .. } => Err(error(ErrorCode::Conflict, "it is no Git repository")),
         }
     }
 

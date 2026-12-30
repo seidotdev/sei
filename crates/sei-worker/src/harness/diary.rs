@@ -128,6 +128,22 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
             ),
         });
     }
+    if !delegates && !reads {
+        tools.push(Tool {
+            name: "sei_add_repository",
+            description: "Get a copy of one more repository to work in, when your Task turns out to \
+                need a change there as well. One that the project has is made at once; for any other \
+                the user is asked. Then end your turn: you go on by yourself with all of them. It \
+                works for a Task in a copy of its own on Codex or Claude Code, not in a sandbox.",
+            schema: schema(
+                json!({
+                    "repository": text("Its name in the project, or its full path on this machine. A wrong name gets you the list"),
+                    "why": text("What has to change there. The user reads this if they are asked"),
+                }),
+                &["repository"],
+            ),
+        });
+    }
     if reads {
         tools.push(Tool {
             name: CODE,
@@ -297,6 +313,10 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                         "refers": { "type": "array", "items": { "type": "string" }, "maxItems": 10,
                             "description": "The IDs of Tasks whose results help but are not waited for. The agent \
                                 is told which of them have none" },
+                        "repositories": { "type": "array", "items": { "type": "string" }, "maxItems": 10,
+                            "description": "Only if sei_board lists several for the project, and it is not to be done \
+                                in the first one: the names of those that it has to change, no more. It can ask for \
+                                another later. With several it runs without a sandbox, so the user has to start it" },
                         "check": text("Only if sei_board named several checks in `waiting`: the \
                             ID of the one that this came of"),
                         "object": text("Only for what a check found, together with `version` and \

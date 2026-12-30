@@ -244,6 +244,22 @@ Changes that you have not committed are in neither of them.
 
 A Bot can suggest all of this. If it names somebody, or suggests more than one Task at once, it waits for your approval.
 
+### Work in several repositories
+
+A change to an API often needs one in the web client as well. Add the other repository to the project, and name the ones that a Task works in:
+
+```bash
+sei project settings <project-id> --add-repo ~/code/web
+sei tasks create --project <project-id> --repo api --repo web --verify "./check.sh" "Rename the field"
+```
+
+- **Each is a copy of its own,** on a branch of its own, side by side in one folder. The Task's check runs in that folder. The agent sees none of the project's other repositories.
+- **With one `--repo`,** the Task works in a copy of that one alone, and its check runs there. Without any, it works where it always did.
+- **Each is delivered by itself:** `sei tasks deliver <task-id> --repo web`, then `sei project apply <project-id> --repo web`. If something else came to that branch meanwhile, a check that needs several repositories cannot run for one of them. Sei then does not deliver, and says so. Have the Task run again from what is there.
+- **Without a sandbox.** Work in several repositories cannot run in one, so what a Bot suggests for several waits until you start it. It stays on this machine, and cannot be a race.
+
+**When an agent finds out later that it needs another one,** it can ask Sei for it. It gets a copy beside its own files and goes on by itself in the same run, with the same conversation. A repository that the project does not have is yours to add: a card names the folder and what it is wanted for, and the run rests until you answer. This works on Codex and Claude Code, for a Task that has a copy of its own outside of a sandbox. In a sandbox or in your own folder, the agent has to hand in what it has.
+
 ### Let an agent ask another one
 
 An agent at work on a Task can find that it needs a second opinion, or evidence that it cannot get itself. It then asks Sei to have somebody else look into that, and ends its turn. You see a card that says who asks and how long it waits.

@@ -404,6 +404,7 @@ pub(super) async fn ready(
             told,
             allow: Vec::new(),
             reads: None,
+            repo: None,
         },
         redactor,
         workspace: None,
@@ -437,10 +438,10 @@ async fn decide(shared: &Shared, session: &DelegatedSession) -> Result<Proposed,
     shared.store.settle_proposals(turn, named).await
 }
 
-/// Carry out a Task that a Bot suggested and that was approved: in a sandbox, since nobody
-/// watches it, on what the Bot runs on. Says which run it is, or why there is none.
+/// Carry out a Task that a Bot suggested and that somebody just approved: in a sandbox, since
+/// nobody watches it, on what the Bot runs on. Says which run it is, or why there is none.
 pub(super) async fn start(shared: &Arc<Shared>, task: WorkItemId) -> Value {
-    match try_start(shared, task).await {
+    match try_start(shared, task, true).await {
         Ok(run) => run,
         Err(e) => {
             crate::log!("sei: {task} is approved but did not start: {}", e.message);
@@ -459,7 +460,7 @@ pub(super) async fn start_if_room(shared: &Arc<Shared>, task: WorkItemId) {
     };
     let most = shared.feed.most();
     let done = match shared.store.has_room(task, most, &run).await {
-        Ok(true) => match try_start(shared, task).await {
+        Ok(true) => match try_start(shared, task, false).await {
             Err(e) if e.code != ErrorCode::DaemonShuttingDown => {
                 shared.store.not_begun(task, &e.message).await
             }
@@ -515,7 +516,12 @@ async fn choice(shared: &Shared, id: WorkItemId) -> Result<Choice, SeiError> {
         .ok_or_else(|| invalid("the Bot has no harness to run it on"))
 }
 
-pub(super) async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Value, SeiError> {
+/// `approved`: a person said so just now.
+pub(super) async fn try_start(
+    shared: &Arc<Shared>,
+    id: WorkItemId,
+    approved: bool,
+) -> Result<Value, SeiError> {
     serving(shared)?;
     let choice = choice(shared, id).await?;
     let race = sei_store::RaceStore::race_asked(&shared.store, id).await?;
@@ -524,8 +530,16 @@ pub(super) async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Va
         let race = race::begin(shared, id, race, &asked, &format!("bot/{id}")).await?;
         return Ok(json!(race));
     }
+    let task = shared.store.work_items(Some(id)).await?.pop();
+    let several = task.is_some_and(|task| task.repositories.len() > 1);
+    if several && !approved {
+        return Err(invalid(
+            "it works in several repositories, for which there is no sandbox, so it does not start by \
+             itself; start it with `sei tasks run`",
+        ));
+    }
     let asked = json!({ "work_item_id": id, "harness": choice.provider, "model": choice.model,
-        "effort": choice.effort, "sandbox": true, "background": true });
+        "effort": choice.effort, "sandbox": !several, "background": true });
     // Approved twice, or after a crash in between, it is still the same run.
     let key = Some(format!("bot/{id}"));
     let (result, launch) = tasks::accept_run(shared, &asked, key, true).await?;

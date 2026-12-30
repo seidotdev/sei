@@ -48,11 +48,17 @@ def windows_sandbox():
     except OSError:
         return "ready"
 
+writable = []
 def held(params):
     # What the real one answers about the rights that it was asked for.
+    more = []
     box = {"type": "readOnly", "networkAccess": False}
     if params.get("sandbox") == "workspace-write":
-        box = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False}
+        more = params.get("config", {}).get("sandbox_workspace_write", {}).get("writable_roots", [])
+        box = {"type": "workspaceWrite", "writableRoots": more, "networkAccess": False}
+    if params.get("sandbox") == "workspace-write" and params.get("runtimeWorkspaceRoots") is not None:
+        params["runtimeWorkspaceRoots"] += more
+    writable[:] = [params.get("cwd"), *more]
     said = {"cwd": params.get("cwd"), "runtimeWorkspaceRoots": params.get("runtimeWorkspaceRoots"),
             "approvalPolicy": None if policy == "unsaid" else policy,
             "approvalsReviewer": None if reviewer == "unsaid" else reviewer, "sandbox": box}
@@ -357,6 +363,15 @@ def compact():
     item({"type": "agentMessage", "id": "m2", "text": "after the summary"})
     finish("completed")
 
+def more(prompt):
+    # What it got while it was at work: one file in each, where it may write.
+    for path in [line.split(": ", 1)[1] for line in prompt.splitlines() if line.startswith("- ")]:
+        if path not in writable:
+            return finish("failed")
+        with open(os.path.join(path, "added.txt"), "w") as f:
+            f.write("added\n")
+    finish("completed")
+
 calls, asks = 0, []
 woken = False
 def diary(prompt):
@@ -573,6 +588,10 @@ for line in sys.stdin:
             mode = "edit"
         if prompt.startswith("The user has approved"):
             mode = "ask"
+        if prompt.startswith("You can work in these repositories now"):
+            mode = "more"
+        if prompt.startswith("The user agreed that you get what you asked for"):
+            mode, prompt = "diary", "fake:diary " + state("again")
         wanted = prompt.partition("fake:ask ")[2] or state("ask") or "touch ran.txt"
         if mode == "vanish":
             os._exit(1)
@@ -596,6 +615,8 @@ for line in sys.stdin:
             item = {"type": "agentMessage", "id": "m1", "text": answer}
             send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": item}})
             finish("completed")
+        elif mode == "more":
+            more(prompt)
         elif mode == "env":
             note("env.json", json.dumps(dict(os.environ)))
             edit()

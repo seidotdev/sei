@@ -12,8 +12,8 @@ use sei_types::{
     policy::{AGENT, DiaryReadGrant},
     sanitize::canonical_content_sha256,
     store::{
-        BotChange, BotDraft, BotPlan, BotStore, BotView, Choice, DispatchGrant, Finding, LookInto,
-        Proposal, Proposed, RunReport, StoreCaller, StoreResult,
+        BotChange, BotDraft, BotPlan, BotStore, BotView, Choice, DispatchGrant, Finding, Lane,
+        LookInto, Proposal, Proposed, RunReport, StoreCaller, StoreResult,
     },
 };
 use serde_json::{Value, json};
@@ -366,7 +366,7 @@ fn grant(
     project: &ProjectId,
     days: u32,
     (what, mut policy): (&str, Value),
-    on: Option<&[Choice]>,
+    on: Option<(&[Choice], &[Lane])>,
 ) -> Result<()> {
     estop::refuse_new(tx, None)?;
     let (id, project) = (bot.id.to_string(), project.to_string());
@@ -381,10 +381,10 @@ fn grant(
     let choice = bot.choice.as_ref().ok_or(StoreError::CannotRun(
         "choose what the Bot runs on first; the permission holds for that model only",
     ))?;
-    if let Some(on) = on {
+    if let Some((on, lanes)) = on {
         let own = [choice.clone()];
         let on = if on.is_empty() { &own } else { on };
-        policy["on"] = json!(routes::of(tx, &project, on)?);
+        policy["on"] = json!(routes::of(tx, lanes, &project, on)?);
     }
     let (member, device) = giver(tx, device)?;
     revoke(tx, &id, &project, what, "replaced")?;
@@ -449,6 +449,7 @@ pub(super) fn change(
     key: &str,
     bot: AgentId,
     change: &BotChange,
+    lanes: &[Lane],
 ) -> Result<BotView> {
     let caller = session::caller_key(tx, by)?;
     if key.trim().is_empty() {
@@ -510,7 +511,15 @@ pub(super) fn change(
             }
             let policy = json!({ "max_open": max_open });
             let policy = (START, policy);
-            grant(tx, device, &before, project_id, *days, policy, Some(on))?;
+            grant(
+                tx,
+                device,
+                &before,
+                project_id,
+                *days,
+                policy,
+                Some((on, lanes)),
+            )?;
         }
         BotChange::AllowPluginRetry { project_id, days } => {
             let policy = (RETRY, json!({}));
@@ -531,7 +540,15 @@ pub(super) fn change(
             }
             let policy = json!({ "max_open": max_open, "tries": tries, "budget": budget });
             let policy = (handed::SCOPE, policy);
-            grant(tx, device, &before, project_id, *days, policy, Some(on))?;
+            grant(
+                tx,
+                device,
+                &before,
+                project_id,
+                *days,
+                policy,
+                Some((on, lanes)),
+            )?;
         }
         BotChange::NotOn { project_id, choice } => {
             routes::not_on(tx, &id, &project_id.to_string(), choice)?;
@@ -931,7 +948,8 @@ impl BotStore for StorePool {
             StoreCaller::Device { id, .. } => Some(*id),
             _ => self.writer.acting.map(|acting| acting.device),
         };
-        self.queued(move |tx| change(tx, &caller, device, &key, bot, &to))
+        let lanes = self.accounts_set().lanes;
+        self.queued(move |tx| change(tx, &caller, device, &key, bot, &to, &lanes))
             .await
     }
 

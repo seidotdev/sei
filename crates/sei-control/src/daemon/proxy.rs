@@ -115,6 +115,16 @@ fn class(kind: Kind) -> Option<(Class, &'static str)> {
     }
 }
 
+fn goes_to(c: &Credential) -> Destination {
+    let from = hash(&format!("{:?} {:?} {:?}", c.auth, c.id, c.header));
+    Destination {
+        endpoint: Some(c.url.as_str().trim_end_matches('/').to_owned()),
+        account: Some(format!("{}#{}", c.name, &from[..12])),
+        region: c.region.clone(),
+        retention: c.retention.clone(),
+    }
+}
+
 impl Proxy {
     pub fn new(
         mut credentials: Vec<Credential>,
@@ -241,20 +251,16 @@ impl Proxy {
             // Two that speak differently cannot stand in for each other either.
             url: format!("{:?} {}", c.api(), c.url),
             fallback: c.fallback,
+            to: goes_to(c),
         };
         models.map(lane).collect()
     }
 
     /// Where a model is asked with this credential, and for whom.
     pub fn destination(&self, name: &str) -> Option<Destination> {
-        let c = self.credentials.iter().find(|c| c.name == name)?;
-        let from = hash(&format!("{:?} {:?} {:?}", c.auth, c.id, c.header));
-        Some(Destination {
-            endpoint: Some(c.url.as_str().trim_end_matches('/').to_owned()),
-            account: Some(format!("{name}#{}", &from[..12])),
-            region: c.region.clone(),
-            retention: c.retention.clone(),
-        })
+        (self.credentials.iter())
+            .find(|c| c.name == name)
+            .map(goes_to)
     }
 
     /// Those that could send a request for a model in place of `of`: to the same address, for the

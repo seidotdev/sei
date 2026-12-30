@@ -887,6 +887,17 @@ pub struct ProjectSettings {
     pub goes_on_after_limit: bool,
     /// Whether what is merely done is not worth a notice. What waits for an answer always is.
     pub quiet: bool,
+    /// What other repositories on this machine belong to it, beside the folder of the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<Repository>,
+}
+
+/// One of the repositories that a project has here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repository {
+    /// What Tasks call it.
+    pub name: String,
+    pub path: String,
 }
 
 /// A turn delegated to a fresh Session under the project's coordinator.
@@ -1796,6 +1807,19 @@ pub trait PushStore {
     async fn push_forget(&self, id: &str) -> StoreResult<()>;
 }
 
+/// More repositories for work that is under way.
+pub trait ReachStore {
+    /// What the work of this turn has. Refused if it can get nothing beside that.
+    async fn reach(&self, turn: PhysicalSessionId) -> StoreResult<Reach>;
+    /// Note the copy `new` of a repository of the project. `own` is what the work has, if that is
+    /// not kept yet. The run goes on with it after this turn.
+    async fn add_copy(&self, turn: PhysicalSessionId, own: Value, new: Value) -> StoreResult<()>;
+    /// Whether the user said in this run that exactly this may be added.
+    async fn repository_agreed(&self, turn: PhysicalSessionId, sha256: &str) -> StoreResult<bool>;
+    /// Ask them once this turn has ended.
+    async fn ask_repository(&self, turn: PhysicalSessionId, asked: Asked) -> StoreResult<()>;
+}
+
 /// Workspaces and the checkouts they use.
 pub trait WorkspaceStore {
     /// The workspace an earlier call with this key created, if any. Different parameters
@@ -2170,6 +2194,10 @@ pub struct How {
     /// It gets what these handed in, if there is something by then.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refers: Vec<crate::id::WorkItemId>,
+    /// The repositories of the project that it works in, by their names. Without any, the folder of
+    /// the project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
 }
 
 impl How {
@@ -2663,6 +2691,18 @@ pub const QUESTION: &str = "question";
 /// What takes the place of the tool in [`Asked`] when a person is asked whether to go on after a
 /// usage limit.
 pub const AFTER_LIMIT: &str = "after_limit";
+/// The tool with which work asks for one more repository, and the `tool` of an [`Asked`] for one
+/// that the project does not have.
+pub const ADD_REPOSITORY: &str = "sei_add_repository";
+
+/// What work that asks for one more repository has so far.
+#[derive(Clone, Debug)]
+pub struct Reach {
+    pub project_id: crate::id::ProjectId,
+    pub workspace: WorkspaceView,
+    /// All that the project has, first its own folder.
+    pub known: Vec<Repository>,
+}
 
 /// One request of a harness that nobody could answer while its turn ran.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2992,6 +3032,8 @@ pub struct Lane {
     pub url: String,
     /// Only while the harness's own login is at its limit.
     pub fallback: bool,
+    /// Where it sends, and for whom.
+    pub to: Destination,
 }
 
 /// What pays for a turn: a credential, or `None` for the harness's own login.
@@ -3283,6 +3325,8 @@ pub struct WorkItemView {
     pub worker: Option<Named>,
     /// It works without seeing what others found who are asked the same.
     pub apart: bool,
+    /// Where it works, if somebody said so.
+    pub repositories: Vec<Repository>,
     pub needs: Vec<Need>,
     /// What goes on from it.
     pub led_to: Vec<LedTo>,
@@ -3340,6 +3384,8 @@ pub struct Deliverable {
     pub project: (crate::id::ProjectId, String),
     /// Where the work was done.
     pub checkout: String,
+    /// The copy of each repository that is there, if they are others than that of the project.
+    pub repositories: Option<Value>,
     pub snapshot: crate::id::CheckpointId,
     /// The check that the Task has now. Without one, the user looked at it and accepted it.
     pub check: Option<String>,
@@ -3390,7 +3436,10 @@ pub struct Passed {
 pub struct DeliveryIntent {
     pub operation_id: String,
     pub task_id: crate::id::WorkItemId,
+    /// In another repository than the project's own, its name comes first, as in `web:main`.
     pub line: String,
+    /// The path of that one.
+    pub repository: Option<String>,
     pub old: Option<String>,
     /// `None` if it came to no such commit.
     pub new: Option<String>,
@@ -3411,6 +3460,8 @@ pub struct DeliveryView {
     pub operation_id: String,
     pub task_id: String,
     pub line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// `sending`, `sent`, `failed`, `unknown`, or `dropped` once the user has seen that.
     pub state: String,
     pub old: Option<String>,
@@ -3437,11 +3488,8 @@ pub trait DeliveryStore {
     async fn deliveries_left(&self) -> StoreResult<Vec<(crate::id::ProjectId, DeliveryView)>>;
     /// The user has looked at a card about one. What nobody knew counts as over with that.
     async fn delivery_seen(&self, card: &str, version: &str) -> StoreResult<()>;
-    /// The project's own folder, if Sessions worked there.
-    async fn checkout_at(
-        &self,
-        project: crate::id::ProjectId,
-    ) -> StoreResult<Option<crate::id::CheckoutId>>;
+    /// The user's own folder at this path, if Sessions worked there.
+    async fn checkout_at(&self, root: &str) -> StoreResult<Option<crate::id::CheckoutId>>;
 }
 
 /// The same Task given to several, from the same start and by the same check.
@@ -3763,8 +3811,12 @@ pub trait TaskStore {
     /// The commit that the next run of a Task that is no ordinary work begins at: `head`, unless
     /// that was settled before.
     async fn begins_at(&self, task: crate::id::WorkItemId, head: &str) -> StoreResult<String>;
-    /// What the Task of this Session is for, if it is no ordinary work, and at which commit.
-    async fn way(&self, session: AgentId) -> StoreResult<Option<(Way, Option<String>)>>;
+    /// What the Task of this Session is for, if it is no ordinary work, at which commit, and of
+    /// which repository if it names one.
+    async fn way(
+        &self,
+        session: AgentId,
+    ) -> StoreResult<Option<(Way, Option<String>, Option<String>)>>;
     /// Have others do something for the Task that this turn works on. The run goes on once that is
     /// over.
     async fn delegate(

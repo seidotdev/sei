@@ -502,3 +502,193 @@ fn something_new_goes_on_in_the_session_of_what_is_done_or_in_a_new_one_with_wha
         logs()
     );
 }
+
+/// Another repository of the user's, with one commit on `main`.
+fn repository(home: &Path, name: &str) -> PathBuf {
+    let at = home.join(name);
+    fs::create_dir(&at).unwrap();
+    sh(
+        &at,
+        "git init -qb main; git config user.name N; git config user.email n@e
+        echo 1 >page; git add .; git commit -qm page",
+    );
+    at
+}
+
+#[test]
+fn a_task_works_in_the_repositories_that_it_names_and_each_is_delivered_by_itself() {
+    let (_dir, w, demo, _up) = works();
+    let home = &w.home;
+    let web = repository(home, "web");
+    let set = |args: &[&str]| {
+        let all = [&["project", "settings", &w.project], args].concat();
+        let out = sei(home, "hang", &all);
+        (out.status.success(), text(&out.stderr))
+    };
+    let (fine, said) = set(&["--add-repo", home.join("space").to_str().unwrap()]);
+    assert!(!fine && said.contains("Git repository"), "{said}");
+    let (fine, said) = set(&["--add-repo", web.to_str().unwrap()]);
+    assert!(fine, "{said}");
+    let new = |repos: &[&str], script: &str, check: &str, title: &str| {
+        let objective = format!("fake:web {}", json!([{ "sh": script }]));
+        let mut args = vec!["--objective", &objective, "--verify", check];
+        for repo in repos {
+            args.extend(["--repo", repo]);
+        }
+        args.push(title);
+        create(home, &w.project, &args)
+    };
+    let project = &w.project;
+    let args = ["create", "--project", project, "--repo", "docs", "No"];
+    let (code, _, said) = tasks(home, &args);
+    assert!(code != 0 && said.contains("it has demo, web"), "{said}");
+
+    let both = new(
+        &["demo", "web"],
+        "echo 2 >demo/demo/low; echo 2 >web/web/page",
+        "test $(cat demo/demo/low) = $(cat web/web/page)",
+        "Both",
+    );
+    let (code, _, said) = run(home, &both, &[]);
+    assert_eq!(code, 0, "{said}");
+    answer(home, &["tasks", "complete", &both]);
+    let clean = "git status --porcelain; git log --oneline | wc -l; git branch --show-current";
+    let before = [sh(&demo, clean), sh(&web, clean)];
+    let (code, _, said) = tasks(home, &["deliver", &both]);
+    assert!(code != 0 && said.contains("demo, web"), "{said}");
+    for (name, line, file) in [("web", "web:main", "page"), ("demo", "main", "low")] {
+        let args = ["tasks", "deliver", &both, "--repo", name, "--json"];
+        let done = answer(home, &args);
+        let went = (&done["state"], &done["line"], &done["files"][0]["path"]);
+        assert_eq!(went, (&json!("sent"), &json!(line), &json!(file)), "{done}");
+    }
+    assert_eq!([sh(&demo, clean), sh(&web, clean)], before);
+
+    // One that is only about the other works there, and does not know of the project's own folder.
+    let one = new(
+        &["web"],
+        "echo 3 >page; test ! -e low",
+        "test $(cat page) = 3",
+        "Only the page",
+    );
+    let (code, _, said) = run(home, &one, &[]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(sh(&web, "cat page"), "1");
+    answer(home, &["tasks", "complete", &one]);
+    let (code, _, said) = tasks(home, &["deliver", &one]);
+    assert!(code == 1 && said.contains("same places"), "{said}");
+
+    let apply = ["project", "apply", project, "--repo", "web", "--json"];
+    let there = answer(home, &apply);
+    let commit = there["commit"].as_str().unwrap();
+    answer(home, &[&apply[..], &["--commit", commit]].concat());
+    assert_eq!(sh(&web, "cat page"), "2");
+    assert_eq!(sh(&demo, "cat low"), "1");
+
+    // What several share in the check cannot be checked for one of them.
+    let more = new(
+        &["demo", "web"],
+        "echo 4 >demo/demo/more; echo 4 >web/web/more",
+        "test $(cat demo/demo/more) = $(cat web/web/more)",
+        "More of both",
+    );
+    let (code, _, said) = run(home, &more, &[]);
+    assert_eq!(code, 0, "{said}");
+    answer(home, &["tasks", "complete", &more]);
+    let (code, _, said) = tasks(home, &["deliver", &more, "--repo", "demo"]);
+    assert!(code == 1 && said.contains("other repositories"), "{said}");
+
+    let (fine, said) = set(&["--drop-repo", "web"]);
+    assert!(fine, "{said}");
+    let args = ["create", "--project", project, "--repo", "web", "No"];
+    assert_ne!(tasks(home, &args).0, 0);
+}
+
+#[test]
+fn a_task_under_way_gets_another_repository_and_asks_for_one_that_is_not_the_projects() {
+    let (_dir, w, demo, _up) = works();
+    let home = &w.home;
+    let (web, docs) = (repository(home, "web"), repository(home, "docs"));
+    let add = ["project", "settings", &w.project, "--add-repo"];
+    answer(home, &[&add[..], &[web.to_str().unwrap()]].concat());
+    let asks = |what: Value, title: &str| {
+        let objective = format!("fake:diary sei_add_repository {what}");
+        create(home, &w.project, &["--objective", &objective, title])
+    };
+    let place = answer(
+        home,
+        &["workspace", "new", &w.project, "--checkout", "worktree"],
+    );
+    let place = place["workspace"]["workspace_id"].as_str().unwrap();
+
+    let known = asks(json!({ "repository": "web" }), "The page too");
+    let (code, _, said) = run(home, &known, &["--workspace", place]);
+    assert_eq!(code, 0, "{said}");
+    answer(home, &["tasks", "complete", &known]);
+    let done = answer(
+        home,
+        &["tasks", "deliver", &known, "--repo", "web", "--json"],
+    );
+    assert_eq!(done["files"][0]["path"], "added.txt", "{done}");
+    assert!(!web.join("added.txt").exists());
+
+    // In the user's own folder nothing is put beside it.
+    let here = asks(json!({ "repository": "web" }), "Here");
+    let (code, _, said) = run(home, &here, &[]);
+    assert_eq!(code, 0, "{said}");
+    let told = fs::read_to_string(home.join("turns.log.diary")).unwrap();
+    assert!(told.contains("a copy that Sei made"), "{told}");
+
+    // Any other is the user's to add, and the run rests until they said so.
+    let place = answer(
+        home,
+        &["workspace", "new", &w.project, "--checkout", "worktree"],
+    );
+    let place = place["workspace"]["workspace_id"].as_str().unwrap();
+    let what = json!({ "repository": docs, "why": "They name the old limit" });
+    fs::write(
+        home.join("turns.log.again"),
+        format!("sei_add_repository {what}"),
+    )
+    .unwrap();
+    let outside = asks(what, "The docs too");
+    let (code, _, said) = run(home, &outside, &["--workspace", place, "--no-wait"]);
+    assert_eq!(code, 0, "{said}");
+    let start = std::time::Instant::now();
+    let card = loop {
+        let cards = answer(home, &["feed", "list", "--json"]);
+        let cards = cards.as_array().or(cards["cards"].as_array()).unwrap();
+        let mut cards = cards.iter();
+        if let Some(card) = cards.find(|card| card.to_string().contains("old limit")) {
+            break card.clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let known = || {
+        let out = sei(home, "hang", &["project", "settings", &w.project]);
+        text(&out.stdout)
+    };
+    assert!(!known().contains("docs"));
+    let (id, version) = (&card["card_id"], &card["version"]);
+    let (id, version) = (id.as_str().unwrap(), version.as_str().unwrap());
+    answer(home, &["feed", "respond", id, "approve", "--seen", version]);
+    loop {
+        let (_, all, _) = tasks(home, &["board", "--json"]);
+        let mut all = all.as_array().unwrap().iter();
+        let now = all.find(|one| one["id"] == *outside).unwrap();
+        if now["runs"][0]["outcome"] == "completed" {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(90), "{now}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(known().contains("docs"));
+    answer(home, &["tasks", "complete", &outside]);
+    let args = ["tasks", "deliver", &outside, "--repo", "docs", "--json"];
+    let done = answer(home, &args);
+    assert_eq!(done["files"][0]["path"], "added.txt", "{done}");
+    let left = "git status --porcelain; git log --oneline | wc -l";
+    assert_eq!(sh(&docs, left), "1");
+    assert_eq!(sh(&demo, "ls"), "high\nlow");
+}

@@ -93,7 +93,8 @@ pub(super) async fn begin(
         list => serde_json::from_value(list.clone()).map_err(|_| invalid("include lists files"))?,
     };
     let (_, redactor) = approved_env(shared, project, params).await?;
-    let root = PathBuf::from(shared.store.project(project).await?.root_path);
+    let own = shared.store.project(project).await?.root_path;
+    let root = PathBuf::from(&own);
     let from = params["from"].as_str().unwrap_or("HEAD").to_owned();
     // Said again after a lost answer, it is still the same start.
     let name = Sha256::digest(key.as_bytes());
@@ -133,7 +134,7 @@ pub(super) async fn begin(
         Some(command) => {
             // Frozen in a checkout of the start itself, not in the user's folder as it is now.
             let trial = (shared.workspaces)
-                .trial(project, sandbox, commit.clone())
+                .trial(project, own.clone(), sandbox, commit.clone())
                 .await?;
             let (command, root) = (command.to_owned(), trial.root.clone());
             let frozen = disk(move || freeze(&command, TIME_LIMIT, &root)).await;
@@ -322,7 +323,12 @@ async fn judge(
     let project = race.project_id.ok_or_else(|| invalid("no such Task"))?;
     let (_, redactor) = approved_env(shared, project, &Value::Null).await?;
     let trial = (shared.workspaces)
-        .trial(project, race.sandbox, commit.to_owned())
+        .trial(
+            project,
+            race.root_path.clone(),
+            race.sandbox,
+            commit.to_owned(),
+        )
         .await?;
     let done = async {
         let (root, project, start, pins) = (
@@ -397,7 +403,7 @@ async fn candidate(
     let check = check.ok_or_else(|| invalid("this race has no check"))?;
     let project = race.project_id.ok_or_else(|| invalid("no such Task"))?;
     let (commit, _) = shared.checkpoints.commit_of(snapshot).await?;
-    let dir = kept(&shared.path, project);
+    let dir = kept(&shared.path, (project, &race.root_path), &race.root_path);
     let (at, root, title, start) = (
         PathBuf::from(checkout),
         PathBuf::from(&race.root_path),

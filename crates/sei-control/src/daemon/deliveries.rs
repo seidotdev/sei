@@ -11,6 +11,7 @@ use sei_types::{
     store::{Deliverable, DeliveryIntent, DeliveryView, EffectFact, Passed},
 };
 use sei_worker::{
+    checkout::Member,
     checkpoint::Change,
     delivery::{self, Lines, Together},
     verify::{Status, Verification, freeze, here},
@@ -45,10 +46,32 @@ async fn git<T: Send + 'static>(
     })
 }
 
-/// A Task's finished work, as a commit that stays.
+/// Which of the repositories that a Task worked in is meant.
+enum Which<'a> {
+    /// The only one.
+    Only,
+    Named(&'a str),
+    At(&'a str),
+}
+
+/// A branch of another repository than the project's own is written `<its name>:<branch>`. No
+/// branch has a colon.
+fn split(line: &str) -> (Option<&str>, &str) {
+    match line.split_once(':') {
+        Some((name, branch)) => (Some(name), branch),
+        None => (None, line),
+    }
+}
+
+/// A Task's finished work in one repository, as a commit that stays.
 struct Work {
     lines: Arc<Lines>,
     of: Deliverable,
+    /// The repository, and what it is called if it is not the project's own.
+    repo: String,
+    name: Option<String>,
+    /// Its files are all that the check of the Task looks at.
+    whole: bool,
     commit: String,
     /// `<task>/<snapshot>`.
     key: String,
@@ -57,20 +80,62 @@ struct Work {
 }
 
 impl Work {
-    async fn of(shared: &Shared, task: WorkItemId) -> Result<Self, SeiError> {
+    async fn of(shared: &Shared, task: WorkItemId, which: Which<'_>) -> Result<Self, SeiError> {
         let of = shared.store.deliverable(task).await?;
-        Self::kept(shared, task, of).await
+        Self::kept(shared, task, of, which).await
     }
 
-    async fn kept(shared: &Shared, task: WorkItemId, of: Deliverable) -> Result<Self, SeiError> {
-        let (snapshot, _) = shared.checkpoints.commit_of(of.snapshot).await?;
+    async fn kept(
+        shared: &Shared,
+        task: WorkItemId,
+        of: Deliverable,
+        which: Which<'_>,
+    ) -> Result<Self, SeiError> {
+        let copies: Vec<Member> = match &of.repositories {
+            Some(all) => serde_json::from_value(all.clone()).map_err(internal)?,
+            None => vec![Member {
+                name: String::new(),
+                repo_path: of.project.1.clone(),
+                worktree_path: of.checkout.clone(),
+                branch: String::new(),
+            }],
+        };
+        let own = |one: &Member| one.repo_path == of.project.1;
+        let names = || {
+            let names: Vec<_> = copies.iter().map(|one| one.name.as_str()).collect();
+            names.join(", ")
+        };
+        let found = match which {
+            Which::Only if copies.len() > 1 => {
+                return Err(invalid(format!(
+                    "this Task worked in several repositories, and each is delivered by itself; name \
+                     one with `--repo`: {}",
+                    names()
+                )));
+            }
+            Which::Only => copies.first(),
+            Which::At(path) => copies.iter().find(|one| one.repo_path == path),
+            Which::Named(name) => copies.iter().find(|one| {
+                one.name == name || (of.repositories.is_none() && called(&one.repo_path) == name)
+            }),
+        };
+        let one = found.ok_or_else(|| match which {
+            Which::Named(name) => invalid(format!("this Task did not work in {name}")),
+            _ => invalid("that Task did not work in this repository"),
+        })?;
+        let (repo, checkout) = (one.repo_path.clone(), one.worktree_path.clone());
+        let name = (!own(one)).then(|| one.name.clone());
+        let at = PathBuf::from(&checkout);
+        let snapshot = (shared.checkpoints)
+            .commit_at(of.snapshot, at.clone())
+            .await?;
         let key = format!("{task}/{}", of.snapshot);
-        let dir = kept(&shared.path, of.project.0);
-        let (at, project) = (PathBuf::from(&of.checkout), PathBuf::from(&of.project.1));
-        let (name, title) = (key.clone(), of.title.clone());
+        let dir = kept(&shared.path, (of.project.0, &of.project.1), &repo);
+        let (project, whole) = (PathBuf::from(&repo), checkout == of.checkout);
+        let (as_key, title) = (key.clone(), of.title.clone());
         let (lines, commit, tree) = git(move || {
             let lines = Lines::open(dir)?;
-            let commit = lines.keep(&at, &project, (&name, &snapshot), &title)?;
+            let commit = lines.keep(&at, &project, (&as_key, &snapshot), &title)?;
             let tree = lines.tree(&commit)?;
             Ok((Arc::new(lines), commit, tree))
         })
@@ -78,6 +143,9 @@ impl Work {
         Ok(Self {
             lines,
             of,
+            repo,
+            name,
+            whole,
             commit,
             key,
             tree,
@@ -85,7 +153,7 @@ impl Work {
     }
 
     fn project(&self) -> PathBuf {
-        self.of.project.1.clone().into()
+        self.repo.clone().into()
     }
 
     /// Whatever a sandbox was made for holds for the code that comes out of it as well.
@@ -94,15 +162,22 @@ impl Work {
     }
 }
 
-/// What another Task may start from although it is not delivered yet. Returns the commit, and
-/// whether it may only be used in a sandbox.
+/// The last part of a path, which a repository goes by.
+fn called(path: &str) -> String {
+    let name = Path::new(path).file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// What another Task may start from in the repository at `repo` although it is not delivered yet.
+/// Returns the commit, and whether it may only be used in a sandbox.
 pub(super) async fn early(
     shared: &Shared,
     upstream: WorkItemId,
     project: ProjectId,
+    repo: &str,
 ) -> Result<(String, bool), SeiError> {
     let _used = LINES.read().await;
-    let work = Work::of(shared, upstream).await?;
+    let work = Work::of(shared, upstream, Which::At(repo)).await?;
     if work.of.project.0 != project {
         return Err(invalid("that Task is of another project"));
     }
@@ -111,14 +186,16 @@ pub(super) async fn early(
     Ok((commit, work.sandboxed()))
 }
 
-/// The commit of what the files of a Task were at the end of a turn, finished or not.
+/// The commit of what the files of a Task in the repository at `repo` were at the end of a turn,
+/// finished or not.
 pub(super) async fn as_left(
     shared: &Shared,
     task: WorkItemId,
     of: Deliverable,
+    repo: &str,
 ) -> Result<String, SeiError> {
     let _used = LINES.read().await;
-    let work = Work::kept(shared, task, of).await?;
+    let work = Work::kept(shared, task, of, Which::At(repo)).await?;
     let (lines, at, key) = (work.lines.clone(), work.project(), work.key.clone());
     git(move || lines.show_work(&at, &key)).await
 }
@@ -181,16 +258,31 @@ async fn deliver_as(
     let digest = Sha256::digest(key.as_bytes());
     let digest: String = digest[..13].iter().map(|b| format!("{b:02x}")).collect();
     let operation = format!("dlv_{digest}");
+    let (named, asked) = match params["to"].as_str().map(split) {
+        Some((named, branch)) => (named, Some(branch.to_owned())),
+        None => (None, None),
+    };
+    let which = match (params["repository"].as_str(), named) {
+        (Some(one), Some(other)) if one != other => {
+            return Err(invalid("name the repository once"));
+        }
+        (Some(name), _) | (None, Some(name)) => Which::Named(name),
+        (None, None) => Which::Only,
+    };
     let work = {
         let _used = LINES.read().await;
-        Work::of(shared, task).await?
+        Work::of(shared, task, which).await?
     };
-    let (project, asked) = (work.project(), params["to"].as_str().map(str::to_owned));
-    let line = match asked {
-        Some(line) => line,
+    let project = work.project();
+    let branch = match asked.filter(|branch| !branch.is_empty()) {
+        Some(branch) => branch,
         None => git(move || delivery::branch(&project))
             .await?
             .ok_or_else(|| invalid("the project's folder is on no branch; name one with `--to`"))?,
+    };
+    let line = match &work.name {
+        Some(name) => format!("{name}:{branch}"),
+        None => branch,
     };
     if let Some(before) = shared.store.delivery(&operation).await? {
         return match before.task_id == task.to_string() && before.line == line {
@@ -222,8 +314,9 @@ async fn round(
         io::Result::Ok((lines.at(line)?, lines.base(project, line)?))
     };
     let (lines, project) = (work.lines.clone(), work.project());
+    let branch = split(line).1;
     let (to, commit, title, of) = (
-        line.to_owned(),
+        branch.to_owned(),
         work.commit.clone(),
         work.of.title.clone(),
         task.to_string(),
@@ -254,6 +347,7 @@ async fn round(
         operation_id: operation.to_owned(),
         task_id: task,
         line: line.to_owned(),
+        repository: work.name.is_some().then(|| work.repo.clone()),
         old: old.clone(),
         new: None,
         snapshot: work.of.snapshot,
@@ -327,6 +421,13 @@ async fn round(
             );
             return failed(shared, &intent, &why, None).await.map(Some);
         };
+        if !work.whole {
+            let why = format!(
+                "{first} its check needs the other repositories of this Task as well, so it cannot \
+                 run again for this one; have the Task run again from what is there now"
+            );
+            return failed(shared, &intent, &why, None).await.map(Some);
+        }
         let checked = check(shared, work, task, new.clone(), command).await?;
         if checked.status == Status::Cancelled {
             return Err(estop::ended(shared));
@@ -346,7 +447,7 @@ async fn round(
         Ok(agreed) => agreed,
         Err(why) => return failed(shared, &intent, &why, None).await.map(Some),
     };
-    let (lines, project, to) = (work.lines.clone(), work.project(), line.to_owned());
+    let (lines, project, to) = (work.lines.clone(), work.project(), branch.to_owned());
     let used = LINES.read().await;
     if git(move || place(&lines, &project, &to)).await? != (old.clone(), base.clone()) {
         return Ok(None);
@@ -354,7 +455,7 @@ async fn round(
     drop(used);
     store.begin_delivery(&intent).await?;
     drop(agreed);
-    let (lines, to, at) = (work.lines.clone(), line.to_owned(), new.clone());
+    let (lines, to, at) = (work.lines.clone(), branch.to_owned(), new.clone());
     let fact = git(move || {
         let moved = lines.advance(&to, old.as_deref(), &at);
         Ok(match moved {
@@ -368,7 +469,7 @@ async fn round(
     .await?;
     let view = shared.store.delivery_is(operation, fact).await?;
     guards::observed(shared, id, Act::Deliver, operation, &what, &view.state).await;
-    let (lines, project, to) = (work.lines.clone(), work.project(), line.to_owned());
+    let (lines, project, to) = (work.lines.clone(), work.project(), branch.to_owned());
     // It is delivered already; to see it is another matter.
     let _ = git(move || lines.show_line(&project, &to)).await;
     let mut told = told(&view, None, files);
@@ -409,7 +510,12 @@ async fn check(
     let lent = git(move || lines.lend(&project, &at)).await?;
     let trial = shared
         .workspaces
-        .trial(work.of.project.0, work.sandboxed(), commit)
+        .trial(
+            work.of.project.0,
+            work.repo.clone(),
+            work.sandboxed(),
+            commit,
+        )
         .await;
     let trial = match trial {
         Ok(trial) => trial,
@@ -445,12 +551,26 @@ fn seen(lines: &Lines, line: &str, old: Option<&str>, new: &str) -> EffectFact {
     }
 }
 
+/// Where the line of a delivery is.
+async fn lines_of(
+    shared: &Shared,
+    project: ProjectId,
+    of: &DeliveryView,
+) -> Result<PathBuf, SeiError> {
+    let root = shared.store.project(project).await?.root_path;
+    let repo = of.repository.as_deref().unwrap_or(&root);
+    Ok(kept(&shared.path, (project, &root), repo))
+}
+
 /// Before anything new is delivered: settle what an earlier daemon left. Nothing is moved.
 pub(super) async fn recover(shared: &Shared) -> Result<(), SeiError> {
     for (project, left) in shared.store.deliveries_left().await? {
-        let dir = kept(&shared.path, project);
+        let dir = lines_of(shared, project, &left).await?;
         let (line, old, new) = (left.line, left.old, left.commit.unwrap_or_default());
-        let fact = git(move || Ok(seen(&Lines::open(dir)?, &line, old.as_deref(), &new)));
+        let fact = git(move || {
+            let lines = Lines::open(dir)?;
+            Ok(seen(&lines, split(&line).1, old.as_deref(), &new))
+        });
         let fact = fact
             .await
             .unwrap_or_else(|e| EffectFact::Unknown(e.message));
@@ -471,17 +591,34 @@ pub(super) async fn over(shared: &Shared, id: &str, version: &str) -> Result<(),
     let of_task = shared.store.work_items(Some(task)).await?;
     let project = of_task.first().and_then(|task| task.project_id);
     let project = project.ok_or_else(|| invalid("no such Task"))?;
-    let dir = kept(&shared.path, project);
-    git(move || Lines::open(dir)?.unlock(&of.line)).await
+    let dir = lines_of(shared, project, &of).await?;
+    git(move || Lines::open(dir)?.unlock(split(&of.line).1)).await
 }
 
 /// Without a commit, what is on the line and not on the user's branch. With the one that they
 /// looked at, bring their branch there.
 pub(super) async fn apply(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let id = project_id(params)?;
-    let root = PathBuf::from(shared.store.project(id).await?.root_path);
-    let (dir, at) = (kept(&shared.path, id), root.clone());
-    let asked = params["line"].as_str().map(str::to_owned);
+    let own = shared.store.project(id).await?.root_path;
+    let (named, asked) = match params["line"].as_str().map(split) {
+        Some((named, branch)) => (named, Some(branch.to_owned())),
+        None => (None, None),
+    };
+    let named = params["repository"].as_str().or(named);
+    let others = shared.store.project_settings(id).await?.repositories;
+    let repo = match named {
+        Some(name) => {
+            let other = others.into_iter().find(|one| one.name == name);
+            let other = other.map(|one| one.path);
+            other
+                .or_else(|| (called(&own) == name).then(|| own.clone()))
+                .ok_or_else(|| invalid(format!("the project has no repository {name}")))?
+        }
+        None => own.clone(),
+    };
+    let prefix = named.filter(|_| repo != own).map(str::to_owned);
+    let root = PathBuf::from(&repo);
+    let (dir, at) = (kept(&shared.path, (id, &own), &repo), root.clone());
     let line = git(move || {
         let line = match asked {
             Some(line) => line,
@@ -493,7 +630,7 @@ pub(super) async fn apply(shared: &Shared, params: &Value) -> Result<Value, SeiE
     .await?;
     if let Some(commit) = params["commit"].as_str().map(str::to_owned) {
         // No Session may be at work in that folder, nor begin to.
-        let _only = match shared.store.checkout_at(id).await? {
+        let _only = match shared.store.checkout_at(&repo).await? {
             Some(checkout) => Some(shared.checkpoints.only(checkout)?),
             None => None,
         };
@@ -503,6 +640,9 @@ pub(super) async fn apply(shared: &Shared, params: &Value) -> Result<Value, SeiE
     let to = line.clone();
     let waiting = git(move || delivery::waiting(&root, &to)).await?;
     let mut told = json!(waiting);
-    told["line"] = json!(line);
+    told["line"] = match prefix {
+        Some(name) => json!(format!("{name}:{line}")),
+        None => json!(line),
+    };
     Ok(told)
 }

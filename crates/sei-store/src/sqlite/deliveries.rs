@@ -28,6 +28,7 @@ fn view(r: &Row<'_>) -> rusqlite::Result<DeliveryView> {
         operation_id: r.get(0)?,
         task_id: r.get(1)?,
         line: key.split_once('/').map_or("", |(_, line)| line).into(),
+        repository: text("repository"),
         state: r.get(3)?,
         old: text("old"),
         commit: text("new"),
@@ -138,15 +139,15 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
             "this Task has no check, and nobody looked at what it did, so nothing shows that it is good",
         ));
     }
-    let left: Option<(String, String)> = db
+    let left: Option<(String, String, Option<String>)> = db
         .query_row(
-            "SELECT c.id,o.root_path FROM checkpoints c JOIN workspaces k ON k.id=c.workspace_id JOIN checkouts o ON o.id=k.checkout_id
+            "SELECT c.id,o.root_path,o.repos_json FROM checkpoints c JOIN workspaces k ON k.id=c.workspace_id JOIN checkouts o ON o.id=k.checkout_id
              WHERE c.workspace_id=? AND c.turn_id=? AND c.kind='turn_end' AND c.status='ready' ORDER BY c.ordinal DESC LIMIT 1",
             (&workspace, &turn),
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((snapshot, checkout)) = left else {
+    let Some((snapshot, checkout, repositories)) = left else {
         return Err(StoreError::CannotRun(
             "there is no snapshot of what the last run of this Task left",
         ));
@@ -165,6 +166,7 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
         title,
         project: (project.parse().map_err(|_| id())?, root),
         checkout,
+        repositories: (repositories.map(|all| serde_json::from_str(&all))).transpose()?,
         snapshot: snapshot.parse().map_err(|_| id())?,
         checked,
         check,
@@ -210,6 +212,9 @@ fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str
         ));
     }
     let mut payload = json!({ "old": new.old, "new": new.new, "snapshot": new.snapshot });
+    if let Some(path) = &new.repository {
+        payload["repository"] = json!(path);
+    }
     // Where nobody kept it, it may have been here.
     let elsewhere = (new.passed.as_ref()).filter(|passed| passed.environment.is_some());
     if state == "failed" && !new.unchecked {
@@ -352,16 +357,19 @@ impl DeliveryStore for StorePool {
         .await
     }
 
-    async fn checkout_at(&self, project: ProjectId) -> StoreResult<Option<CheckoutId>> {
+    async fn checkout_at(&self, root: &str) -> StoreResult<Option<CheckoutId>> {
+        let root = root.to_owned();
         self.reading(move |db| {
             let id: Option<String> = db
                 .query_row(
-                    "SELECT c.id FROM checkouts c JOIN project_hosts h ON h.root_path=c.root_path WHERE h.project_id=?",
-                    [project.to_string()],
+                    "SELECT id FROM checkouts WHERE root_path=? AND is_sei_managed=0 LIMIT 1",
+                    [root],
                     |r| r.get(0),
                 )
                 .optional()?;
-            id.map(|id| id.parse()).transpose().map_err(|_| StoreError::Reconcile)
+            id.map(|id| id.parse())
+                .transpose()
+                .map_err(|_| StoreError::Reconcile)
         })
         .await
     }

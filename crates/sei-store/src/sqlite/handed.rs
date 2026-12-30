@@ -127,6 +127,12 @@ fn delegate(
     {
         return Err(StoreError::CannotRun(why));
     }
+    let repositories = ways::at_hand(tx, &task)?;
+    if repositories.len() > 1 {
+        return refuse(
+            "you work in several repositories, and others can only be given a copy of one",
+        );
+    }
     if let (Some(goal), None) = (&goal, &known) {
         // It would wait for something that nobody can approve.
         graph::has_place(tx, goal, false)?;
@@ -164,6 +170,7 @@ fn delegate(
                 choice: choice.clone(),
                 bot: None,
             }),
+            repositories,
             ..How::default()
         },
         goes_on: None,
@@ -576,18 +583,19 @@ fn starts_from(db: &Connection, task: &str) -> Result<Option<StartsFrom>> {
         String,
         String,
         String,
+        Option<String>,
     );
     let row: Option<Row> = db
         .query_row(
-            "SELECT d.by_work,d.files,o.root_path,h.root_path,w.project_id,w.title FROM delegations d JOIN work_items w ON w.id=d.by_work
+            "SELECT d.by_work,d.files,o.root_path,h.root_path,w.project_id,w.title,o.repos_json FROM delegations d JOIN work_items w ON w.id=d.by_work
              JOIN project_hosts h ON h.project_id=w.project_id
              LEFT JOIN checkpoints c ON c.id=d.files LEFT JOIN workspaces k ON k.id=c.workspace_id LEFT JOIN checkouts o ON o.id=k.checkout_id
              WHERE d.work_item_id=?",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?;
-    let Some((by, files, checkout, root, project, title)) = row else {
+    let Some((by, files, checkout, root, project, title, repositories)) = row else {
         return Ok(None);
     };
     if let (Some(Way::Reads), Some(base)) = (ways::of(db, &by)?.0, ways::base(db, &by)?) {
@@ -605,6 +613,7 @@ fn starts_from(db: &Connection, task: &str) -> Result<Option<StartsFrom>> {
             title,
             project: (project.parse().map_err(|_| StoreError::Reconcile)?, root),
             checkout,
+            repositories: (repositories.map(|all| serde_json::from_str(&all))).transpose()?,
             snapshot: files.parse().map_err(|_| StoreError::Reconcile)?,
             check: None,
             checked: false,

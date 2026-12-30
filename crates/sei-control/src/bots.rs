@@ -628,6 +628,7 @@ async fn board(
             ("found_so_far", json!(found)),
             ("asks_the_user", json!(asks.collect::<Vec<_>>())),
             ("delivered", json!(went.collect::<Vec<_>>())),
+            ("repositories", json!(repositories(&task.repositories))),
         ] {
             if !value.is_null() && value != json!([]) {
                 shown[name] = value;
@@ -635,9 +636,23 @@ async fn board(
         }
         shown
     });
+    let mut shown = Vec::new();
+    for (p, state) in projects {
+        let mut one = json!({ "id": p.project_id, "name": state.name, "source": p.canonical_key,
+            "paused": state.paused_at.is_some() });
+        let others = store.project_settings(p.project_id).await?.repositories;
+        if !others.is_empty() {
+            let own = std::path::Path::new(&p.root_path)
+                .file_name()
+                .unwrap_or_default();
+            one["repositories"] = json!([own.to_string_lossy()]);
+            let all = one["repositories"].as_array_mut().expect("just made");
+            all.extend(repositories(&others).into_iter().map(|name| json!(name)));
+        }
+        shown.push(one);
+    }
     Ok(json!({
-        "projects": projects.iter().map(|(p, state)| json!({ "id": p.project_id, "name": state.name,
-            "source": p.canonical_key, "paused": state.paused_at.is_some() })).collect::<Vec<_>>(),
+        "projects": shown,
         "tasks": tasks.collect::<Vec<_>>(), "more": more,
         "starts_alone_on": bot.dispatch.iter().filter(|grant| grant.revoked_reason.is_none()
                 && within.as_ref().is_none_or(|of| of.contains(&grant.project_id)))
@@ -645,6 +660,10 @@ async fn board(
                 "on": grant.on.iter().map(|route| &route.choice).collect::<Vec<_>>() }))
             .collect::<Vec<_>>(),
     }))
+}
+
+fn repositories(all: &[sei_types::store::Repository]) -> Vec<&str> {
+    all.iter().map(|one| one.name.as_str()).collect()
 }
 
 /// What the Bot says that the user said. The Space looks whether that is so.

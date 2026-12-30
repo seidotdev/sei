@@ -60,6 +60,9 @@ struct Activity {
     #[serde(default)]
     effort: Option<String>,
     cwd: PathBuf,
+    /// See [`harness::TurnSpec::also`].
+    #[serde(default)]
+    also: Vec<PathBuf>,
     /// See [`harness::TurnSpec::delegates`].
     #[serde(default)]
     delegates: bool,
@@ -587,6 +590,7 @@ async fn work(
             &activity.run_marker,
         ),
         cwd: activity.cwd,
+        also: activity.also,
         delegates,
         reads: activity.reads,
         aside: activity.aside,

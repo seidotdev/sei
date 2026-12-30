@@ -369,12 +369,13 @@ fn is_held(
              {got}"
         )))
     };
-    let at = sei_os::fs::id(&spec.cwd).map_err(unavailable)?;
-    let is_here = |path: &Value| {
-        let id = path.as_str().map(|path| sei_os::fs::id(Path::new(path)));
-        id.is_some_and(|id| id.is_ok_and(|id| id == at))
-    };
-    let only_here = |all: &Value| all.as_array().is_some_and(|all| all.iter().all(is_here));
+    let id = |dir: &PathBuf| sei_os::fs::id(dir).map_err(unavailable);
+    let at = id(&spec.cwd)?;
+    let also = spec.also.iter().map(id).collect::<Result<Vec<_>, _>>()?;
+    let found = |path: &Value| sei_os::fs::id(Path::new(path.as_str()?)).ok();
+    let is_here = |path: &Value| found(path).is_some_and(|id| id == at);
+    let known = |path: &Value| found(path).is_some_and(|id| id == at || also.contains(&id));
+    let only_here = |all: &Value| all.as_array().is_some_and(|all| all.iter().all(known));
     let held = &given.sandbox;
     let kind = match sandbox {
         "read-only" => "readOnly",
@@ -499,6 +500,9 @@ impl Session {
         }
         if let Some(model) = &spec.model {
             settings["model"] = json!(model);
+        }
+        if !spec.also.is_empty() && sandbox == "workspace-write" {
+            settings["config"]["sandbox_workspace_write"] = json!({ "writable_roots": spec.also });
         }
         if let Some(effort) = &spec.effort {
             settings["config"]["model_reasoning_effort"] = json!(effort);

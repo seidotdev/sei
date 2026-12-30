@@ -881,6 +881,7 @@ fn remember(
 
 /// How far it was tidied up.
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Read {
     through: i64,
     /// The newest note that it left.

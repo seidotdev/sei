@@ -323,23 +323,57 @@ async fn changed(shared: &Shared, left: &Left) -> Result<(String, String), Strin
     };
     let start = shared.checkpoints.baseline(left.workspace, left.session);
     let start = start.await.map_err(|e| e.message)?;
-    let (root, from) = shared.checkpoints.snapshot_of(start).await.map_err(said)?;
-    let to = shared.checkpoints.snapshot_of(left.snapshot).await;
-    let (_, to) = to.map_err(said)?;
+    let mut began = shared.checkpoints.commits_of(start).await.map_err(said)?;
+    let to = shared.checkpoints.commits_of(left.snapshot).await;
+    let to = to.map_err(said)?;
+    if to.len() > began.len() {
+        // What came while it was at work began as it was then.
+        let place = shared.store.workspace(left.workspace).await;
+        let place = place.map_err(|e| e.message)?;
+        for one in place
+            .repos
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(at), Some(base)) = (one["worktreePath"].as_str(), one["base"].as_str()) {
+                began.push((at.to_owned(), base.to_owned()));
+            }
+        }
+    }
     let changes = tokio::task::spawn_blocking(move || {
-        let root = Path::new(&root);
-        io::Result::Ok((
-            snapshots::patch(root, &from, &to)?,
-            snapshots::changes(root, &from, &to)?,
-        ))
+        let (mut patches, mut files) = (Vec::new(), Vec::new());
+        let several = to.len() > 1;
+        for (root, to) in &to {
+            let from = began.iter().find(|(at, _)| at == root);
+            let (_, from) = from.ok_or_else(|| io::Error::other("nobody kept how it began"))?;
+            let at = Path::new(root);
+            let (patch, changed) = (
+                snapshots::patch(at, from, to)?,
+                snapshots::changes(at, from, to)?,
+            );
+            if patch.is_empty() {
+                continue;
+            }
+            let name = at.file_name().unwrap_or_default().to_string_lossy();
+            patches.push(match several {
+                true => format!("In the repository {name}:\n{patch}"),
+                false => patch,
+            });
+            files.extend(changed.into_iter().map(|file| match several {
+                true => format!("{name}/{}", file.path),
+                false => file.path,
+            }));
+        }
+        io::Result::Ok((patches.join("\n"), files.join("\n")))
     });
     let changes = changes.await.map_err(|e| e.to_string())?;
     let (patch, files) = changes.map_err(|e| format!("what it changed cannot be read: {e}"))?;
     if patch.is_empty() {
         return Ok(("It changed no file.".into(), String::new()));
     }
-    let files: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
-    Ok((patch, files.join("\n")))
+    Ok((patch, files))
 }
 
 async fn shown(shared: &Shared, of: &ReviewSubject) -> Result<String, String> {

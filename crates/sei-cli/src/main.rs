@@ -943,6 +943,13 @@ enum Project {
         /// Whether you get no notice of what is merely done. What waits for you always gives one.
         #[arg(long, value_name = "on|off", value_parser = on_off)]
         quiet: Option<bool>,
+        /// Add another Git repository on this machine to the project, by the path of its folder. It
+        /// goes by the name of that folder, and Tasks can then work in it.
+        #[arg(long, value_name = "PATH")]
+        add_repo: Option<PathBuf>,
+        /// Take one out again, by its name. What works in it goes on.
+        #[arg(long, value_name = "NAME", conflicts_with = "add_repo")]
+        drop_repo: Option<String>,
     },
     /// Give a Session that belongs to no project one, with its history, its Tasks and its folder.
     /// What has a project stays there for good.
@@ -1007,6 +1014,9 @@ enum Project {
         /// The branch, instead of the one that the project's folder is on.
         #[arg(long)]
         line: Option<String>,
+        /// Another repository of the project than its own folder, by its name.
+        #[arg(long, value_name = "NAME")]
+        repo: Option<String>,
         /// The commit that you were shown.
         #[arg(long, value_name = "COMMIT")]
         commit: Option<String>,
@@ -3141,14 +3151,20 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             any_harness,
             after_limit,
             quiet,
+            add_repo,
+            drop_repo,
         } => {
-            if any_harness || name.is_some() || harness.is_some() || after_limit.or(quiet).is_some()
-            {
+            let on_off = after_limit.or(quiet).is_some();
+            let repositories = add_repo.is_some() || drop_repo.is_some();
+            if any_harness || name.is_some() || harness.is_some() || on_off || repositories {
                 by_a_person()?;
             }
+            let add_repo = add_repo.map(std::path::absolute).transpose();
+            let add_repo = add_repo.map_err(|e| LinkError::Unreachable(e.to_string()))?;
             let params = json!({ "project_id": project_id, "title": name, "harness": harness,
                 "model": model, "effort": effort, "any_harness": any_harness,
-                "goes_on_after_limit": after_limit, "quiet": quiet });
+                "goes_on_after_limit": after_limit, "quiet": quiet,
+                "add_repository": add_repo, "drop_repository": drop_repo });
             ("project.settings", params, None)
         }
         Project::Adopt { session, into, new } => {
@@ -3197,13 +3213,15 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
         Project::Apply {
             project_id,
             line: to,
+            repo,
             commit,
             json,
         } => {
             if commit.is_some() {
                 by_a_person()?;
             }
-            let params = json!({ "project_id": project_id, "line": to, "commit": commit });
+            let params = json!({ "project_id": project_id, "line": to, "commit": commit,
+                "repository": repo });
             let there = call(home, "project.apply", params, None).await?;
             if json {
                 println!(
@@ -3225,7 +3243,12 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
                 println!("{}", line(one.as_str().unwrap_or_default()));
             }
             tasks::changes(&there["files"]);
-            println!("to bring your {to} there: sei project apply {project_id} --commit {commit}");
+            let repo = repo
+                .map(|repo| format!(" --repo {repo}"))
+                .unwrap_or_default();
+            println!(
+                "to bring your {to} there: sei project apply {project_id}{repo} --commit {commit}"
+            );
             return Ok(());
         }
     };

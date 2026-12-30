@@ -1,11 +1,11 @@
 //! Where work goes that a Bot starts without asking. The user lets it run on named models, each with
 //! the place that this one sends what it is told to. That is known only once a harness runs, so it is
 //! looked at again before anything is said to it.
-use super::{Result, StoreError, StorePool, bots, project::NOW, runs::against, session};
+use super::{Result, StoreError, StorePool, bots, limits, project::NOW, runs::against, session};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, PhysicalSessionId, WorkItemId},
-    store::{Choice, Destination, Limit, Refused, Route, StoreResult},
+    store::{Choice, Destination, Lane, Limit, Refused, Route, StoreResult},
 };
 use serde_json::Value;
 
@@ -58,13 +58,23 @@ fn known(db: &Connection, project: &str, choice: &Choice) -> Result<Option<Desti
 }
 
 /// What the user now allows: each of these, and where it goes.
-pub(super) fn of(db: &Connection, project: &str, on: &[Choice]) -> Result<Vec<Route>> {
+pub(super) fn of(
+    db: &Connection,
+    lanes: &[Lane],
+    project: &str,
+    on: &[Choice],
+) -> Result<Vec<Route>> {
     let mut all: Vec<Route> = Vec::new();
     for choice in on {
         if all.iter().any(|route| route.choice == *choice) {
             continue;
         }
-        let to = known(db, project, choice)?.ok_or_else(|| {
+        // The Bot itself uses the harness's own login, also where the project has an account.
+        let to = match limits::first(db, lanes, project, &choice.provider)? {
+            Some(lane) => Some(lane.to.clone()),
+            None => known(db, project, choice)?,
+        };
+        let to = to.ok_or_else(|| {
             StoreError::Refused(format!(
                 "Sei cannot tell yet where {} sends what it is told, and for whom. Run something \
                  on it once, and allow it then",
