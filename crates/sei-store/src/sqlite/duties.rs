@@ -16,14 +16,15 @@ use sei_types::{
     store::{DutyStore, DutyWake, FollowUp, GoOn, Heard, StoreCaller, StoreResult, Woken},
 };
 use serde_json::json;
+use std::{collections::HashMap, time::Duration};
 
 /// How long a lead has.
 // shortcut: a guess; measure how long they take in real use before it is changed.
 const TIME: i64 = 30 * 60 * 1000;
 const AFTER: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now',(30<<deliveries)||' seconds')";
 /// Woken as often as it gets, and still not taken.
-const IN_VAIN: &str = "(d.deliveries>=5 AND d.admitted_ref IS NULL)";
-const HELD: &str = "(d.id IN (SELECT id FROM held_duties))";
+pub(super) const IN_VAIN: &str = "(d.deliveries>=5 AND d.admitted_ref IS NULL)";
+pub(super) const HELD: &str = "(d.id IN (SELECT id FROM held_duties))";
 
 fn watch(tx: &Transaction<'_>, key: &str, item: &str, tasks: &[WorkItemId]) -> Result<String> {
     const METHOD: &str = "duty.watch";
@@ -344,6 +345,16 @@ pub(super) fn turn_ended(
             .optional()?;
         if let Some(said) = said {
             let said = FollowUp::Summary(said.parse().map_err(|_| StoreError::Reconcile)?);
+            // What did not fit into one look is no failed delivery, and comes at once.
+            if !read.is_empty() {
+                tx.execute(
+                    &format!(
+                        "UPDATE coordination_duties SET deliveries=deliveries-1,next_delivery_at={NOW} WHERE id IN (
+                           SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NULL AND d.go_at IS NULL)"
+                    ),
+                    (&of.0, &of.1),
+                )?;
+            }
             for duty in read {
                 follow(tx, &duty, &of.0, &said)?;
             }
@@ -379,16 +390,24 @@ pub(super) fn turn_ended(
 /// Newest first until it is this much, and of each no more than that, in bytes.
 const TOLD: usize = 6 * 1024;
 const TOLD_EACH: usize = 1500;
+/// Most that one look gives with the reports that belong to it, in bytes of JSON.
+const LOOK: usize = 24 * 1024;
 
-/// What the lead's running turn was woken for. From here on it knows.
-fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
+/// What the lead's running turn was woken for, as much as fits, and how many it was not shown yet.
+/// From here on it knows what is given here. The next look starts with the rest.
+fn woken_for(
+    tx: &Transaction<'_>,
+    turn: &str,
+    mut reports: HashMap<String, usize>,
+) -> Result<(Vec<Woken>, usize)> {
     let lead = bots::speaking(tx, turn)?;
     let of = (lead.as_str(), turn);
-    let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
+    type Row = (Woken, Option<String>, Option<i64>, String, bool);
+    let all: Vec<Row> = tx
         .prepare_cached(&format!(
             "SELECT w.id,{},d.wake_reason,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
-               iif(d.duty_kind='patrol',w.objective_md,NULL)
-             FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.woken_at,d.id",
+               iif(d.duty_kind='patrol',w.objective_md,NULL),d.id,d.read_at IS NOT NULL
+             FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.read_at IS NOT NULL,d.woken_at,d.id",
             bots::TITLE_FOR_BOT
         ))?
         .query_map(of, |r| {
@@ -402,19 +421,34 @@ fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
                 since: Vec::new(),
                 more: false,
             };
-            Ok((woken, r.get(4)?, r.get(5)?))
+            Ok((woken, r.get(4)?, r.get(5)?, r.get(7)?, r.get(8)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (woken, session, since) in &mut all {
-        if let (Some(session), Some(since)) = (session, since) {
-            (woken.since, woken.more) = said_since(tx, session, *since)?;
+    let (mut shown, mut size, mut left) = (Vec::new(), 0, 0);
+    for (mut woken, session, since, duty, read) in all {
+        if left == 0 {
+            if let (Some(session), Some(since)) = (session, since) {
+                (woken.since, woken.more) = said_since(tx, &session, since)?;
+            }
+            size += serde_json::to_string(&woken)?.len();
+            let about = woken.parts.iter().chain([&woken.work_item_id]);
+            size += about.filter_map(|id| reports.remove(id)).sum::<usize>();
+            // One alone always goes, or nobody would ever see it.
+            if shown.is_empty() || size <= LOOK {
+                tx.prepare_cached(&format!(
+                    "UPDATE coordination_duties SET read_at={NOW} WHERE id=?"
+                ))?
+                .execute([&duty])?;
+                shown.push(woken);
+                continue;
+            }
         }
+        if read {
+            break;
+        }
+        left += 1;
     }
-    tx.execute(
-        &format!("UPDATE coordination_duties SET read_at={NOW} WHERE id IN (SELECT d.id FROM coordination_duties d WHERE {OF_TURN})"),
-        of,
-    )?;
-    Ok(all.into_iter().map(|(woken, ..)| woken).collect())
+    Ok((shown, left))
 }
 
 /// What was said in a Session after `since` and is still a part of it, oldest first, and whether
@@ -596,6 +630,20 @@ pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
     escalate(tx, late, "A Bot did not follow up on work that came back")
 }
 
+fn slept(tx: &Transaction<'_>, time: Duration) -> Result<()> {
+    // Never more than a new one gets: this one may have begun after the sleep.
+    tx.execute(
+        &format!(
+            "UPDATE coordination_duties SET updated_at={NOW},deadline_at=min(
+               strftime('%Y-%m-%dT%H:%M:%fZ',deadline_at,printf('+%.3f seconds',?)),strftime('%Y-%m-%dT%H:%M:%fZ','now','+{} seconds'))
+             WHERE status='awaiting_fulfillment' AND deadline_at IS NOT NULL",
+            TIME / 1000
+        ),
+        [time.as_secs_f64()],
+    )?;
+    Ok(())
+}
+
 /// Ask a person about each of these duties.
 fn escalate(
     tx: &Transaction<'_>,
@@ -665,8 +713,16 @@ impl DutyStore for StorePool {
         self.queued(wake_leads).await
     }
 
-    async fn woken_for(&self, turn: PhysicalSessionId) -> StoreResult<Vec<Woken>> {
-        self.queued(move |tx| woken_for(tx, &turn.to_string()))
+    async fn slept(&self, time: Duration) -> StoreResult<()> {
+        self.queued(move |tx| slept(tx, time)).await
+    }
+
+    async fn woken_for(
+        &self,
+        turn: PhysicalSessionId,
+        reports: HashMap<String, usize>,
+    ) -> StoreResult<(Vec<Woken>, usize)> {
+        self.queued(move |tx| woken_for(tx, &turn.to_string(), reports))
             .await
     }
 

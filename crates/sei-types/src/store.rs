@@ -4537,9 +4537,16 @@ pub trait DutyStore {
     /// Put one input from Sei in the queue of each lead that something came back to, for all of it
     /// together. A lead whose turn did not follow up is woken again, a few times.
     async fn wake_leads(&self) -> StoreResult<Vec<DutyWake>>;
+    /// The machine slept this long, when no Bot could follow up on anything. No duty runs out for it.
+    async fn slept(&self, time: std::time::Duration) -> StoreResult<()>;
     /// What the lead's running turn was woken for. Only what it read here can go on in that turn,
-    /// and its last words then count as the answer to all of it.
-    async fn woken_for(&self, turn: PhysicalSessionId) -> StoreResult<Vec<Woken>>;
+    /// and its last words then count as the answer to all of it. `reports` is how many bytes the
+    /// report of each Task takes that is shown along with this. What does not fit is only counted.
+    async fn woken_for(
+        &self,
+        turn: PhysicalSessionId,
+        reports: std::collections::HashMap<String, usize>,
+    ) -> StoreResult<(Vec<Woken>, usize)>;
     /// The turn wants the Task to go on that a person just gave back.
     async fn goes_on(
         &self,
@@ -4790,6 +4797,8 @@ pub struct BotView {
     pub proposals: Vec<crate::id::WorkItemId>,
     /// Tasks whose history it may read.
     pub reads: Vec<crate::id::WorkItemId>,
+    /// Its model is given only what came after this event of its history, 0 for all.
+    pub context_reset_seq: i64,
 }
 
 /// A Task that a Bot suggests during its turn.

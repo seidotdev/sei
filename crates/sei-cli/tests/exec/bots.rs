@@ -113,6 +113,7 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
         ],
         &["bot", "set", "reader", "--bind", &other],
         &["bot", "resume", "reader"],
+        &["bot", "reset", "reader", "--reason", "It asked for it."],
     ] {
         let out = command(home, "hang", args)
             .env("CLAUDECODE", "1")
@@ -147,6 +148,23 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
     let before = brought("fake:compact");
     assert_eq!(brought("How is it going? fake:edit"), before + 1);
     assert_eq!(brought("And now? fake:edit"), before + 1);
+
+    // It is started over by hand, so it learns what is open and not what was said.
+    let last = || {
+        let all = fs::read_to_string(place.join("turns.log.sent")).unwrap();
+        all[all.rfind("prompt:").unwrap()..].to_owned()
+    };
+    bad(&["bot", "reset", "reader"]);
+    good(&["bot", "reset", "reader", "--reason", "It repeats itself."]);
+    say("Start again. fake:edit");
+    let told = last();
+    assert!(told.contains("started your conversation over"), "{told}");
+    assert!(told.contains("Start again."), "{told}");
+    for not in ["How is it going?", "It repeats itself."] {
+        assert!(!told.contains(not), "{told}");
+    }
+    say("Go on. fake:edit");
+    assert!(!last().contains("started your conversation over"));
 
     // What it may start by itself ends with the model it was given for.
     let policy = [

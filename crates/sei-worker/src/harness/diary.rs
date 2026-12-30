@@ -179,7 +179,9 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
                     while the user had taken it over. One with `look_for` is a check: find out \
                     from this board whether its Goal needs something new, suggest only that, and \
-                    say in one sentence what you found. `paused_workflows` is work of plugins that \
+                    say in one sentence what you found. `remaining_unread_duties` is how many more \
+                    did not fit: deal with these first, and you are woken for the rest. \
+                    `report_left_out` marks a report that did not fit. `paused_workflows` is work of plugins that \
                     failed and that you may have tried again with sei_retry_workflow.",
                 schema: schema(json!({}), &[]),
             },

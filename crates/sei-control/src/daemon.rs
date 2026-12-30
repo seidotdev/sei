@@ -416,6 +416,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "bot.change_memory"
         | "bot.create"
         | "bot.memory"
+        | "bot.reset_context"
         | "bot.tidy_memory"
         | "channel.cancel"
         | "channel.connect"
@@ -3266,6 +3267,7 @@ async fn handle(
         "bot.create" => bots::create(shared, params, key).await,
         "bot.list" => bots::list(shared, params).await,
         "bot.change" => bots::change(shared, params, key).await,
+        "bot.reset_context" => bots::reset_context(shared, params, key).await,
         "bot.memory" => memory::get(shared, params).await,
         "bot.change_memory" => memory::change(shared, params, key).await,
         "bot.tidy_memory" => memory::tidy(shared, params).await,

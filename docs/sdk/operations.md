@@ -66,9 +66,10 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
-| `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `choice` is what it runs on, `dispatch` where it may start Tasks by itself, `plugin_retry` where it may have paused work of plugins tried again |
+| `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `context_reset_seq` is where its conversation last started over, 0 if never. `choice` is what it runs on, `dispatch` where it may start Tasks by itself, `plugin_retry` where it may have paused work of plugins tried again |
 | `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `projects?` | Make a specialist. `projects` are IDs |
 | `bot.change` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
+| `bot.reset_context` | command | `automation.manage` * | `bot`, `reason`, `previous_seq` | Start its conversation over. `previous_seq` is the `context_reset_seq` you saw. `CONFLICT` while a turn is open or if it was started over meanwhile |
 | `bot.memory` | query | `automation.manage` * | `bot`, `version?`, `history?` | What a Bot keeps in mind, now or in an earlier `version` |
 | `bot.change_memory` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
 | `bot.tidy_memory` | command | `automation.manage` * | `bot` | Let its model put the notes in order now |

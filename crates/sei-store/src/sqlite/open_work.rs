@@ -1,6 +1,14 @@
-//! What a Bot has to know again once its vendor replaced its conversation by a summary. Nobody can
-//! tell what the summary left out, so what is still open is read anew and given with the next input.
-use super::{Result, bots, branch::fact, feed, handoff, session};
+//! What a Bot has to know again once its vendor replaced its conversation by a summary, or the owner
+//! started it over. Nobody can tell what a summary left out, so what is still open is read anew and
+//! given with the next input.
+use super::{
+    Result, bots,
+    branch::fact,
+    duties::{HELD, IN_VAIN},
+    feed, handoff,
+    project::{NOW, new_id},
+    session,
+};
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{id::PhysicalSessionId, schema::ActorKind};
 use serde_json::json;
@@ -11,16 +19,17 @@ const EACH: usize = 500;
 /// The latest instructions of the owner.
 const SAID: i64 = 3;
 
-/// A summary on the Bot's path has no reminder after it that the vendor confirmed to have.
+/// The last summary or new start on the Bot's path that has no reminder after it that the vendor
+/// confirmed to have.
 const OWED: &str = "WITH path AS (
     SELECT e.seq,e.kind,e.physical_session_id,e.payload_json->>'$.state_key.name' AS name FROM agents a
     JOIN segment_paths p ON p.segment_id=a.head_segment_id
     JOIN timeline_events e ON e.segment_id=p.member_id AND e.stream_seq<=coalesce(p.end_seq,e.stream_seq)
-    WHERE a.id=?1 AND e.kind IN ('compaction','context') AND e.codec=0 AND e.subagent_key IS NULL)
-  SELECT EXISTS(SELECT 1 FROM path c WHERE c.kind='compaction' AND NOT EXISTS(
+    WHERE a.id=?1 AND e.kind IN ('compaction','context','context.reset') AND e.codec=0 AND e.subagent_key IS NULL)
+  SELECT max(c.kind='context.reset') FROM path c WHERE c.kind<>'context' AND NOT EXISTS(
     SELECT 1 FROM path n WHERE n.kind='context' AND n.name='open-work' AND n.seq>c.seq
       AND (n.physical_session_id=?2 OR EXISTS(SELECT 1 FROM timeline_events v
-        WHERE v.physical_session_id=n.physical_session_id AND v.kind='native.confirmed'))))";
+        WHERE v.physical_session_id=n.physical_session_id AND v.kind='native.confirmed')))";
 
 fn section(all: &mut String, title: &str, lines: Vec<String>) {
     if lines.is_empty() {
@@ -44,20 +53,27 @@ pub(super) fn remind(
 ) -> Result<Option<String>> {
     let bot = bots::speaking(tx, &turn.to_string())?;
     // Text in front of a command would make it plain text. The next input brings it along.
-    if handoff::is_command(input)
-        || !tx.query_row(OWED, [&bot, &turn.to_string()], |r| r.get::<_, bool>(0))?
-    {
+    if handoff::is_command(input) {
         return Ok(None);
     }
+    let owed = tx.query_row(OWED, [&bot, &turn.to_string()], |r| r.get(0))?;
+    let Some(started_over) = owed else {
+        return due(tx, &bot, turn);
+    };
     let list = |sql: &str| -> Result<Vec<String>> {
         let mut query = tx.prepare(sql)?;
         let lines = query.query_map([&bot], |r| r.get(0))?;
         Ok(lines.collect::<rusqlite::Result<_>>()?)
     };
-    let mut all =
-        "Sei, not the owner: your earlier conversation was replaced by a summary, which may \
-                   have left things out. This is what is open now. It asks for nothing by itself."
-            .to_owned();
+    let what = match started_over {
+        true => "the owner started your conversation over, so you do not see what was said before",
+        false => {
+            "your earlier conversation was replaced by a summary, which may have left things out"
+        }
+    };
+    let mut all = format!(
+        "Sei, not the owner: {what}. This is what is open now. It asks for nothing by itself."
+    );
     let cards = feed::cards(tx)?;
     let mut title = tx.prepare(&format!(
         "SELECT {} FROM work_items w WHERE id=? AND origin_role<>'owner'",
@@ -84,6 +100,15 @@ pub(super) fn remind(
     );
     section(
         &mut all,
+        "Came back to you, and you have not said what comes of it",
+        list(&format!(
+            "SELECT {}||' ('||w.id||')' FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id
+             WHERE d.lead_agent_id=? AND d.status='awaiting_fulfillment' GROUP BY w.id ORDER BY max(d.woken_at) DESC,w.id DESC",
+            bots::TITLE_FOR_BOT
+        ))?,
+    );
+    section(
+        &mut all,
         "Actions towards the outside whose result is not known yet, so never ask for them again",
         list(
             "SELECT f.action||' to '||f.destination||': '||f.state||' ('||f.operation_id||')' FROM effect_receipts f
@@ -96,22 +121,69 @@ pub(super) fn remind(
          JOIN timeline_events e ON e.segment_id=p.member_id AND e.stream_seq<=coalesce(p.end_seq,e.stream_seq)
          JOIN agent_queue_items q ON q.input_event_id=e.id
          WHERE a.id=?1 AND q.origin_host=0 AND e.codec=0 AND e.payload_json->>'$.text'<>''
-           AND e.physical_session_id<>a.active_physical_session_id ORDER BY e.seq DESC LIMIT {SAID}"
+           AND e.seq>a.context_reset_seq AND e.physical_session_id<>a.active_physical_session_id ORDER BY e.seq DESC LIMIT {SAID}"
     ))?;
     said.reverse();
     section(&mut all, "What the owner said last, oldest first", said);
-    // It holds for this moment only, so a new thread does not take it over as still in force.
+    on_record(tx, &bot, turn, "open-work", all).map(Some)
+}
+
+/// One line for a turn that the owner started while something waits that came back to the Bot. It is
+/// woken for that later, and could take it for forgotten or the owner's silence for a yes.
+fn due(tx: &Transaction<'_>, bot: &str, turn: PhysicalSessionId) -> Result<Option<String>> {
+    let titles: Vec<String> = tx
+        .prepare_cached(&format!(
+            "SELECT DISTINCT {} FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id
+             WHERE d.lead_agent_id=?1 AND d.status='awaiting_fulfillment' AND NOT {HELD} AND NOT {IN_VAIN}
+               AND CASE WHEN d.admitted_ref IS NULL THEN d.next_delivery_at<={NOW}
+                 ELSE EXISTS(SELECT 1 FROM agent_queue_items q WHERE q.id=d.admitted_ref AND q.status='pending') END
+               AND NOT EXISTS(SELECT 1 FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
+                 WHERE q.agent_id=?1 AND q.origin_host=1 AND e.physical_session_id=?2)
+             ORDER BY d.woken_at,d.id",
+            bots::TITLE_FOR_BOT
+        ))?
+        .query_map((bot, &turn.to_string()), |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if titles.is_empty() {
+        return Ok(None);
+    }
+    let named = titles.iter().take(3);
+    let named: Vec<_> = named
+        .map(|t| t[..t.floor_char_boundary(100)].replace('\n', " "))
+        .collect();
+    let line = format!(
+        "Sei, not the owner: something came back in {} of what you lead ({}{}). You get a turn of your \
+         own for that soon, so answer the owner first.",
+        titles.len(),
+        named.join("; "),
+        if titles.len() > named.len() {
+            "; …"
+        } else {
+            ""
+        },
+    );
+    on_record(tx, bot, turn, "due-work", line).map(Some)
+}
+
+/// It holds for this moment only, so a new thread does not take it over as still in force.
+fn on_record(
+    tx: &Transaction<'_>,
+    bot: &str,
+    turn: PhysicalSessionId,
+    name: &str,
+    text: String,
+) -> Result<String> {
     let mut note = fact(
-        super::project::new_id("evt_"),
+        new_id("evt_"),
         ActorKind::System,
         json!({ "kind": "context", "payload_json": {
             "source": "sei", "privileged": false,
-            "state_key": { "name": "open-work", "use": "retire" },
-            "content_blocks": [{ "type": "text", "text": all }],
+            "state_key": { "name": name, "use": "retire" },
+            "content_blocks": [{ "type": "text", "text": text }],
         }}),
     )?;
     note.physical_session_id = Some(turn);
     let bot = bot.parse().map_err(|_| super::StoreError::Reconcile)?;
     session::append(tx, session::head(tx, bot)?, vec![note])?;
-    Ok(Some(all))
+    Ok(text)
 }

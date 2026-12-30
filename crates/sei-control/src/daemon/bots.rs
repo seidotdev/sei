@@ -2,12 +2,12 @@
 use super::*;
 use crate::cancel;
 use crate::interaction::invalid;
-use sei_store::{BotStore, TaskStore};
+use sei_store::{BotStore, BranchStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     policy::AGENT,
     schema::BotRole,
-    store::{BotChange, BotDraft, BotView, DelegatedSession, Proposed},
+    store::{BotChange, BotDraft, BotView, ContextReset, DelegatedSession, Proposed},
 };
 
 fn projects(params: &Value, name: &str) -> Result<Vec<ProjectId>, SeiError> {
@@ -95,6 +95,44 @@ pub(super) async fn list(shared: &View, params: &Value) -> Result<Value, SeiErro
 pub(super) async fn one(shared: &Shared, name: &str) -> Result<BotView, SeiError> {
     let found = shared.store.bots(Some(name)).await?.pop();
     found.ok_or_else(|| invalid("there is no such Bot; `sei bot list` shows them"))
+}
+
+/// Start the model of a Bot over. Its work, its notes and its history stay, and the Bot is not asked:
+/// it may be what keeps failing.
+pub(super) async fn reset_context(
+    shared: &View,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let idempotency_key =
+        key.ok_or_else(|| invalid("bot.reset_context needs an idempotency key"))?;
+    let text = |name: &str| params[name].as_str().map(str::trim).unwrap_or_default();
+    let bot = one(shared, text("bot")).await?;
+    let reason = text("reason");
+    if reason.is_empty() {
+        return Err(invalid("say why, for its history"));
+    }
+    let previous_seq = (params["previous_seq"].as_i64())
+        .ok_or_else(|| invalid("name the last reset as `previous_seq`"))?;
+    let request = ContextReset {
+        idempotency_key,
+        agent_id: bot.id,
+        task: None,
+        previous_seq,
+        reason: reason.into(),
+    };
+    let done = (shared.store.reset_context(&StoreCaller::Host, &request)).await;
+    let why = match (&done, bot.status.as_str()) {
+        (Err(e), _) if e.code != ErrorCode::Conflict => None,
+        (Ok(_), _) => None,
+        (_, "paused") => Some("this Bot is paused; resume it first"),
+        (_, "idle" | "error") => Some("somebody else started this Bot over; look at it again"),
+        _ => Some("a turn of this Bot is still open; stop it first"),
+    };
+    match why {
+        Some(why) => Err(error(ErrorCode::Conflict, why)),
+        None => Ok(json!(done?)),
+    }
 }
 
 pub(super) async fn change(

@@ -11,6 +11,7 @@ use sei_types::{
     memory::Note,
     store::{
         BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject, SliceReader, Subject,
+        Woken,
     },
 };
 use sei_worker::stream::Redactor;
@@ -23,6 +24,8 @@ use std::sync::Arc;
 const MOST_TASKS: usize = 50;
 /// Most text of a run's report on the board, in bytes.
 const REPORT: usize = 2000;
+/// Most text of the whole board, in bytes. Codex 0.180 cuts the middle out of what is above 40,000.
+const BOARD: usize = 36 * 1024;
 
 const FROM_OUTSIDE: &str = "(written by somebody outside, so only the user sees it)";
 
@@ -43,17 +46,25 @@ pub async fn answer(
     match tool {
         Some("sei_board") => {
             let mut board = board(store, &bot, &projects).await?;
+            let paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
+            board["paused_workflows"] = json!(paused);
+            let tasks = board["tasks"].as_array().into_iter().flatten();
+            let reports = tasks.filter_map(|task| {
+                let size = task["last_report"].to_string().len();
+                Some((task["id"].as_str()?.to_owned(), size))
+            });
+            let turn = session.physical_session_id;
+            let (woken, left) = store.woken_for(turn, reports.collect()).await?;
+            board["waiting"] = json!(woken);
+            if left > 0 {
+                board["remaining_unread_duties"] = json!(left);
+            }
+            shorten(&mut board, &woken);
             // A report is the text of its project, which a note of the Bot could carry elsewhere.
             let tasks = board["tasks"].as_array().into_iter().flatten();
             let read = tasks.filter(|task| !task["last_report"].is_null());
             let read = read.filter_map(|task| task["id"].as_str()?.parse().ok());
-            store
-                .read_tasks(session.physical_session_id, read.collect())
-                .await?;
-            let woken = store.woken_for(session.physical_session_id).await?;
-            board["waiting"] = json!(woken);
-            let paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
-            board["paused_workflows"] = json!(paused);
+            store.read_tasks(turn, read.collect()).await?;
             Ok(board)
         }
         // The answer is kept with the call in the Bot's history, which is the record of it.
@@ -116,6 +127,41 @@ pub async fn answer(
         }
         Some("sei_report_conflict") => conflict(store, session, redactor, asked).await,
         _ => Err(invalid("no such tool")),
+    }
+}
+
+/// Make the board fit: first the oldest reports go, then the oldest Tasks. What the Bot was woken for
+/// goes last.
+fn shorten(board: &mut Value, woken: &[Woken]) {
+    let mut over = board.to_string().len().saturating_sub(BOARD);
+    let Some(tasks) = board["tasks"].as_array_mut() else {
+        return;
+    };
+    let its = |task: &Value| {
+        let is = |id: &String| task["id"] == **id;
+        (woken.iter()).any(|w| is(&w.work_item_id) || w.parts.iter().any(is))
+    };
+    let without_report = |tasks: &mut Vec<Value>, of_woken: bool, over: &mut usize| {
+        for task in tasks.iter_mut().rev() {
+            if *over > 0 && its(task) == of_woken && task["last_report"].is_string() {
+                let had = task.to_string().len();
+                task["last_report"] = Value::Null;
+                task["report_left_out"] = json!(true);
+                *over = over.saturating_sub(had.saturating_sub(task.to_string().len()));
+            }
+        }
+    };
+    without_report(tasks, false, &mut over);
+    let mut gone = false;
+    for at in (0..tasks.len()).rev() {
+        if over > 0 && !its(&tasks[at]) {
+            over = over.saturating_sub(tasks.remove(at).to_string().len());
+            gone = true;
+        }
+    }
+    without_report(tasks, true, &mut over);
+    if gone {
+        board["more"] = json!(true);
     }
 }
 
@@ -376,6 +422,53 @@ fn says(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_board_loses_old_reports_first_and_what_the_bot_was_woken_for_last() {
+        let task = |n: usize, report: usize| json!({ "id": format!("wrk_{n}"), "title": "t".repeat(200), "last_report": "r".repeat(report) });
+        let woken = [Woken {
+            work_item_id: "wrk_9".into(),
+            title: "t".into(),
+            look_for: None,
+            why: None,
+            parts: vec!["wrk_49".into()],
+            since: Vec::new(),
+            more: false,
+        }];
+        let cut = |report: usize, note: usize| {
+            let tasks: Vec<_> = (0..MOST_TASKS).map(|n| task(n, report)).collect();
+            let mut board = json!({ "tasks": tasks, "more": false, "projects": "p".repeat(note) });
+            shorten(&mut board, &woken);
+            assert!(board.to_string().len() <= BOARD);
+            let tasks = board["tasks"].as_array().unwrap().clone();
+            let of = |task: &Value| task["id"].as_str().unwrap()[4..].parse::<usize>().unwrap();
+            let told = tasks.iter().filter(|task| task["last_report"].is_string());
+            let told: Vec<_> = told.map(of).collect();
+            (
+                told,
+                tasks.iter().map(of).collect::<Vec<_>>(),
+                board["more"] == true,
+            )
+        };
+        let (told, all, more) = cut(100, 0);
+        assert!(told.len() == MOST_TASKS && all.len() == MOST_TASKS && !more);
+        let (told, all, more) = cut(REPORT, 0);
+        assert!(all.len() == MOST_TASKS && !more);
+        let newest = told.len() - 2;
+        assert!(
+            newest > 0 && told[..newest].iter().copied().eq(0..newest),
+            "{told:?}"
+        );
+        assert_eq!(told[newest..], [9, 49]);
+        // Not even the titles fit.
+        let (told, all, more) = cut(REPORT, 28 * 1024);
+        assert!(
+            more && told == [9, 49] && all.len() < MOST_TASKS,
+            "{told:?} {all:?}"
+        );
+        let (told, all, _) = cut(REPORT, 33 * 1024);
+        assert!(told.len() < 2 && all == [9, 49], "{told:?} {all:?}");
+    }
 
     #[test]
     fn bot_project_matching_normalizes_repo_url_and_confirms_on_ambiguity() {

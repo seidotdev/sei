@@ -3,7 +3,7 @@
 use super::*;
 use crate::interaction::invalid;
 use crate::{cancel, verify::Gate};
-use sei_store::{FailureStore, FeedStore, TaskStore};
+use sei_store::{DutyStore, FailureStore, FeedStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
@@ -754,12 +754,23 @@ pub(super) async fn left(store: &StorePool) -> Result<(Vec<DueStep>, Option<i64>
     Ok((store.due_steps(true).await?, store.next_wake().await?))
 }
 
+/// How long the machine slept while a timer of `asked` ran, or its clock was set forward. On some
+/// systems `mono` stands still meanwhile, on others it does not.
+fn asleep(wall: Duration, mono: Duration, asked: Duration) -> Duration {
+    let over = wall.saturating_sub(mono.min(asked));
+    match over > Duration::from_secs(4) {
+        true => over,
+        false => Duration::ZERO,
+    }
+}
+
 /// Start what an earlier daemon `left`, then each step that rests when its time has come. However
 /// many rest, there is one timer, and nothing about them is kept here.
 pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
     if !shared.life.lock().unwrap().resting {
         shared.alarm.notified().await;
     }
+    let mut slept = Duration::ZERO;
     loop {
         let serving = shared.held.is_none() && shared.life.lock().unwrap().phase == Phase::Serving;
         let next = match serving {
@@ -772,7 +783,15 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                     life.turns += 1;
                     life.resting = false;
                 });
-                let next = match due(&shared, std::mem::take(&mut left)).await {
+                let looked = async {
+                    // Before anything is found overdue that nobody could follow up on.
+                    if !slept.is_zero() {
+                        shared.store.slept(slept).await?;
+                        slept = Duration::ZERO;
+                    }
+                    due(&shared, std::mem::take(&mut left)).await
+                };
+                let next = match looked.await {
                     Ok(next) => next,
                     Err(e) => {
                         crate::log!("sei: what is due was not read: {}", e.message);
@@ -795,9 +814,18 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                 Some(Ok(rest)) => rest.min(sei_worker::session::SWEEP),
                 None => Duration::MAX,
             };
-            tokio::select! {
-                () = tokio::time::sleep(sleep) => {}
-                () = shared.alarm.notified() => break,
+            let from = (SystemTime::now(), std::time::Instant::now());
+            let alarmed = tokio::select! {
+                () = tokio::time::sleep(sleep) => false,
+                () = shared.alarm.notified() => true,
+            };
+            slept += asleep(
+                from.0.elapsed().unwrap_or_default(),
+                from.1.elapsed(),
+                sleep,
+            );
+            if alarmed {
+                break;
             }
         }
     }
@@ -951,7 +979,6 @@ pub(super) async fn schedule(
 
 /// Start what a lead wants to go on, and wake each lead that something came back to.
 async fn leads(shared: &Arc<Shared>) -> Result<(), SeiError> {
-    use sei_store::DutyStore;
     for next in shared.store.to_go_on().await? {
         let asked = json!({ "work_item_id": next.work_item_id, "background": true });
         // After a crash in between, it is still the same run.
@@ -1013,4 +1040,30 @@ async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
     };
     start_turn(shared, launch, turn);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asleep;
+    use std::time::Duration;
+
+    #[test]
+    fn a_timer_that_was_only_late_is_no_sleep() {
+        let slept = |wall, mono, asked| {
+            asleep(
+                Duration::from_secs(wall),
+                Duration::from_secs(mono),
+                Duration::from_secs(asked),
+            )
+            .as_secs()
+        };
+        assert_eq!(slept(62, 62, 60), 0);
+        // The monotonic clock stood still meanwhile, or it did not.
+        assert_eq!(slept(28_860, 60, 60), 28_800);
+        assert_eq!(slept(28_860, 28_860, 60), 28_800);
+        // Woken early by something else after a sleep.
+        assert_eq!(slept(28_810, 10, 60), 28_800);
+        // The clock was set back.
+        assert_eq!(slept(0, 60, 60), 0);
+    }
 }

@@ -415,7 +415,11 @@ impl Session {
                 };
             }
             if spec.delegates {
-                settings["config"] = no_tools(config);
+                let mut own = no_tools(config);
+                // For a model that it does not know, Codex cuts the middle out of an answer above
+                // 10,000 bytes. With this it is 40,000, as for the others.
+                own["tool_output_token_limit"] = json!(10_000);
+                settings["config"] = own;
             }
         }
         if spec.aside {

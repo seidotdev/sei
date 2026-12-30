@@ -112,6 +112,15 @@ pub enum Bot {
     Pause { bot: String },
     /// Let a paused Bot, and what waits for it, go on.
     Resume { bot: String },
+    /// Start a Bot's conversation over, when it is stuck or holds on to something wrong. Its history,
+    /// notes and Tasks stay, and what runs for it goes on. It is told what is open, but not what
+    /// was said before. What waits in its line is held until you let it go on.
+    Reset {
+        bot: String,
+        /// Why, for its history. The Bot does not see it.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
     /// What a Bot suggested and nobody has answered yet.
     Proposals {
         #[command(subcommand)]
@@ -403,6 +412,17 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 change(home, &bot, params).await?;
             }
             show(&find(home, &bot).await?);
+        }
+        Bot::Reset { bot, reason } => {
+            by_a_person().map_err(fail)?;
+            let bot = find(home, &bot).await?;
+            let params = json!({ "bot": bot["id"], "reason": reason,
+                "previous_seq": bot["context_reset_seq"] });
+            let done = call(home, "bot.reset_context", params, Some(new_key())).await;
+            done.map_err(fail)?;
+            let slug = text(&bot, "slug");
+            println!("@{slug} starts over with your next message");
+            println!("what waited is held; `sei session queue list {slug}` shows it");
         }
         Bot::Pause { bot } => {
             let done = change(home, &bot, json!({ "change": "pause" })).await?;

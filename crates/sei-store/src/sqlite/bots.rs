@@ -96,7 +96,7 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
     let only = only.map(|name| name.strip_prefix('@').unwrap_or(name));
     let mut query = db.prepare(
         "SELECT id,slug,title,bot_role,
-           (SELECT text FROM bot_notes n WHERE n.bot_id=agents.id AND n.kind='specialty' AND n.until_version IS NULL),status,paused_at FROM agents
+           (SELECT text FROM bot_notes n WHERE n.bot_id=agents.id AND n.kind='specialty' AND n.until_version IS NULL),status,paused_at,context_reset_seq FROM agents
          WHERE kind='bot' AND bot_role IS NOT NULL AND deleted_at IS NULL AND status<>'archived'
            AND (?1 IS NULL OR id=?1 OR slug=?1) ORDER BY bot_role<>'space_coordinator',bot_role<>'project_coordinator',slug",
     )?;
@@ -108,6 +108,7 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
         Option<String>,
         String,
         Option<String>,
+        i64,
     );
     let rows: Vec<Row> = query
         .query_map([only], |r| {
@@ -119,27 +120,31 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     rows.into_iter()
-        .map(|(id, slug, title, role, specialty, status, paused_at)| {
-            Ok(BotView {
-                projects: scope(db, &id)?,
-                choice: choice(db, &id)?,
-                dispatch: grants(db, &id, START)?,
-                plugin_retry: grants(db, &id, RETRY)?,
-                proposals: proposals(db, &id)?,
-                reads: reads(db, &id)?,
-                id: id.parse().map_err(|_| StoreError::Reconcile)?,
-                slug,
-                title,
-                role: serde_json::from_value(json!(role))?,
-                specialty,
-                status,
-                paused_at,
-            })
-        })
+        .map(
+            |(id, slug, title, role, specialty, status, paused_at, context_reset_seq)| {
+                Ok(BotView {
+                    projects: scope(db, &id)?,
+                    choice: choice(db, &id)?,
+                    dispatch: grants(db, &id, START)?,
+                    plugin_retry: grants(db, &id, RETRY)?,
+                    proposals: proposals(db, &id)?,
+                    reads: reads(db, &id)?,
+                    id: id.parse().map_err(|_| StoreError::Reconcile)?,
+                    slug,
+                    title,
+                    role: serde_json::from_value(json!(role))?,
+                    specialty,
+                    status,
+                    paused_at,
+                    context_reset_seq,
+                })
+            },
+        )
         .collect()
 }
 
