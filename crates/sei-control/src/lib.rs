@@ -28,6 +28,7 @@ pub mod terminal;
 pub mod transfer;
 pub mod trust;
 mod ui;
+mod upkeep;
 mod verify;
 mod ways;
 mod worker;

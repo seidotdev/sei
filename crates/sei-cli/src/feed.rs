@@ -329,6 +329,21 @@ fn show(found: &Value) {
                 ["now", "wanted"].map(|key| details[key].as_str().unwrap_or_default());
             differs(now, wanted);
         }
+        if details["again"] == true {
+            println!("    Sei started it over by itself already, and it failed again.");
+        }
+        let look = &details["look"];
+        if look.is_object() {
+            println!("    asked: {}", line(&text(look, "question")));
+            match (look["answer"].as_str(), look["failed"].as_str()) {
+                (Some(answer), _) => quote(answer),
+                (_, Some(why)) => println!("    nothing was found out: {}", line(why)),
+                _ => println!("    it is still being looked into"),
+            }
+        }
+        for (what, plan) in details["plan"].as_object().into_iter().flatten() {
+            println!("    {what}: {}", line(&plan.to_string()));
+        }
         if card["kind"] == "doubt" {
             quote(details["summary"].as_str().unwrap_or_default());
             for task in details["tasks"].as_array().into_iter().flatten() {

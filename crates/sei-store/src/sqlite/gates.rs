@@ -4,7 +4,7 @@ use super::{
     Result, StoreError, StorePool, authorization, branch, channels, duties, graph,
     project::{NOW, new_id},
     repos::governance,
-    runs, session, steps,
+    runs, session, steps, upkeep,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -158,6 +158,7 @@ pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
     if waits {
         steps::abandon(tx, agent, "failed", "what it waited for was purged")?;
     }
+    upkeep::forget(tx, agent, turn)?;
     // One for a single action does not tell which turn asked.
     tx.execute(
         &format!("UPDATE gates SET status='cancelled',resolved_at={NOW}
@@ -205,14 +206,17 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         Option<String>,
         bool,
         Option<i64>,
+        Option<String>,
+        bool,
     );
-    let (status, run, duty, agent, task, action, conflict, question, stuck): Row = tx
+    let (status, run, duty, agent, task, action, conflict, question, stuck, plan, look): Row = tx
         .query_row(
             "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id,
                payload_json->>'$.request_sha256' IS NOT NULL,payload_json->'$.conflict',
-               COALESCE(payload_json->>'$.requests[0].tool'='question',0),payload_json->>'$.stuck.previous_seq' FROM gates WHERE id=?",
+               COALESCE(payload_json->>'$.requests[0].tool'='question',0),payload_json->>'$.stuck.previous_seq',
+               payload_json->'$.plan',payload_json->'$.look' IS NOT NULL FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
@@ -250,9 +254,11 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         action,
         conflict.is_some(),
         stuck.is_some(),
+        plan.is_some(),
+        look,
     ];
     if waiting.into_iter().filter(|w| *w).count() != 1
-        || (task.is_none() && !action && conflict.is_none() && stuck.is_none())
+        || (task.is_none() && (run.is_some() || duty.is_some()))
     {
         return Err(nothing);
     }
@@ -285,12 +291,17 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     if said.approve && action {
         channels::approved(tx, &id)?;
     }
-    if let Some(previous_seq) = stuck.filter(|_| said.approve) {
-        // It takes what `bot.reset_context` takes.
+    if said.approve && (stuck.is_some() || plan.is_some()) {
+        // It takes what the same takes by name.
         if let StoreCaller::Device { id, member_id } = caller {
             let auth = authorization::device_authority(tx, *id, member_id)?;
             auth.require(Permission::AutomationManage, GrantTarget::Space(auth.space))?;
         }
+    }
+    if let Some(plan) = plan.filter(|_| said.approve) {
+        upkeep::carry_out(tx, &id, serde_json::from_str(&plan)?)?;
+    }
+    if let Some(previous_seq) = stuck.filter(|_| said.approve) {
         let request = ContextReset {
             idempotency_key: id.clone(),
             agent_id: agent.parse().map_err(|_| StoreError::Reconcile)?,

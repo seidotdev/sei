@@ -167,6 +167,12 @@ pub(super) async fn change(
         Some("propose_first") => BotChange::ProposeFirst {
             project_id: project_id(params)?,
         },
+        Some("restart") => BotChange::Restart {
+            days: match params["days"] {
+                Value::Null => None,
+                _ => Some(number("days")?),
+            },
+        },
         Some("read_task") => BotChange::ReadTask {
             task_id: (params["task_id"].as_str().and_then(|id| id.parse().ok()))
                 .ok_or_else(|| invalid("name the Task by its ID"))?,

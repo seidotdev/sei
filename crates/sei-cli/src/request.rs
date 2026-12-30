@@ -403,6 +403,10 @@ impl Printer {
                     let _ = writeln!(out, "> with {files}");
                 }
             }
+            // The host's own word, which no model said.
+            Some("message.system") => {
+                let _ = writeln!(out, "[sei: {text}]");
+            }
             Some("message.assistant") => {
                 let block = event["raw_event_id"].as_str().and_then(block_of);
                 let shown = block

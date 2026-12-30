@@ -73,6 +73,19 @@ Storing an event and waking a Bot are separate choices. For each source a Bot li
 
 Each wake includes short summaries of the top new items, not just an unread count. Before starting a turn, Sei re-checks the trigger condition against current state: if the item was already handled, superseded by the agent's own push, or archived/deleted, the stale wake is discarded without spending tokens. Watchers also treat merge-queue removal, superseded check runs, and target deletion as terminal states so a Bot never waits forever, and changes to a Bot's configured provider or model apply on its next admitted turn. A Bot never handles the same event twice, even when two subscriptions deliver it, and your own actions (such as approving the Bot's pull request) do not wake it again. If a watcher keeps failing, it pauses and posts a Feed card instead of waking the Bot in a loop.
 
+### When a Bot Is Stuck
+
+If two turns of a Bot in a row fail and end its conversation, for no reason that waiting or signing in helps with, a card asks whether to [start it over](../cli/commands.md#bots). You can allow that beforehand for one Bot with `sei bot policy restart <bot>`:
+
+- **Only what Sei saw itself counts.** What a model says about a Bot, or what is written in a conversation, never starts one over.
+- **What is lost.** Its model no longer has the conversation. A condition that you only mentioned there has to be said again. Its history, notes, Tasks and what it still owes you stay, and your messages wait until you let them go.
+- **Once.** If the Bot fails again before a turn of it ends well, a card asks you instead. The permission ends as the others do, and it does nothing while the Bot is paused, a turn of it is open, or nobody knows how something ended that it sent.
+- **You are told.** Sei says in your conversation with `@sei` what it did and why, what waits, and later that the Bot works again. Until then it says that it has not been seen to work.
+
+`@sei` can tell you how this machine, its coding agents and your Bots are, and what this version says about its commands. When you ask it what went wrong with a Bot or a Session, a model without tools reads that history, and only you get the answer, as a card. `@sei` itself never sees it, because text in there may be made to mislead it. It can suggest a new Bot, another harness or model for one, or a pause. Nothing of that happens before you agree.
+
+If `@sei` itself does not answer, nothing depends on it: `sei doctor` checks the machine, `sei feed` has the card about it, and `sei bot reset @sei --reason "<text>"` starts it over.
+
 ### Hand Work to Another Bot
 
 A Task or a Goal is led by one Bot: at first the project's coordinator, or the Bot that suggested it. Have another one lead it, also while it runs:

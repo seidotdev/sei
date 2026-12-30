@@ -63,6 +63,7 @@ mod session;
 mod steps;
 mod takeover;
 mod trace;
+mod upkeep;
 mod workspaces;
 pub use retry::{ClosedAttempt, JournalRecord, RetryBilling, RetryEvidenceSource};
 mod repos;

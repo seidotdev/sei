@@ -6,7 +6,7 @@ use super::{
     project::{NOW, new_id},
     race, results, review,
     session::{self, OBSERVED},
-    tools,
+    tools, upkeep,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -107,7 +107,21 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 option("approve", "Start it over", None),
                 option("deny", "Leave it as it is", None),
             ];
-            (options, json!({ "stuck": true, "reason": reason }), 0)
+            let again = match &agent {
+                Some(bot) => upkeep::again(db, bot)?,
+                None => false,
+            };
+            (
+                options,
+                json!({ "stuck": true, "reason": reason, "again": again }),
+                0,
+            )
+        } else if asked["plan"].is_object() {
+            let options = vec![option("approve", "Do it", None), option("deny", "No", None)];
+            (options, json!({ "plan": asked["plan"] }), 0)
+        } else if asked["look"].is_object() {
+            let options = vec![option("deny", "Put it away", None)];
+            (options, json!({ "look": asked["look"] }), 0)
         } else {
             let place = match &agent {
                 Some(agent) => gates::place(db, agent)?,
@@ -134,11 +148,15 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             let options = vec![option("approve", yes, None), option("deny", no, None)];
             (options, details, waiting_for(db, task.as_deref())?)
         };
+        // One that is still looked into has nothing to read yet.
+        let look = &details["look"];
+        let needs_you =
+            !look.is_object() || look["answer"].is_string() || look["failed"].is_string();
         cards.push(versioned(FeedCard {
             card_id: id,
             kind: "gate".into(),
             version: String::new(),
-            needs_you: true,
+            needs_you,
             title,
             project_id,
             work_item_id: task,

@@ -4,16 +4,16 @@ use super::{
     Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handoff,
     inputs, memory, origins, patrols,
     project::{NOW, new_id, root_segment},
-    race, session, ways,
+    race, session, upkeep, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, DeviceId, PhysicalSessionId, ProjectId, WorkItemId},
+    id::{AgentId, DeviceId, GateId, PhysicalSessionId, ProjectId, WorkItemId},
     policy::{AGENT, DiaryReadGrant},
     sanitize::canonical_content_sha256,
     store::{
-        BotChange, BotDraft, BotStore, BotView, Choice, DispatchGrant, Finding, Proposal, Proposed,
-        RunReport, StoreCaller, StoreResult,
+        BotChange, BotDraft, BotPlan, BotStore, BotView, Choice, DispatchGrant, Finding, LookInto,
+        Proposal, Proposed, RunReport, StoreCaller, StoreResult,
     },
 };
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ const RETRY: &str = "plugin_retry";
 /// Suggestions of one Bot that may wait for an answer at the same time.
 const WAITING: i64 = 20;
 /// Longest a Bot may start work by itself before somebody has to say so again.
-const MOST_DAYS: u32 = 90;
+pub(super) const MOST_DAYS: u32 = 90;
 /// The title of the Task `w` as a Bot gets it: what strangers wrote never enters its conversation.
 pub(super) const TITLE_FOR_BOT: &str =
     "iif(w.origin_role<>'owner','(written by somebody outside)',w.title)";
@@ -132,6 +132,7 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
                     choice: choice(db, &id)?,
                     dispatch: grants(db, &id, START)?,
                     plugin_retry: grants(db, &id, RETRY)?,
+                    restart: upkeep::permission(db, &id)?,
                     proposals: proposals(db, &id)?,
                     reads: reads(db, &id)?,
                     id: id.parse().map_err(|_| StoreError::Reconcile)?,
@@ -233,10 +234,44 @@ fn slug_ok(slug: &str) -> bool {
         && (slug.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &BotDraft) -> Result<BotView> {
+pub(super) fn create(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    new: &BotDraft,
+) -> Result<BotView> {
     let caller = session::caller_key(tx, caller)?;
-    if new.idempotency_key.trim().is_empty()
-        || new.title.trim().is_empty()
+    if new.idempotency_key.trim().is_empty() {
+        return Err(StoreError::InvalidEvent);
+    }
+    let digest = canonical_content_sha256(&serde_json::to_value(new)?)?;
+    if let Some(json) = session::prior_receipt(tx, &caller, &new.idempotency_key, CREATE, &digest)?
+    {
+        return view(tx, &serde_json::from_str::<String>(&json)?);
+    }
+    fits(tx, new)?;
+    let id: AgentId = new_id("agt_");
+    let id = id.to_string();
+    let config = match &new.choice {
+        Some(choice) => serde_json::to_string(choice)?,
+        None => "{}".to_owned(),
+    };
+    let head = root_segment(tx)?;
+    tx.execute(
+        &format!("INSERT INTO agents(id,kind,bot_role,head_segment_id,slug,title,model_config_json,created_at,updated_at)
+         VALUES(?,'bot','specialist',?,?,?,?,{NOW},{NOW})"),
+        (&id, head, &new.slug, new.title.trim(), config),
+    )?;
+    memory::specialty(tx, &id, new.specialty.trim(), &json!({}))?;
+    for project in &new.projects {
+        bind(tx, &id, *project)?;
+    }
+    session::receipt(tx, &caller, &new.idempotency_key, CREATE, &digest, &id)?;
+    view(tx, &id)
+}
+
+/// Why there cannot be such a Bot, if there cannot.
+pub(super) fn fits(tx: &Transaction<'_>, new: &BotDraft) -> Result<()> {
+    if new.title.trim().is_empty()
         || new.title.len() > TITLE
         || new.specialty.len() > TEXT
         || (new.choice.as_ref()).is_some_and(|c| c.provider.trim().is_empty())
@@ -258,11 +293,6 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &BotDraft) -> Result<
             "say what the Bot is for with `--specialty`; it turns down everything else",
         ));
     }
-    let digest = canonical_content_sha256(&serde_json::to_value(new)?)?;
-    if let Some(json) = session::prior_receipt(tx, &caller, &new.idempotency_key, CREATE, &digest)?
-    {
-        return view(tx, &serde_json::from_str::<String>(&json)?);
-    }
     let taken = tx
         .prepare("SELECT 1 FROM agents WHERE slug=?")?
         .exists([&new.slug])?;
@@ -275,24 +305,7 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &BotDraft) -> Result<
     if !new.projects.is_empty() && new.choice.as_ref().is_some_and(elsewhere) {
         return Err(ONLY_TALKS);
     }
-    let id: AgentId = new_id("agt_");
-    let id = id.to_string();
-    let config = match &new.choice {
-        Some(choice) => serde_json::to_string(choice)?,
-        None => "{}".to_owned(),
-    };
-    let head = root_segment(tx)?;
-    tx.execute(
-        &format!("INSERT INTO agents(id,kind,bot_role,head_segment_id,slug,title,model_config_json,created_at,updated_at)
-         VALUES(?,'bot','specialist',?,?,?,?,{NOW},{NOW})"),
-        (&id, head, &new.slug, new.title.trim(), config),
-    )?;
-    memory::specialty(tx, &id, new.specialty.trim(), &json!({}))?;
-    for project in &new.projects {
-        bind(tx, &id, *project)?;
-    }
-    session::receipt(tx, &caller, &new.idempotency_key, CREATE, &digest, &id)?;
-    view(tx, &id)
+    Ok(())
 }
 
 fn bind(tx: &Transaction<'_>, bot: &str, project: ProjectId) -> Result<()> {
@@ -408,7 +421,7 @@ pub(super) fn turned_down(tx: &Transaction<'_>, task: &str) -> Result<()> {
     Ok(())
 }
 
-fn change(
+pub(super) fn change(
     tx: &Transaction<'_>,
     by: &StoreCaller,
     device: Option<DeviceId>,
@@ -484,6 +497,7 @@ fn change(
                 revoke(tx, &id, &project_id.to_string(), what, "withdrawn")?;
             }
         }
+        BotChange::Restart { days } => upkeep::permit(tx, device, &before, *days)?,
         BotChange::ReadTask { task_id, allow } => {
             if before.role == sei_types::schema::BotRole::SpaceCoordinator {
                 return Err(StoreError::CannotRun(
@@ -880,6 +894,42 @@ impl BotStore for StorePool {
     async fn remind(&self, turn: PhysicalSessionId, input: &str) -> StoreResult<Option<String>> {
         let input = input.to_owned();
         self.queued(move |tx| super::open_work::remind(tx, turn, &input))
+            .await
+    }
+
+    async fn restart_bot(&self, turn: PhysicalSessionId, bot: AgentId) -> StoreResult<()> {
+        self.queued(move |tx| upkeep::restart_asked(tx, turn, bot))
+            .await
+    }
+
+    async fn plan_bot(&self, turn: PhysicalSessionId, plan: BotPlan) -> StoreResult<GateId> {
+        self.queued(move |tx| upkeep::plan(tx, turn, &plan)).await
+    }
+
+    async fn look_into(
+        &self,
+        turn: PhysicalSessionId,
+        about: AgentId,
+        question: &str,
+    ) -> StoreResult<GateId> {
+        let question = question.to_owned();
+        self.queued(move |tx| upkeep::look_into(tx, turn, about, &question))
+            .await
+    }
+
+    async fn to_look_into(&self) -> StoreResult<Vec<LookInto>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(upkeep::looks))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn looked_into(
+        &self,
+        gate: GateId,
+        answer: std::result::Result<String, String>,
+    ) -> StoreResult<()> {
+        self.queued(move |tx| upkeep::looked(tx, gate, &answer))
             .await
     }
 

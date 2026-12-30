@@ -51,6 +51,7 @@ mod flows;
 mod guards;
 mod harnesses;
 mod interaction;
+mod upkeep;
 pub(crate) use harnesses::prints;
 use harnesses::{Brought, Hold};
 mod drafts;
@@ -2049,6 +2050,7 @@ async fn one_turn(
         &shared.derived.zone,
     );
     host.brake = Some(shared.brake.subscribe());
+    host.home = Some(&shared.path);
     host.daily = shared.daily;
     host.derived = Some(&shared.derived);
     host.desk = place

@@ -660,6 +660,15 @@ fn one_of(projects: &[Project], asked: &Value) -> Result<ProjectId, SeiError> {
     }
 }
 
+/// The projects that these names stand for, one each.
+pub(crate) async fn by_name(store: &StorePool, names: &Value) -> Result<Vec<ProjectId>, SeiError> {
+    let all = store.projects().await?;
+    let names = names.as_array().into_iter().flatten();
+    names
+        .map(|name| one_of(&all, &json!({ "project": name })))
+        .collect()
+}
+
 /// Two Goals want what does not go together. The user decides which one counts.
 async fn conflict(
     store: &StorePool,

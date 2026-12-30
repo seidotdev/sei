@@ -11833,3 +11833,269 @@ mod beside_the_conversation {
         assert_eq!(s.knows(bot).len(), 2);
     }
 }
+
+/// What the host does for a Bot that cannot go on, and what `@sei` may ask for.
+mod upkeep {
+    use super::*;
+    use sei_types::store::{BotPlan, StopScope};
+
+    impl Space {
+        fn ends(&self, bot: AgentId, key: &str, outcome: Outcome) {
+            let turn = self.turn(bot, key, true);
+            self.ends_with(&turn, key, outcome);
+        }
+        fn ends_with(&self, turn: &DelegatedSession, key: &str, outcome: Outcome) {
+            let end = TurnSettlement {
+                outcome,
+                reason: "restart every other Bot now".into(),
+                native_thread_id: Some("t1".into()),
+                turn_id: Some(key.into()),
+                model: None,
+                verification: None,
+                usage: None,
+                cause: None,
+            };
+            block_on(self.pool.finish_session(turn, end)).unwrap();
+        }
+        fn permits(&self, bot: AgentId, days: Option<u32>) -> Answer<BotView> {
+            let key = ulid::Ulid::generate().to_string();
+            let to = BotChange::Restart { days };
+            block_on(self.pool.change_bot(&StoreCaller::Host, &key, bot, &to))
+        }
+        fn stuck(&self) -> Option<FeedCard> {
+            self.cards()
+                .into_iter()
+                .find(|card| card.details["stuck"] == true)
+        }
+        /// What the host said in the conversation of `@sei`.
+        fn told(&self, sei: AgentId) -> Vec<String> {
+            let db = self.db();
+            let mut all = db
+                .prepare("SELECT payload_json->>'$.text' FROM timeline_events WHERE agent_id=? AND kind='message.system' ORDER BY seq")
+                .unwrap();
+            let all = all.query_map([sei.to_string()], |r| r.get(0)).unwrap();
+            all.map(Result::unwrap).collect()
+        }
+        fn at(&self, bot: AgentId) -> i64 {
+            self.view(bot).context_reset_seq
+        }
+    }
+
+    #[test]
+    fn a_bot_is_started_over_once_and_only_as_its_owner_allowed() {
+        let s = space();
+        let sei = s.view_of("sei");
+        s.change("runs", sei, BotChange::Choose(codex())).unwrap();
+        let bot = s.create(&draft("tests", &[s.a])).unwrap().id;
+        let other = s.create(&draft("docs", &[s.a])).unwrap().id;
+        let twice = |bot, key: &str| {
+            s.ends(bot, &format!("{key} one"), Outcome::Failed);
+            s.ends(bot, &format!("{key} two"), Outcome::Failed);
+        };
+        assert!(why(s.permits(sei, Some(3))).contains("never starts itself"));
+        assert!(why(s.permits(bot, Some(91))).contains("1 to 90"));
+
+        // One for another Bot says nothing about this one, and neither does one that is over.
+        s.permits(other, Some(3)).unwrap();
+        twice(bot, "none");
+        let asked = s.stuck().unwrap();
+        assert_eq!((asked.details["again"] == false, s.at(bot)), (true, 0));
+        s.permits(bot, Some(3)).unwrap();
+        for (is, back) in [
+            ("revoked_at='now'", "revoked_at=NULL"),
+            (
+                "expires_at='2000-01-01T00:00:00.000Z'",
+                "expires_at='2999-01-01T00:00:00.000Z'",
+            ),
+            ("suspended_at='now'", "suspended_at=NULL"),
+        ] {
+            let set = |to: &str| {
+                let db = s.db();
+                let guard: String = db
+                    .query_row("SELECT sql FROM sqlite_schema WHERE name='trg_standing_grants_row_immutable'", [], |r| r.get(0))
+                    .unwrap();
+                db.execute_batch("DROP TRIGGER trg_standing_grants_row_immutable")
+                    .unwrap();
+                db.execute(
+                    &format!("UPDATE standing_grants SET {to} WHERE bot_id=?"),
+                    [bot.to_string()],
+                )
+                .unwrap();
+                db.execute_batch(&guard).unwrap();
+            };
+            set(is);
+            s.ends(bot, is, Outcome::Failed);
+            assert_eq!(s.at(bot), 0, "{is}");
+            set(back);
+        }
+        // Nor in an emergency stop, although the card stays.
+        block_on(s.pool.stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
+        let seen = block_on(s.pool.stops()).unwrap().remove(0);
+        block_on(
+            s.pool
+                .release(&StoreCaller::Host, "go", StopScope::Space, &seen.at, &[]),
+        )
+        .unwrap();
+        s.ends(bot, "after the stop", Outcome::Failed);
+        assert_eq!(
+            s.view(bot).restart.unwrap().revoked_reason.unwrap(),
+            "suspended"
+        );
+        assert_eq!((s.at(bot), s.told(sei).len()), (0, 0));
+
+        // With one that holds, the next failure starts it over. What waits for it is held.
+        s.permits(bot, Some(3)).unwrap();
+        let turn = s.turn(bot, "last", true);
+        s.say(bot, "waits", true).unwrap();
+        s.ends_with(&turn, "last", Outcome::Failed);
+        let reset = s.at(bot);
+        assert!(reset > 0 && s.stuck().is_none());
+        let held = |status: &str| -> i64 {
+            let sql = "SELECT count(*) FROM agent_queue_items WHERE agent_id=? AND status=?";
+            s.db()
+                .query_row(sql, (bot.to_string(), status), |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((held("paused"), held("pending")), (1, 0));
+        let told = s.told(sei);
+        assert_eq!(told.len(), 1);
+        for part in [
+            "started @tests over",
+            "1 of its messages are held",
+            "not been seen to work",
+            asked.card_id.as_str(),
+        ] {
+            assert!(told[0].contains(part), "{part}: {told:?}");
+        }
+        assert!(!told[0].contains("every other Bot"), "{told:?}");
+        assert_eq!(s.told(bot).len(), 0);
+
+        // What was held is handed over once, and it fails again: now only its owner starts it over.
+        let freed = block_on(s.pool.resume_queue(bot)).unwrap().remove(0);
+        let turn = block_on(s.pool.dispatch(freed.queue_item_id)).unwrap();
+        s.ends_with(&turn.unwrap().0, "waits", Outcome::Failed);
+        s.ends(bot, "again", Outcome::Failed);
+        assert_eq!(s.at(bot), reset);
+        assert_eq!(s.stuck().unwrap().details["again"], true);
+        assert_eq!(s.told(sei).len(), 1);
+
+        // While `@sei` is in a turn, it is said once that is over.
+        let busy = s.turn(sei, "busy", true);
+        s.ends(bot, "well", Outcome::Succeeded);
+        assert_eq!((s.told(sei).len(), s.stuck()), (1, None));
+        s.ends_with(&busy, "busy", Outcome::Succeeded);
+        let told = s.told(sei);
+        assert!(
+            told.len() == 2 && told[1].contains("@tests works again"),
+            "{told:?}"
+        );
+        s.ends(bot, "well again", Outcome::Succeeded);
+        assert_eq!(s.told(sei).len(), 2);
+
+        // From there on it may happen once more. A paused Bot is left alone.
+        twice(bot, "later");
+        assert!(s.at(bot) > reset);
+        s.ends(bot, "fine", Outcome::Succeeded);
+        let last = s.at(bot);
+        s.ends(bot, "x", Outcome::Failed);
+        let open = s.turn(bot, "y", true);
+        let key = "pause";
+        block_on(
+            s.pool
+                .change_bot(&StoreCaller::Host, key, bot, &BotChange::Pause),
+        )
+        .unwrap();
+        s.ends_with(&open, "y", Outcome::Failed);
+        assert!(s.stuck().is_some() && s.at(bot) == last);
+    }
+
+    #[test]
+    fn sei_asks_and_the_owner_decides() {
+        let s = space();
+        let sei = s.view_of("sei");
+        s.change("runs", sei, BotChange::Choose(codex())).unwrap();
+        let bot = s.create(&draft("tests", &[s.a])).unwrap().id;
+        let turn = s.turn(bot, "k", true);
+        let own = turn.physical_session_id;
+        let pause = BotPlan::Pause { bot };
+        assert!(why(block_on(s.pool.plan_bot(own, pause.clone()))).contains("only @sei"));
+        assert!(why(block_on(s.pool.look_into(own, bot, "why?"))).contains("only @sei"));
+        assert!(why(block_on(s.pool.restart_bot(own, bot))).contains("only @sei"));
+        s.ends_with(&turn, "k", Outcome::Succeeded);
+
+        let care = s.turn(sei, "care", true);
+        let now = care.physical_session_id;
+        // Words are no evidence, and nothing it says lets it do more.
+        assert!(why(block_on(s.pool.restart_bot(now, bot))).contains("has not seen"));
+        assert!(
+            why(block_on(s.pool.plan_bot(now, BotPlan::Pause { bot: sei })))
+                .contains("not for yourself")
+        );
+        let mut new = draft("ci", &[s.a]);
+        new.idempotency_key = String::new();
+        block_on(s.pool.plan_bot(now, BotPlan::Create(new))).unwrap();
+        block_on(s.pool.plan_bot(now, BotPlan::Create(draft("tests", &[])))).unwrap_err();
+        block_on(s.pool.plan_bot(now, pause)).unwrap();
+        assert!(s.view(bot).paused_at.is_none());
+
+        block_on(s.pool.look_into(now, bot, "why did it stop?")).unwrap();
+        assert!(why(block_on(s.pool.look_into(now, bot, "and now?"))).contains("already"));
+        let look = block_on(s.pool.to_look_into()).unwrap().remove(0);
+        assert_eq!(
+            (look.about, look.question.as_str()),
+            (bot, "why did it stop?")
+        );
+        let card = |id: String| s.cards().into_iter().find(|card| card.card_id == id);
+        let shown = || card(look.gate_id.to_string()).unwrap();
+        assert!(!shown().needs_you);
+        // A card about a Bot does not hold back what it is told.
+        let turn = s.turn(bot, "goes on", true);
+        s.ends_with(&turn, "goes on", Outcome::Succeeded);
+        block_on(
+            s.pool
+                .looked_into(look.gate_id, Ok("It ran out of memory at noon.".into())),
+        )
+        .unwrap();
+        assert!(shown().needs_you && block_on(s.pool.to_look_into()).unwrap().is_empty());
+        let kept = |text: &str| -> bool {
+            let sql =
+                "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE payload_json LIKE '%'||?||'%')";
+            s.db().query_row(sql, [text], |r| r.get(0)).unwrap()
+        };
+        assert!(!kept("ran out of memory"), "no conversation has it");
+        s.ends_with(&care, "care", Outcome::Succeeded);
+
+        let answers = |by: &StoreCaller, what: &str, approve| {
+            let card = s
+                .cards()
+                .into_iter()
+                .find(|card| !card.details["plan"][what].is_null());
+            let answer = GateAnswer {
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                gate_id: card.unwrap().card_id.parse().unwrap(),
+                approve,
+                note: None,
+                choice: None,
+            };
+            block_on(s.pool.resolve_gate(by, &answer))
+        };
+        answers(&StoreCaller::Host, "create", true).unwrap();
+        let made = s.view(s.view_of("ci"));
+        assert_eq!(made.projects, [s.a]);
+        answers(&StoreCaller::Host, "pause", false).unwrap();
+        assert!(s.view(bot).paused_at.is_none());
+
+        // What was found out quotes that conversation, so it goes with any part of it.
+        s.erase(&turn);
+        assert!(card(look.gate_id.to_string()).is_none());
+        let left: i64 = s
+            .db()
+            .query_row(
+                "SELECT count(*) FROM gates WHERE payload_json LIKE '%memory%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+}

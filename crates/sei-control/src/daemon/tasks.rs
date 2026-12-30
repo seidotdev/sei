@@ -1172,6 +1172,7 @@ async fn leads(shared: &Arc<Shared>, steady: bool) -> Result<(), SeiError> {
         return Ok(());
     }
     beside::look(shared).await?;
+    upkeep::look(shared).await?;
     let mut woken: Vec<_> = (shared.store.wake_leads().await?.into_iter())
         .map(|wake| wake.lead)
         .collect();

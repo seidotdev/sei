@@ -5120,7 +5120,7 @@ pub trait NativeStore {
 }
 
 /// A new specialist Bot. It is the same Bot wherever it is created from.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BotDraft {
     #[serde(skip)]
     pub idempotency_key: String,
@@ -5160,6 +5160,11 @@ pub enum BotChange {
     ProposeFirst {
         project_id: crate::id::ProjectId,
     },
+    /// Sei may start this Bot over once it saw it fail again and again, for so many days, or no
+    /// longer.
+    Restart {
+        days: Option<u32>,
+    },
     /// It may look up what was said and done in the runs of this Task, or no longer.
     ReadTask {
         task_id: crate::id::WorkItemId,
@@ -5187,6 +5192,35 @@ pub struct DispatchGrant {
     pub revoked_reason: Option<String>,
 }
 
+/// That Sei may start one Bot over without asking.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RestartGrant {
+    pub id: String,
+    pub model: String,
+    pub expires_at: String,
+    /// Why it no longer holds, if it does not.
+    pub revoked_reason: Option<String>,
+}
+
+/// What `@sei` suggests to do about the Bots, for the owner to decide.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotPlan {
+    Create(BotDraft),
+    Choose { bot: AgentId, choice: Choice },
+    Pause { bot: AgentId },
+}
+
+/// Something that `@sei` wants looked into apart from its conversation.
+#[derive(Clone, Debug)]
+pub struct LookInto {
+    pub gate_id: crate::id::GateId,
+    pub sei: AgentId,
+    /// The Bot or Session whose history is read.
+    pub about: AgentId,
+    pub question: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BotView {
     pub id: AgentId,
@@ -5201,6 +5235,8 @@ pub struct BotView {
     pub dispatch: Vec<DispatchGrant>,
     /// Where it may have paused work of plugins tried again.
     pub plugin_retry: Vec<DispatchGrant>,
+    /// Whether it may be started over by itself.
+    pub restart: Option<RestartGrant>,
     /// Tasks it proposed that wait for an answer.
     pub proposals: Vec<crate::id::WorkItemId>,
     /// Tasks whose history it may read.
@@ -5514,6 +5550,29 @@ pub trait BotStore {
     /// What a Bot's running turn has to be told in front of its `input`, once its vendor replaced
     /// the conversation by a summary: all that is still open. It is on record then.
     async fn remind(&self, turn: PhysicalSessionId, input: &str) -> StoreResult<Option<String>>;
+    /// Have a Bot started over that Sei saw fail, if its owner allowed it. Only for `@sei`.
+    async fn restart_bot(&self, turn: PhysicalSessionId, bot: AgentId) -> StoreResult<()>;
+    /// Ask the owner for a new Bot, or for another state of one. Only for `@sei`.
+    async fn plan_bot(
+        &self,
+        turn: PhysicalSessionId,
+        plan: BotPlan,
+    ) -> StoreResult<crate::id::GateId>;
+    /// Have something looked into, for the owner to read. Only for `@sei`.
+    async fn look_into(
+        &self,
+        turn: PhysicalSessionId,
+        about: AgentId,
+        question: &str,
+    ) -> StoreResult<crate::id::GateId>;
+    /// What nobody has looked into yet.
+    async fn to_look_into(&self) -> StoreResult<Vec<LookInto>>;
+    /// What came of it, or why nothing did.
+    async fn looked_into(
+        &self,
+        gate: crate::id::GateId,
+        answer: Result<String, String>,
+    ) -> StoreResult<()>;
     /// Sessions of the Bot and its own conversation that still take a turn.
     async fn at_work_for(&self, bot: AgentId) -> StoreResult<Vec<AgentId>>;
     /// Add to a Task of the Bot what the user has just said about it, word for word.

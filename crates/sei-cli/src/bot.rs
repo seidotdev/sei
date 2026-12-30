@@ -165,6 +165,18 @@ pub enum Policy {
         bot: String,
         permission: String,
     },
+    /// Let Sei start this Bot over once it saw two turns in a row fail and end its conversation,
+    /// or no longer. Its model then has nothing of the conversation; what was only said there may
+    /// have to be said again. Its history, notes and Tasks stay, and your messages wait for you.
+    Restart {
+        bot: String,
+        /// How long this holds, on the model that the Bot has now.
+        #[arg(long, value_name = "N", default_value_t = 30)]
+        days: u32,
+        /// Ask first again.
+        #[arg(long, conflicts_with = "days")]
+        withdraw: bool,
+    },
     /// Let it do things by itself in one project, or have it ask again. Each permission is given
     /// by itself and holds for the model that the Bot has now.
     Set {
@@ -427,7 +439,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             done.map_err(fail)?;
             let slug = text(&bot, "slug");
             println!("@{slug} starts over with your next message");
-            println!("what waited is held; `sei session queue list {slug}` shows it");
+            println!("what waited is held; `sei session queue list @{slug}` shows it");
         }
         Bot::Pause { bot } => {
             let done = change(home, &bot, json!({ "change": "pause" })).await?;
@@ -461,6 +473,16 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             Policy::Restore { bot, permission } => {
                 by_a_person().map_err(fail)?;
                 let params = json!({ "change": "restore", "grant_id": permission });
+                dispatch(&change(home, &bot, params).await?);
+            }
+            Policy::Restart {
+                bot,
+                days,
+                withdraw,
+            } => {
+                by_a_person().map_err(fail)?;
+                let days = (!withdraw).then_some(days);
+                let params = json!({ "change": "restart", "days": days });
                 dispatch(&change(home, &bot, params).await?);
             }
             Policy::Set {
@@ -670,6 +692,24 @@ fn show(bot: &Value) {
 
 /// Each project with what the Bot may do there.
 fn dispatch(bot: &Value) {
+    let restart = &bot["restart"];
+    match restart["revoked_reason"].as_str() {
+        _ if restart.is_null() => {}
+        None => println!(
+            "  started over by itself if it fails twice in a row on {}, until {}: {}",
+            line(text(restart, "model")),
+            text(restart, "expires_at"),
+            line(text(restart, "id"))
+        ),
+        Some("suspended") => println!(
+            "  an emergency stop suspended {}, by which it was started over by itself",
+            line(text(restart, "id"))
+        ),
+        Some(why) => println!(
+            "  you are asked before it is started over: the permission is {}",
+            line(&why.replace('_', " "))
+        ),
+    }
     if all(&bot["projects"]).next().is_none() {
         println!("  no projects: it only answers");
     }

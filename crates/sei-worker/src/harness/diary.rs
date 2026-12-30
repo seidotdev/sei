@@ -437,6 +437,37 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                 schema: schema(json!({ "flow": text("The work's ID") }), &["flow"]),
             },
             Tool {
+                name: "sei_maintain",
+                description: "Only for @sei: keep the Space in order. `do` is one of: \
+                    `status`, how this machine, its coding agents and its Bots are; \
+                    `guide`, what this version of Sei says about its commands, with `topic` for one \
+                    part and without it for the list of them; \
+                    `look_into`, have what went wrong with the Bot or Session in `about` read through \
+                    with your `question`. The user gets the answer as a card, and you never do, for \
+                    what is said there may be made to mislead you; \
+                    `restart`, start the Bot in `about` over, which works only if Sei itself saw it \
+                    fail and the user allowed it beforehand; \
+                    `suggest`, ask the user for a new Bot, for what one runs on, or to pause one, with \
+                    `change` as `create`, `choose` or `pause`. Never repeat what was refused.",
+                schema: schema(
+                    json!({
+                        "do": json!({ "type": "string",
+                            "enum": ["status", "guide", "look_into", "restart", "suggest"] }),
+                        "topic": text("Words of a heading of the guide"),
+                        "about": text("A Bot as `@name`, or a Session by its ID"),
+                        "question": text("What to find out"),
+                        "change": json!({ "type": "string", "enum": ["create", "choose", "pause"] }),
+                        "name": text("Of the new Bot, in small letters, digits and hyphens"),
+                        "specialty": text("What the new Bot is for; it turns down all else"),
+                        "projects": json!({ "type": "array", "items": { "type": "string" },
+                            "description": "Where the new Bot may work: IDs, exact names or Git URLs" }),
+                        "harness": text("`codex` or `claude`"),
+                        "model": text("One of its models, if not its own choice"),
+                    }),
+                    &["do"],
+                ),
+            },
+            Tool {
                 name: "sei_report_conflict",
                 description: "Two Goals ask for things that contradict each other, so that Tasks \
                     of one would undo or prevent what the other wants. The user is asked which \

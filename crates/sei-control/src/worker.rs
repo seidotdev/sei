@@ -1251,6 +1251,8 @@ pub(crate) struct TurnHost<'a> {
     pub code: Option<(std::path::PathBuf, String)>,
     /// What finds the results that others share.
     pub derived: Option<&'a crate::derived::Derived>,
+    /// The folder of the Space, for what `@sei` is told of this machine.
+    pub home: Option<&'a std::path::Path>,
     /// Takes the panels of an agent that runs somewhere else.
     pub panels: Option<crate::daemon::Taker>,
     /// What the turn began to be paid with, if this daemon chose that.
@@ -1299,6 +1301,7 @@ impl<'a> TurnHost<'a> {
             clean: None,
             aside: None,
             desk: None,
+            home: None,
             derived: None,
             panels: None,
             account: None,
@@ -1494,6 +1497,12 @@ impl<'a> TurnHost<'a> {
                             return Err(invalid("no such tool"));
                         };
                         crate::ways::code(root, commit, clean, asked).await
+                    }
+                    Some("sei_maintain") => {
+                        let (Some(home), Some(clean)) = (self.home, &self.bot) else {
+                            return Err(invalid("no such tool"));
+                        };
+                        crate::upkeep::answer(self.store, self.session, (home, clean), asked).await
                     }
                     tool => match &self.bot {
                         Some(redactor) => {
