@@ -93,6 +93,21 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             options.push(option("both", "They fit together: go on with both", None));
             let holds = conflict["holds"].as_array().map_or(0, Vec::len);
             (options, conflict, holds as i64)
+        } else if let Some(seq) = asked["stuck"]["seq"].as_i64() {
+            // Read each time, so that what was purged is gone from here too.
+            let reason: Option<String> = db
+                .query_row(
+                    &format!("SELECT {OBSERVED}->>'$.reason' FROM timeline_events e WHERE e.seq=? AND e.codec=0"),
+                    [seq],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let options = vec![
+                option("approve", "Start it over", None),
+                option("deny", "Leave it as it is", None),
+            ];
+            (options, json!({ "stuck": true, "reason": reason }), 0)
         } else {
             let place = match &agent {
                 Some(agent) => gates::place(db, agent)?,

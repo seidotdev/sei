@@ -10,8 +10,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
-    schema::{ActorKind, GateStatus, GrantTarget},
-    store::{Asked, GateAnswer, GateAnswered, GateView, QUESTION, StoreCaller, StoreResult},
+    schema::{ActorKind, GateStatus, GrantTarget, Permission},
+    store::{
+        Asked, ContextReset, GateAnswer, GateAnswered, GateView, QUESTION, StoreCaller, StoreResult,
+    },
 };
 use serde_json::{Value, json};
 
@@ -75,6 +77,59 @@ fn say(tx: &Transaction<'_>, agent: &str, kind: &str, payload: Value) -> Result<
         tx,
         head,
         vec![branch::fact(new_id("evt_"), ActorKind::System, what)?],
+    )?;
+    Ok(())
+}
+
+/// This many turns of a Bot in a row that ended its thread, for no reason that waiting or signing in
+/// helps with, and a person is asked whether to start it over.
+const STUCK: i64 = 2;
+
+/// A turn of `agent` failed and took its thread with it, as the event `settled` says. The Bot cannot
+/// help itself then: whatever makes the model fail may be in what it is given each time.
+pub(super) fn stuck(tx: &Transaction<'_>, agent: &str, settled: &str) -> Result<()> {
+    let observed = session::OBSERVED;
+    let bot: Option<(i64, i64)> = tx
+        .query_row(
+            &format!(
+                "SELECT a.context_reset_seq,s.seq FROM agents a JOIN timeline_events s ON s.id=?2
+                 WHERE a.id=?1 AND a.kind='bot'
+                   AND NOT EXISTS(SELECT 1 FROM gates g WHERE g.agent_id=a.id AND g.status='pending' AND g.payload_json->'$.stuck' IS NOT NULL)
+                   AND (SELECT count(*) FILTER (WHERE status='failed' AND outcome='failed') FROM (
+                     SELECT p.status,{observed}->>'$.outcome' outcome FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
+                     WHERE p.agent_id=a.id AND e.kind='execution.observed' AND e.actor_kind='system' AND e.codec=0
+                       AND {observed}->>'$.scope'='turn' AND {observed}->>'$.phase' IN ('settled','observation_lost')
+                       AND {observed}->>'$.outcome'<>'not_run'
+                       AND e.seq>max(a.context_reset_seq,coalesce((SELECT max(g.payload_json->>'$.stuck.seq') FROM gates g WHERE g.agent_id=a.id),0))
+                     ORDER BY e.seq DESC LIMIT {STUCK}))={STUCK}"
+            ),
+            (agent, settled),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((previous_seq, seq)) = bot else {
+        return Ok(());
+    };
+    let id: GateId = new_id("gat_");
+    let stuck = json!({ "previous_seq": previous_seq, "seq": seq });
+    tx.execute(
+        &format!(
+            "INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
+             VALUES(?,?,'question','owner','A Bot fails each time. Start its conversation over?',?,{NOW})"
+        ),
+        (id.to_string(), agent, json!({ "stuck": stuck }).to_string()),
+    )?;
+    Ok(())
+}
+
+/// It works again, or somebody started it over already.
+pub(super) fn unstuck(tx: &Transaction<'_>, agent: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE gates SET status='cancelled',resolved_at={NOW}
+             WHERE agent_id=? AND status='pending' AND payload_json->'$.stuck' IS NOT NULL"
+        ),
+        [agent],
     )?;
     Ok(())
 }
@@ -149,14 +204,15 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         bool,
         Option<String>,
         bool,
+        Option<i64>,
     );
-    let (status, run, duty, agent, task, action, conflict, question): Row = tx
+    let (status, run, duty, agent, task, action, conflict, question, stuck): Row = tx
         .query_row(
             "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id,
                payload_json->>'$.request_sha256' IS NOT NULL,payload_json->'$.conflict',
-               COALESCE(payload_json->>'$.requests[0].tool'='question',0) FROM gates WHERE id=?",
+               COALESCE(payload_json->>'$.requests[0].tool'='question',0),payload_json->>'$.stuck.previous_seq' FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
@@ -188,9 +244,15 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         (Some(_), _) => return Err(StoreError::CannotRun(UNDECIDED)),
         (None, Some(_)) => return Err(StoreError::CannotRun("this is approved or denied")),
     }
-    let waiting = [run.is_some(), duty.is_some(), action, conflict.is_some()];
+    let waiting = [
+        run.is_some(),
+        duty.is_some(),
+        action,
+        conflict.is_some(),
+        stuck.is_some(),
+    ];
     if waiting.into_iter().filter(|w| *w).count() != 1
-        || (task.is_none() && !action && conflict.is_none())
+        || (task.is_none() && !action && conflict.is_none() && stuck.is_none())
     {
         return Err(nothing);
     }
@@ -222,6 +284,26 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     governance::resolve(tx, said.gate_id, GateStatus::Pending, status, kept)?;
     if said.approve && action {
         channels::approved(tx, &id)?;
+    }
+    if let Some(previous_seq) = stuck.filter(|_| said.approve) {
+        // It takes what `bot.reset_context` takes.
+        if let StoreCaller::Device { id, member_id } = caller {
+            let auth = authorization::device_authority(tx, *id, member_id)?;
+            auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
+        }
+        let request = ContextReset {
+            idempotency_key: id.clone(),
+            agent_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
+            task: None,
+            previous_seq,
+            reason: "it failed each time, and somebody agreed to this in Feed".into(),
+        };
+        branch::reset(tx, &StoreCaller::Host, &request).map_err(|e| match e {
+            StoreError::Conflict => {
+                StoreError::CannotRun("a turn of this Bot is still open; stop it first")
+            }
+            e => e,
+        })?;
     }
     let mut ran = None;
     if let Some(run) = &run {

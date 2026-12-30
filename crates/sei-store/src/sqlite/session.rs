@@ -1,6 +1,6 @@
 //! Sessions a project's coordinator delegates a turn to.
 use super::{
-    Result, StoreError, StorePool, attachments, authorization, duties, estop, group_commit,
+    Result, StoreError, StorePool, attachments, authorization, duties, estop, gates, group_commit,
     handoff, hosts,
     project::{NOW, new_id},
     seal, steps,
@@ -906,6 +906,11 @@ fn settle(
         &format!("UPDATE physical_sessions SET native_thread_id=coalesce(?,native_thread_id),model=coalesce(model,?),status=?,updated_at={NOW} WHERE id=?"),
         (native, end.model.as_deref(), ended, physical.to_string()),
     )?;
+    if end.outcome == Outcome::Succeeded {
+        gates::unstuck(tx, &session.to_string())?;
+    } else if (end.outcome, ended) == (Outcome::Failed, "failed") {
+        gates::stuck(tx, &session.to_string(), &settled.to_string())?;
+    }
     if !unsent {
         super::usage::record(tx, session, physical, end.usage.as_ref())?;
         tx.execute(

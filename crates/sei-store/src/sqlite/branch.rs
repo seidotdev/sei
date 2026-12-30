@@ -582,7 +582,11 @@ fn rewind(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionRewind) -> Re
 
 /// The model starts over: from here on nothing older reaches it, and the same Task, Session and
 /// run go on. Whatever was spent or tried so far still counts.
-fn reset(tx: &Transaction<'_>, caller: &StoreCaller, req: &ContextReset) -> Result<ResetDone> {
+pub(super) fn reset(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    req: &ContextReset,
+) -> Result<ResetDone> {
     let caller = session::caller_key(tx, caller)?;
     let request = serde_json::to_value(req)?;
     let (digest, prior) = done(tx, &caller, &req.idempotency_key, RESET, &request)?;
@@ -677,6 +681,7 @@ pub(super) fn restart(
     purge::invalidate_bindings(tx, &[agent])?;
     tx.execute("UPDATE agents SET status='idle' WHERE id=?", [&id])?;
     queue::pause(tx, agent)?;
+    super::gates::unstuck(tx, &id)?;
     Ok((event, seq))
 }
 

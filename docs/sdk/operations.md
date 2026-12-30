@@ -186,7 +186,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `feed.watch` | observe | `workspace.read` | `cards?`, `filter?`, `limit?` | With `"cards": true`, the same as `feed.list` in `dev.sei.feed.cards`, now and each time that it changed. `dev.sei.feed.notice` tells what is worth a notice, also without `cards` |
 | `feed.respond` | command | `gate.approve` | `card_id`, `version`, `choice`, `note?` | Answer a card |
 | `gate.list` | query | `workspace.read` * | `gate_id?`, `pending?` | What agents asked to do, or asked you |
-| `gate.resolve` | command | `gate.approve` | `gate_id`, `answer`, `note?` | `answer` is `approve` or `deny`, or for two Goals that contradict each other the ID of the one that goes on, or `both`. The answer to a question goes in `note` |
+| `gate.resolve` | command | `gate.approve` | `gate_id`, `answer`, `note?` | `answer` is `approve` or `deny`, or for two Goals that contradict each other the ID of the one that goes on, or `both`. The answer to a question goes in `note`. To `approve` the card of a Bot that fails each time starts its conversation over, and takes `workspace.manage` for the Space as well |
 | `feed.guesses` | query | `automation.manage` * |  | How often an optional guess would have been right |
 | `attention.get` | query | `workspace.read` * |  | Whether you are away, and what happened meanwhile |
 | `attention.set_mode` | command | `access.manage` * | `mode`, `budget_microusd?`, `max_workers?` | `active`, or `afk` with what may be used while you are away |

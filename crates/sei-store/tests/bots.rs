@@ -22,17 +22,17 @@ use sei_types::{
         WorkItemKind,
     },
     store::{
-        BotChange, BotDraft, BotView, CallAnswer, CallProof, ChannelDraft, ChannelEvent, Choice,
-        ConflictSide, ContextReset, CutPoint, DelegatedSession, DiaryQuery, DraftChange, DraftEdit,
-        DraftView, DueFlow, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard, Finding,
-        GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, Maker, Most, NewCall,
-        NewEvent, NewFinding, NextPart, NextStep, PanelButton, PanelContent, PanelView, PartFact,
-        PluginContent, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget,
-        PushRegistration, PushState, QueueInput, RaceStart, ResultPage, Review, RoundEnd, Rule,
-        RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption, SessionRewind,
-        Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn, StoreCaller, Subject,
-        Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact, When, Woken, Wording,
-        WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        BotChange, BotDraft, BotView, CallAnswer, CallProof, Cause, ChannelDraft, ChannelEvent,
+        Choice, ConflictSide, ContextReset, CutPoint, DelegatedSession, DiaryQuery, DraftChange,
+        DraftEdit, DraftView, DueFlow, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard,
+        Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, Maker, Most,
+        NewCall, NewEvent, NewFinding, NextPart, NextStep, PanelButton, PanelContent, PanelView,
+        PartFact, PluginContent, ProjectRegistration, Proposal, Proposed, PurgeRequest,
+        PurgeTarget, PushRegistration, PushState, QueueInput, RaceStart, ResultPage, Review,
+        RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
+        SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn,
+        StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact,
+        When, Woken, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -1979,6 +1979,119 @@ fn a_bot_started_over_is_told_what_is_open_and_not_what_was_said() {
         assert!(!told.contains(not), "{not}: {told}");
     }
     assert_eq!(remind(&turn), None, "it is on record");
+}
+
+#[test]
+fn a_bot_that_fails_each_time_is_started_over_from_one_card() {
+    use Permission::{GateApprove, WorkspaceManage, WorkspaceWrite};
+    use sei_types::schema::{DeviceGrant, GrantTarget, Permission};
+    let s = space();
+    let bot = s.create(&draft("tests", &[s.a])).unwrap().id;
+    let turn = |key: &str, outcome, cause| {
+        let turn = s.turn(bot, key, true);
+        let end = TurnSettlement {
+            outcome,
+            reason: format!("the model said no to {key}"),
+            native_thread_id: Some("t1".into()),
+            turn_id: Some(key.into()),
+            model: None,
+            verification: None,
+            usage: None,
+            cause,
+        };
+        block_on(s.pool.finish_session(&turn, end)).unwrap();
+    };
+    let fails = |key: &str| turn(key, Outcome::Failed, None);
+    let answer = |by: &StoreCaller, card: &FeedCard, approve| {
+        let answer = GateAnswer {
+            idempotency_key: ulid::Ulid::generate().to_string(),
+            gate_id: card.card_id.parse().unwrap(),
+            approve,
+            note: None,
+            choice: None,
+        };
+        block_on(s.pool.resolve_gate(by, &answer))
+    };
+    let card = || {
+        let mut cards = s.cards();
+        cards.retain(|card| card.details["stuck"] == true);
+        assert!(cards.len() < 2, "{cards:?}");
+        cards.pop()
+    };
+
+    // Waiting or signing in helps with these, and a turn that ends well starts the count again.
+    turn("limited", Outcome::Failed, Some(Cause::RateLimited));
+    turn("limited again", Outcome::Failed, Some(Cause::RateLimited));
+    fails("one");
+    assert_eq!(card(), None);
+    turn("fine", Outcome::Succeeded, None);
+    fails("two");
+    assert_eq!(card(), None);
+    fails("three");
+    let asked = card().unwrap();
+    assert_eq!(asked.details["reason"], "the model said no to three");
+    assert_eq!(asked.lead, Some(bot.to_string()));
+
+    // One card is enough. The Bot still takes messages, and one that works takes the card back.
+    fails("four");
+    assert_eq!(card().unwrap().card_id, asked.card_id);
+    turn("works", Outcome::Succeeded, None);
+    assert_eq!(card(), None);
+    let late = answer(&StoreCaller::Host, &asked, true).unwrap_err();
+    assert_eq!(late.code, ErrorCode::CardClosed);
+
+    // A no is a no until it fails as often again.
+    fails("five");
+    fails("six");
+    answer(&StoreCaller::Host, &card().unwrap(), false).unwrap();
+    assert_eq!(s.view(bot).context_reset_seq, 0);
+    fails("seven");
+    assert_eq!(card(), None);
+    fails("eight");
+    let asked = card().unwrap();
+
+    // A yes starts it over, but not under a turn that is open.
+    let open = s.turn(bot, "nine", true);
+    assert!(why(answer(&StoreCaller::Host, &asked, true)).contains("still open"));
+    s.end(&open, Outcome::Failed);
+    // A device needs what it takes to start a Bot over by name.
+    let whole = GrantTarget::Space(block_on(s.pool.space_id()).unwrap());
+    let device = |n: char, rights: &[Permission]| {
+        let id = paired(&s, n);
+        let rights = (rights.iter()).map(|&permission| DeviceGrant {
+            permission,
+            target: whole,
+        });
+        block_on(s.pool.set_access(id, rights.collect(), None)).unwrap();
+        StoreCaller::Device {
+            id,
+            member_id: "owner".into(),
+        }
+    };
+    let few = device('V', &[GateApprove, WorkspaceWrite]);
+    let refused = answer(&few, &asked, true).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ScopeForbidden);
+    assert_eq!(s.view(bot).context_reset_seq, 0);
+    let manager = device('W', &[GateApprove, WorkspaceWrite, WorkspaceManage]);
+    answer(&manager, &asked, true).unwrap();
+    let reset = s.view(bot).context_reset_seq;
+    assert!(reset > 0);
+    assert_eq!(card(), None);
+
+    // Started over some other way, there is nothing left to ask.
+    fails("ten");
+    assert_eq!(card(), None);
+    fails("eleven");
+    assert!(card().is_some());
+    let request = ContextReset {
+        idempotency_key: "r".into(),
+        agent_id: bot,
+        task: None,
+        previous_seq: reset,
+        reason: "by hand".into(),
+    };
+    block_on(s.pool.reset_context(&StoreCaller::Host, &request)).unwrap();
+    assert_eq!(card(), None);
 }
 
 #[test]
