@@ -1034,6 +1034,7 @@ fn a_bot_in_two_projects_takes_nothing_from_one_into_the_other() {
     let goal = tasks::create(home, &demo, &["--kind", "goal", "Release"]);
     let part = |project: &str, title| tasks::create(home, project, &["--goal", &goal, title]);
     let (here, there) = (part(&demo, "Demo part"), part(&other, "Other part"));
+    good(&["tasks", "edit", &here, "--objective", "WHAT-IT-IS-FOR"]);
     // The part in the other project was led by the Bot of that one.
     for id in [&goal, &there] {
         let (plan, _) = good(&["tasks", "lead", id, "tester"]);
@@ -1051,6 +1052,7 @@ fn a_bot_in_two_projects_takes_nothing_from_one_into_the_other() {
         "{board}"
     );
     assert!(board.contains("other_projects"), "{board}");
+    assert!(board.contains("WHAT-IT-IS-FOR"), "{board}");
     for (id, own) in [(&here, true), (&there, false)] {
         let of = ask(&["--project", "demo"], "sei_board", json!({ "task": id }));
         assert_eq!(of.contains("another project"), !own, "{of}");

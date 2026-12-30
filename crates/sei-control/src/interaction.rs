@@ -454,6 +454,7 @@ const COMMANDS: &[&str] = &[
     "plugin.unbind",
     "plugin.unhook",
     "plugin.update",
+    "project.adopt",
     "project.apply",
     "project.approve_config",
     "project.archive",

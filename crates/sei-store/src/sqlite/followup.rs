@@ -8,7 +8,7 @@ use super::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::AgentId,
-    store::{GoesOn, LedTo, StoreResult},
+    store::{GoOnFrom, GoesOn, LedTo, StoreResult},
 };
 
 const OVER: &str = "what this Session was for is done, so it takes no more input. Ask about it with \
@@ -84,12 +84,14 @@ pub(super) fn again(tx: &Transaction<'_>, id: &str) -> Result<()> {
 }
 
 /// Something new that goes on from `from`, a Task or a Session with one, towards `goal`: in which
-/// Session, and why not in the one that there is. `apart`: somebody wants another one.
+/// Session, and why not in the one that there is. `apart`: somebody wants another one. `same`: they
+/// want that one, also if its model has to read all of that anew.
 pub(super) fn plan(
     db: &Connection,
     from: &str,
     goal: Option<&str>,
     apart: Option<&str>,
+    same: bool,
 ) -> Result<GoesOn> {
     let task: String = db
         .prepare_cached(
@@ -159,7 +161,11 @@ pub(super) fn plan(
     let because = match (&session, apart) {
         (_, Some(why)) => Some(why.to_owned()),
         (None, _) => Some("it never ran".to_owned()),
-        (Some(session), None) => unfit(db, &task, session, &plan)?.map(str::to_owned),
+        (Some(session), None) => match unfit(db, &task, session, &plan)? {
+            None if !same => heavy(db, session)?,
+            because => because,
+        }
+        .map(str::to_owned),
     };
     match because {
         None => plan.session_id = plan.was_in,
@@ -233,15 +239,38 @@ fn unfit(
     })
 }
 
-/// `own` was just made to go on from `from`.
+/// Why a new Session takes less of what the user pays for than this one, which could go on. A model
+/// reads all of its context at every turn, and at a small part of the price only while its provider
+/// still keeps that.
+// shortcut: how long that is was measured for these two on one machine; measure again when a
+// provider changes it, and for others once somebody runs them a lot.
+fn heavy(db: &Connection, session: &str) -> Result<Option<&'static str>> {
+    let reasons = [
+        "it has been idle for so long that its model would read all it holds anew",
+        "it holds a lot already, which its model would read again at every step",
+    ];
+    let found: Option<u8> = db
+        .prepare_cached(
+            "SELECT CASE WHEN (julianday('now')-julianday(p.updated_at))*86400>CASE p.provider WHEN 'codex' THEN 3600 ELSE 300 END THEN 0
+               WHEN u.context_tokens>100000 THEN 1 END
+             FROM physical_sessions p LEFT JOIN usage_attempts u ON u.attempt_id=p.id WHERE p.agent_id=? ORDER BY p.ordinal DESC LIMIT 1",
+        )?
+        .query_row([session], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(found.map(|at| reasons[usize::from(at)]))
+}
+
+/// `own` was just made to go on from `on`.
 pub(super) fn begin(
     tx: &Transaction<'_>,
     own: &str,
     from: &str,
     goal: Option<&str>,
-    apart: bool,
+    on: &GoOnFrom,
 ) -> Result<()> {
-    let plan = plan(tx, from, goal, apart.then_some("another one was asked for"))?;
+    let apart = on.apart.then_some("another one was asked for");
+    let plan = plan(tx, from, goal, apart, on.same)?;
     if let Some(lead) = plan.lead {
         tx.execute(
             "UPDATE work_items SET owner_agent_id=? WHERE id=?",
@@ -283,8 +312,9 @@ impl super::StorePool {
         from: String,
         goal: Option<String>,
         apart: Option<String>,
+        same: bool,
     ) -> StoreResult<GoesOn> {
-        self.reading(move |db| plan(db, &from, goal.as_deref(), apart.as_deref()))
+        self.reading(move |db| plan(db, &from, goal.as_deref(), apart.as_deref(), same))
             .await
     }
 

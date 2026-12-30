@@ -108,6 +108,7 @@ async fn make(
         goes_on: item(params, "goes_on_from")?.map(|task| sei_types::store::GoOnFrom {
             task,
             apart: params["new_session"] == true,
+            same: params["same_session"] == true,
         }),
     };
     let id = match from {
@@ -153,8 +154,9 @@ pub(super) async fn go_on_from(
     };
     let goal = item(params, "goal_id")?.map(|id| id.to_string());
     let apart = (params["new_session"] == true).then(|| "another one was asked for".to_owned());
-    let plan = |apart| shared.store.goes_on_from(from.clone(), goal.clone(), apart);
-    let mut plan = match plan(apart).await? {
+    let same = params["same_session"] == true;
+    let planned = |apart| (shared.store).goes_on_from(from.clone(), goal.clone(), apart, same);
+    let mut plan = match planned(apart).await? {
         on if on.session_id.is_none() => on,
         on => {
             let place = on
@@ -163,7 +165,7 @@ pub(super) async fn go_on_from(
             let place = shared.store.workspace(place).await?;
             match Path::new(&place.root_path).exists() {
                 true => on,
-                false => plan(Some("its files are gone".to_owned())).await?,
+                false => planned(Some("its files are gone".to_owned())).await?,
             }
         }
     };
@@ -203,7 +205,7 @@ pub(super) async fn go_on_from(
     let task = shared.store.work_items(task).await?.pop();
     // Something may have come in between, and what counts is what was made.
     if task.is_some_and(|task| task.session_id.is_none()) && plan.session_id.is_some() {
-        told["goes_on"] = json!(shared.store.goes_on_from(from, goal, None).await?);
+        told["goes_on"] = json!(planned(None).await?);
     }
     told["work_item_id"] = made["work_item_id"].clone();
     told["redacted"] = made["redacted"].clone();
@@ -569,7 +571,9 @@ async fn accept(
             };
             crate::ways::reader(&choice.provider)?;
             let commit = begins(shared, project, task_id).await?;
-            let workspace = folder(shared, project, &task).await?;
+            let at = shared.path.join("reading").join(&task.id);
+            let once = format!("reads/{}", task.id);
+            let workspace = folder(shared, project, at, once, &task.title).await?;
             let ready = reads(shared, project, &workspace, choice.clone(), commit).await?;
             (ready, Some(choice))
         }
@@ -721,17 +725,18 @@ async fn begins(shared: &Shared, project: ProjectId, id: WorkItemId) -> Result<S
     shared.store.begins_at(id, &head.await?).await
 }
 
-/// The empty folder that a Task works in which has no files.
-async fn folder(
+/// The empty folder `at`, for what has no files to begin with.
+pub(super) async fn folder(
     shared: &Shared,
     project: ProjectId,
-    task: &WorkItemView,
+    at: std::path::PathBuf,
+    once: String,
+    title: &str,
 ) -> Result<sei_types::store::WorkspaceView, SeiError> {
-    let at = shared.path.join("reading").join(&task.id);
     let asked = sei_types::store::WorkspaceCreate {
-        idempotency_key: format!("reads/{}", task.id),
+        idempotency_key: once,
         project_id: project,
-        title: task.title.clone(),
+        title: title.into(),
         kind: CheckoutKind::Directory,
         root_path: at.to_string_lossy().into_owned(),
         branch: None,

@@ -56,6 +56,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `project.remove` | command | `workspace.manage` * | `project_id` | Take a project off the list. Its files and history stay |
 | `project.restore` | command | `workspace.manage` * | `project_id` | Put it back. What was archived comes back paused |
 | `project.archive` | command | `workspace.manage` * | `project_id` | Stop its work and put it away. Its schedules rest, and the permissions given for it end |
+| `project.adopt` | command | `workspace.manage` * | `target`, `project_id?`, `title?` | Give the Session `target`, which belongs to no project, to that project, or make its folder a new one called `title` |
 | `project.settings` | command | `workspace.manage` * | `project_id`, `title?`, `harness?`, `model?`, `effort?`, `any_harness?`, `goes_on_after_limit?`, `quiet?` | What new work of the project runs on, whether it goes on by itself after a usage limit, and whether you hear of ordinary progress. Without anything to change it only tells |
 | `project.inspect` | query | `workspace.manage` * | `project_id` | The project's own configuration, its `config_sha256` and whether you approved it |
 | `project.approve_config` | command | `workspace.manage` * | `project_id`, `config_sha256` | Approve exactly that configuration |
@@ -119,7 +120,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.edit` | command | `automation.manage` * | `work_item_id`, `title?`, `objective?`, `done_when?`, `ongoing?`, `verify?`, `repair_attempts?` | Change its text. A run that is under way keeps the old one |
 | `work_item.update` | command | `automation.manage` * | `work_item_id`, `depends_on?`, `not_depends_on?`, `goal_id?`, `max_open?`, `max_drafts?`, `budget?`, `share_results?` | Change what it waits for, belongs to or may cost |
 | `work_item.copy` | command | `automation.manage` * | `work_item_id`, `title?`, `draft?` | New work with the same text |
-| `session.continue` | command | `automation.manage` * | `target`, `content`, `title?`, `goal_id?`, `done_when?`, `verify?`, `repair_attempts?`, `new_session?`, `dry_run?` | Make a Task that goes on from one that is done. `target` is that Task or its Session. `goes_on` in the answer has the `session_id` it goes on in, or says `because` of what it gets a new one. With `dry_run` nothing is made. Start it with `work_item.run_again`, with `on` set to `goes_on.from` if `goes_on.undelivered` is true |
+| `session.continue` | command | `automation.manage` * | `target`, `content`, `title?`, `goal_id?`, `done_when?`, `verify?`, `repair_attempts?`, `new_session?`, `same_session?`, `dry_run?` | Make a Task that goes on from one that is done. `target` is that Task or its Session. `goes_on` in the answer has the `session_id` it goes on in, or says `because` of what it gets a new one. With `dry_run` nothing is made. Start it with `work_item.run_again`, with `on` set to `goes_on.from` if `goes_on.undelivered` is true |
 | `work_item.resume` | command | `automation.manage` * | `work_item_id` | Let something go on that Sei held back by itself: a check that became [quieter](../guide/triggers.md#how-a-check-does-over-time), a suggestion that was set aside, or a schedule that stopped |
 | `work_item.run_again` | command | `automation.manage` * | `work_item_id`, `harness?`, `model?`, `effort?`, `workspace_id?`, `on?`, `sandbox?`, `pass_env?`, `fresh_context?`, `reviewed?`, `background?` | Start it, for the first time or again. One that was done is open again. `on` names another Task whose files it goes on with. `fresh_context` says why the conversation starts anew |
 | `run.retry` | command | `automation.manage` * | `run_id`, `pass_env?`, `background?` | Try a run that failed once more, exactly as it was |
@@ -191,7 +192,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `session.move` | command | `system.control` * | `session_id`, `worker` | Move a Session to another machine |
 | `agent.export_native` | command | `system.control` * | `target`, `to`, `out?`, `dry_run?` | Write the conversation as a file of another coding CLI, on the machine of the Space |
 | `agent.import_native` | command | `system.control` * | `from`, `path`, `project_id`, `workspace_id?`, `bot?` | Take in a conversation of a coding CLI |
-| `usage.get` | query | `workspace.read` | `target?`, `provider?`, `by?` | What was used. `by` is `model`, `day`, `goal` or `purpose` |
+| `usage.get` | query | `workspace.read` | `target?`, `provider?`, `by?`, `project_id?`, `since?` | What was used. `by` is `model`, `day`, `project`, `goal`, `task` or `purpose`. By `project`, each has `part`: `coordination` or `execution`. `since` is a day, such as `2026-12-30` |
 | `account.list` | query | `workspace.read` * |  | The accounts of coding CLIs, and when their limits end |
 | `account.rotate` | command | `access.manage` * | `harness` | Go on with the next account |
 | `account.reopen` | command | `access.manage` * | `harness`, `account?` | Use an account again before its limit ends |

@@ -5408,6 +5408,55 @@ fn a_program_gets_one_draft_for_one_key_for_good() {
 }
 
 #[test]
+fn whoever_leads_a_task_sees_what_it_assumes_and_what_it_asks_while_it_runs() {
+    let s = space();
+    let (id, run) = s.at_work(&task(&s, "moves"));
+    let lead = view_of(&s, id).bot_id.unwrap();
+    let seen = || {
+        let all = block_on(s.pool.reports(lead))
+            .unwrap()
+            .remove(&id.to_string());
+        let of = all.unwrap_or_default();
+        let titles: Vec<_> = of.found.into_iter().map(|(_, title)| title).collect();
+        (titles, of.asks)
+    };
+    assert_eq!(seen(), (vec![], vec![]));
+    let first = s
+        .finds(&run.session, &noted("Assumes: v2 is live"))
+        .unwrap();
+    s.finds(&run.session, &noted("Lacks: the staging key"))
+        .unwrap();
+    let corrected = NewFinding {
+        replaces: Some(first.result),
+        ..noted("Assumes: v3 is live")
+    };
+    s.finds(&run.session, &corrected).unwrap();
+    let ask = |id: &str, status: &str| {
+        let sql = "INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,status,created_at)
+            VALUES('gat_'||?1,?2,'question','owner',?1,'{}',?3,'now')";
+        let agent = run.session.session_id.to_string();
+        s.db().execute(sql, (id, agent, status)).unwrap();
+    };
+    ask("Which region?", "pending");
+    ask("Answered", "approved");
+    let found = ["Assumes: v3 is live", "Lacks: the staging key"].map(String::from);
+    assert_eq!(seen(), (found.to_vec(), vec!["Which region?".to_owned()]));
+
+    // Not once it is closed, nor what a stranger can have written.
+    let is = |set: &str| {
+        let sql = format!("UPDATE work_items SET {set} WHERE id=?");
+        s.db().execute(&sql, [id.to_string()]).unwrap();
+    };
+    s.db()
+        .execute_batch("DROP TRIGGER trg_work_items_origin_role_immutable")
+        .unwrap();
+    is("origin_role='unknown'");
+    assert_eq!(seen(), (vec![], vec![]));
+    is("origin_role='owner',lifecycle='parked'");
+    assert_eq!(seen(), (vec![], vec![]));
+}
+
+#[test]
 fn whoever_leads_a_task_sees_the_check_that_was_run_on_what_it_left() {
     let s = space();
     let id = s.add(&task(&s, "checked"));
@@ -12547,6 +12596,7 @@ mod going_on {
                 goes_on: Some(sei_types::store::GoOnFrom {
                     task: from,
                     apart: false,
+                    same: false,
                 }),
                 ..task(self, key)
             })
@@ -12558,7 +12608,7 @@ mod going_on {
 
         /// Why it would not go on in the same Session.
         fn because(&self, from: impl ToString) -> Option<String> {
-            block_on(self.pool.goes_on_from(from.to_string(), None, None))
+            block_on(self.pool.goes_on_from(from.to_string(), None, None, false))
                 .unwrap()
                 .because
         }
@@ -12641,7 +12691,7 @@ mod going_on {
             s.because(first).unwrap(),
             "it goes on with another Task now"
         );
-        let open = block_on(s.pool.goes_on_from(session.to_string(), None, None));
+        let open = block_on(s.pool.goes_on_from(session.to_string(), None, None, false));
         assert!(why(open).contains("still open"));
 
         let run = s.run(second, "second").unwrap();
@@ -12681,7 +12731,7 @@ mod going_on {
         let to = |goal: WorkItemId| {
             let plan = s
                 .pool
-                .goes_on_from(task.to_string(), Some(goal.to_string()), None);
+                .goes_on_from(task.to_string(), Some(goal.to_string()), None, false);
             block_on(plan).unwrap()
         };
         assert_eq!(to(goal).session_id, Some(session));
@@ -12768,6 +12818,54 @@ mod going_on {
     }
 
     #[test]
+    fn a_session_that_would_be_read_anew_or_holds_a_lot_only_goes_on_if_somebody_says_so() {
+        let s = space();
+        let goal = s.goal("goal");
+        let (task, session) = s.done(Some(goal), "first");
+        let plan = |same: bool| {
+            let plan = s.pool.goes_on_from(task.to_string(), None, None, same);
+            block_on(plan).unwrap()
+        };
+        let is = |set: &str| {
+            let sql = format!("UPDATE physical_sessions SET {set} WHERE agent_id=?");
+            assert_eq!(s.db().execute(&sql, [session.to_string()]).unwrap(), 1);
+        };
+        let ago = |provider: &str, seconds: u32| {
+            is(&format!(
+                "provider='{provider}',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-{seconds} seconds')"
+            ));
+        };
+        for (provider, warm, cold) in [("claude", 200, 400), ("codex", 3000, 4000)] {
+            ago(provider, warm);
+            assert_eq!(plan(false).session_id, Some(session), "{provider}");
+            ago(provider, cold);
+            let new = plan(false);
+            assert!(new.because.unwrap().contains("idle"), "{provider}");
+            assert_eq!(new.session_id, None);
+            assert_eq!(plan(true).session_id, Some(session), "{provider}");
+        }
+        // What is made is what was shown.
+        assert_eq!(view_of(&s, s.next(task, None, "new")).session_id, None);
+
+        ago("codex", 0);
+        let holds = |tokens: u32| {
+            let sql = "INSERT INTO usage_attempts(attempt_id,agent_id,provider,model,context_tokens,usage_status,occurred_at)
+                SELECT id,agent_id,provider,'m',?2,'reported',updated_at FROM physical_sessions WHERE agent_id=?1
+                ON CONFLICT(attempt_id) DO UPDATE SET context_tokens=excluded.context_tokens";
+            s.db().execute(sql, (session.to_string(), tokens)).unwrap();
+        };
+        holds(90_000);
+        assert_eq!(plan(false).session_id, Some(session));
+        holds(110_000);
+        assert!(plan(false).because.unwrap().contains("holds a lot"));
+        assert_eq!(plan(true).session_id, Some(session));
+        // Nobody can have it go on where something else speaks against that.
+        let away = "UPDATE workspaces SET archived_at='now' WHERE id=(SELECT workspace_id FROM agents WHERE id=?)";
+        s.db().execute(away, [session.to_string()]).unwrap();
+        assert!(plan(true).because.unwrap().contains("put away"));
+    }
+
+    #[test]
     fn what_a_check_of_one_task_said_is_not_what_the_next_one_in_its_session_shows() {
         let s = space();
         let goal = s.goal("goal");
@@ -12790,6 +12888,7 @@ mod going_on {
             goes_on: Some(sei_types::store::GoOnFrom {
                 task: first,
                 apart: false,
+                same: false,
             }),
             ..task(&s, "second")
         });
@@ -14674,6 +14773,178 @@ mod projects {
             };
             block_on(self.pool.stop(&StoreCaller::Host, key, scope)).unwrap()
         }
+    }
+
+    #[test]
+    fn what_has_no_project_gets_one_as_it_is_and_never_another() {
+        use sei_types::store::{Adopt, LOOSE};
+        let s = space();
+        let registration = |key: &str, root: &str| ProjectRegistration {
+            idempotency_key: key.into(),
+            canonical_key: key.into(),
+            kind: ProjectKind::Folder,
+            title: "Found".into(),
+            root_path: format!("{S}/{root}"),
+        };
+        let loose =
+            block_on((s.pool).register_project(&StoreCaller::Host, &registration(LOOSE, "loose")));
+        let loose = loose.unwrap().project_id;
+        let place = |key: &str| {
+            let new = WorkspaceCreate {
+                idempotency_key: key.into(),
+                project_id: loose,
+                title: "w".into(),
+                managed: false,
+                kind: CheckoutKind::Directory,
+                root_path: format!("{S}/loose/{key}"),
+                branch: None,
+                base_ref: None,
+                repos: None,
+            };
+            let made = block_on(s.pool.create_workspace(&StoreCaller::Host, &new));
+            made.unwrap().workspace_id
+        };
+        let asks = |key: &str, workspace_id| {
+            let new = SessionDelegation {
+                attach: Vec::new(),
+                idempotency_key: key.into(),
+                workspace_id,
+                title: "t".into(),
+                provider: "codex".into(),
+                model: None,
+                effort: None,
+                prompt: "look".into(),
+                verify: None,
+            };
+            block_on(s.pool.delegate_session(&StoreCaller::Host, &new)).unwrap()
+        };
+        let gives = |turn: &DelegatedSession, to: &Adopt| {
+            block_on(s.pool.adopt(&StoreCaller::Host, turn.session_id, to))
+        };
+        let one = |sql: &str, id: &dyn ToString| -> String {
+            (s.db().query_row(sql, [id.to_string()], |r| r.get(0))).unwrap()
+        };
+        let new = Adopt::New(registration("dir:found", "loose/first"));
+
+        // Everything in the folder goes, so all of it has to be at rest.
+        let first = place("first");
+        let turn = asks("ask", first);
+        assert!(why(gives(&turn, &new)).contains("still open"));
+        s.end(&turn, Outcome::Succeeded);
+        let work = s.add(&WorkItemDraft {
+            project_id: loose,
+            ..task(&s, "work")
+        });
+        let run = s.run_in(work, "r", first).unwrap();
+        assert!(why(gives(&turn, &new)).contains("still open"));
+        s.ran(run, Outcome::Succeeded);
+        s.db()
+            .execute(
+                "INSERT INTO effect_receipts(id,operation_id,agent_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
+                 VALUES('eff_1','op',?,'send','x',printf('%064d',1),'{}','unknown','now','now')",
+                [turn.session_id.to_string()],
+            )
+            .unwrap();
+        assert!(why(gives(&turn, &new)).contains("whether something it sent arrived"));
+        s.db()
+            .execute("UPDATE effect_receipts SET state='sent'", [])
+            .unwrap();
+        // Nothing was made for what was refused.
+        let known = || block_on(s.pool.projects()).unwrap().len();
+        assert_eq!(known(), 3);
+
+        let found = gives(&turn, &new).unwrap();
+        let of = "SELECT project_id FROM agents WHERE id=?";
+        assert_eq!(one(of, &turn.session_id), found.project_id.to_string());
+        let of = "SELECT project_id||owner_agent_id||bound_agent_id FROM work_items WHERE id=?";
+        let its = one(of, &work);
+        assert!(its.starts_with(&format!("{}{}", found.project_id, found.coordinator_id)));
+        let at = "SELECT c.root_path||h.project_id FROM workspaces w JOIN checkouts c ON c.id=w.checkout_id JOIN project_hosts h ON h.id=c.project_host_id WHERE w.id=?";
+        let at = one(at, &first);
+        assert_eq!(at, format!("{S}/loose/first{}", found.project_id));
+        // It goes on there, and the answer to a lost request is the same.
+        assert_eq!(gives(&turn, &new).unwrap(), found);
+        assert_eq!(known(), 4);
+        assert!(why(gives(&turn, &Adopt::Into(s.b))).contains("stays there"));
+
+        // Into one that is there, but not into one that is put away.
+        let second = asks("again", place("second"));
+        s.end(&second, Outcome::Failed);
+        assert!(why(gives(&second, &Adopt::Into(loose))).contains("archived"));
+        s.pauses("p", s.b);
+        block_on(s.pool.archive_project(&StoreCaller::Host, s.b)).unwrap();
+        assert!(why(gives(&second, &Adopt::Into(s.b))).contains("archived"));
+        assert_eq!(gives(&second, &Adopt::Into(s.a)).unwrap().project_id, s.a);
+
+        // What keeps the rest is no project of anybody.
+        let gone = block_on(s.pool.remove_project(&StoreCaller::Host, loose));
+        assert!(why(gone).contains("until you give it one"));
+    }
+
+    #[test]
+    fn what_a_project_used_is_told_apart_and_nothing_shared_is_counted_for_it() {
+        use sei_types::store::{UsageBy, UsageQuery};
+        let s = space();
+        let bot = s.create(&draft("reviewer", &[s.a, s.b])).unwrap().id;
+        let speaks = |who, key: &str, scope: Option<Vec<ProjectId>>| {
+            let turn = s.turn(who, key, true);
+            let to = "UPDATE physical_sessions SET scope_json=? WHERE id=?";
+            let scope = scope.map(|of| json!(of).to_string());
+            s.db()
+                .execute(to, (scope, turn.physical_session_id.to_string()))
+                .unwrap();
+            s.end(&turn, Outcome::Succeeded);
+        };
+        speaks(s.coordinator(), "lead", None);
+        speaks(bot, "of one", Some(vec![s.a]));
+        speaks(bot, "of both", Some(vec![s.a, s.b]));
+        speaks(bot, "of none", Some(vec![]));
+        let mine = s.add(&task(&s, "mine"));
+        s.runs(mine, "r", Outcome::Succeeded);
+
+        let ask = |by, project, since: Option<&str>| {
+            let of = UsageQuery {
+                by,
+                project,
+                since: since.map(str::to_owned),
+                zone: "UTC".into(),
+                ..UsageQuery::default()
+            };
+            block_on(s.pool.usage(of))
+        };
+        let turns = |by, project| -> Vec<_> {
+            let all = ask(by, project, None).unwrap().into_iter();
+            all.map(|t| {
+                (
+                    t.group.unwrap_or_default(),
+                    t.part.unwrap_or_default(),
+                    t.turns,
+                )
+            })
+            .collect()
+        };
+        let a = s.a.to_string();
+        let row = |of: &str, part: &str, turns| (of.to_owned(), part.to_owned(), turns);
+        let its = [row(&a, "coordination", 2), row(&a, "execution", 1)];
+        let mut all = turns(UsageBy::Project, None);
+        all.sort();
+        // With what a Bot that is gone was asked before.
+        assert_eq!(all[0], row("", "coordination", 3));
+        assert_eq!(all[1..], its);
+        assert_eq!(turns(UsageBy::Project, Some(s.a)), its);
+        assert!(turns(UsageBy::Project, Some(s.b)).is_empty());
+        let tasks = turns(UsageBy::Task, Some(s.a));
+        assert!(tasks.contains(&row(&mine.to_string(), "", 1)), "{tasks:?}");
+        assert!(
+            ask(UsageBy::Day, None, Some("2999-01-01"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            ask(UsageBy::Day, None, Some("2020-01-01")).unwrap()[0].turns,
+            6
+        );
+        assert!(ask(UsageBy::Day, None, Some("yesterday")).is_err());
     }
 
     #[test]

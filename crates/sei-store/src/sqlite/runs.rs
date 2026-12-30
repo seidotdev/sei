@@ -245,7 +245,7 @@ pub(super) fn create(
     let own = id.to_string();
     super::results::begin(tx, &own)?;
     if let Some(on) = &new.goes_on {
-        followup::begin(tx, &own, &on.task.to_string(), goal_id.as_deref(), on.apart)?;
+        followup::begin(tx, &own, &on.task.to_string(), goal_id.as_deref(), on)?;
     }
     let after = new.goes_on.as_ref().map(|on| on.task);
     match (new.parent_id.or(new.copied_from).or(new.from_task)).or(after) {
@@ -1040,8 +1040,9 @@ impl TaskStore for StorePool {
         from: String,
         goal: Option<String>,
         apart: Option<String>,
+        same: bool,
     ) -> StoreResult<GoesOn> {
-        self.planned(from, goal, apart).await
+        self.planned(from, goal, apart, same).await
     }
 
     async fn delegate(

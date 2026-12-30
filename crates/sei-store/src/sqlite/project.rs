@@ -7,8 +7,8 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{GrantTarget, Permission},
     store::{
-        ProjectRegistration, ProjectSettings, ProjectState, ProjectStore, RegisteredProject,
-        SpaceInit, StoreCaller, StoreResult,
+        Adopt, LOOSE, ProjectRegistration, ProjectSettings, ProjectState, ProjectStore,
+        RegisteredProject, SpaceInit, StoreCaller, StoreResult,
     },
 };
 use serde_json::json;
@@ -263,8 +263,111 @@ fn register(
     Ok(registered)
 }
 
+fn load_any(tx: &Transaction<'_>, id: &str) -> Result<Option<String>> {
+    let key = "SELECT canonical_key FROM projects WHERE id=?";
+    Ok(tx.query_row(key, [id], |r| r.get(0)).optional()?)
+}
+
+/// What moves is what one folder holds: every Session in it, and the Tasks of these.
+fn adopt(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    session: &str,
+    to: &Adopt,
+) -> Result<RegisteredProject> {
+    authorize(tx, caller)?;
+    let (workspace, from): (String, String) = tx
+        .query_row(
+            "SELECT workspace_id,project_id FROM agents WHERE id=? AND kind='session' AND deleted_at IS NULL",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::Conflict)?;
+    if load_any(tx, &from)?.as_deref() != Some(LOOSE) {
+        let is = load(tx, &from)?;
+        // It was done, and the answer got lost.
+        let done = match to {
+            Adopt::Into(id) => is.project_id == *id,
+            Adopt::New(new) => is.canonical_key == new.canonical_key,
+        };
+        return match done {
+            true => Ok(is),
+            false => Err(StoreError::CannotRun(
+                "it belongs to a project already, and stays there; share a result of it with the other project instead",
+            )),
+        };
+    }
+    let its = "SELECT id FROM work_items WHERE bound_agent_id IN (SELECT id FROM agents WHERE workspace_id=?1) OR workspace_id=?1";
+    let holds = |sql: String| -> Result<bool> {
+        Ok(tx.query_row(&format!("SELECT EXISTS({sql})"), [&workspace], |r| r.get(0))?)
+    };
+    let against = [
+        (
+            "SELECT 1 FROM agents WHERE workspace_id=?1 AND status IN ('running','waiting_gate')".to_owned(),
+            "a turn of it is still open; wait for it or stop it first",
+        ),
+        (
+            format!("SELECT 1 FROM runs WHERE outcome IS NULL AND task_id IN ({its})"),
+            "a run of it is not over; wait for it or stop it first",
+        ),
+        (
+            "SELECT 1 FROM effect_receipts WHERE state IN ('pending','sending','unknown')
+               AND agent_id IN (SELECT id FROM agents WHERE workspace_id=?1)".to_owned(),
+            "nobody knows yet whether something it sent arrived; `sei outbound list` shows what to settle first",
+        ),
+        (
+            format!("SELECT 1 FROM work_items w WHERE w.id IN ({its}) AND
+                 (w.goal_id NOT IN ({its}) OR w.parent_id NOT IN ({its}))
+               UNION ALL SELECT 1 FROM work_items w WHERE w.id NOT IN ({its}) AND w.parent_id IN ({its})
+               UNION ALL SELECT 1 FROM work_item_edges d WHERE (d.task_id IN ({its})) <> (d.depends_on_id IN ({its}))"),
+            "it is tied to work in another folder; finish or cancel that first",
+        ),
+    ];
+    for (sql, why) in against {
+        if holds(sql)? {
+            return Err(StoreError::CannotRun(why));
+        }
+    }
+    let project = match to {
+        Adopt::Into(id) => load(tx, &id.to_string())?,
+        Adopt::New(new) => register(tx, caller, new)?,
+    };
+    let id = project.project_id.to_string();
+    let open = "SELECT 1 FROM projects WHERE id=? AND archived_at IS NULL AND canonical_key<>?";
+    if !tx.prepare(open)?.exists((&id, LOOSE))? {
+        return Err(StoreError::CannotRun(
+            "that project is archived or none to work in",
+        ));
+    }
+    // Its duties go to whoever leads it from now on, by themselves.
+    tx.execute(
+        &format!("UPDATE work_items SET project_id=?2,owner_agent_id=?3,updated_at={NOW} WHERE id IN ({its})"),
+        (&workspace, &id, project.coordinator_id.to_string()),
+    )?;
+    tx.execute(
+        &format!("UPDATE agents SET project_id=?2,updated_at={NOW} WHERE workspace_id=?1"),
+        (&workspace, &id),
+    )?;
+    tx.execute(
+        "UPDATE checkouts SET project_host_id=(SELECT ph.id FROM project_hosts ph JOIN hosts h ON h.id=ph.host_id AND h.kind='local' WHERE ph.project_id=?2)
+         WHERE id=(SELECT checkout_id FROM workspaces WHERE id=?1)",
+        (&workspace, &id),
+    )?;
+    tx.execute(
+        &format!("UPDATE workspaces SET project_id=?2,updated_at={NOW} WHERE id=?1"),
+        (&workspace, &id),
+    )?;
+    Ok(project)
+}
+
 /// Its coordinator goes with a project, and so does what was allowed for it.
 fn leave(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    if load_any(tx, id)?.as_deref() == Some(LOOSE) {
+        return Err(StoreError::CannotRun(
+            "what belongs to no project stays until you give it one",
+        ));
+    }
     tx.execute(
         &format!("UPDATE agents SET status='archived',updated_at={NOW} WHERE project_id=? AND bot_role='project_coordinator'"),
         [id],
@@ -551,6 +654,17 @@ impl ProjectStore for StorePool {
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn adopt(
+        &self,
+        caller: &StoreCaller,
+        session: AgentId,
+        to: &Adopt,
+    ) -> StoreResult<RegisteredProject> {
+        let (caller, to) = (caller.clone(), to.clone());
+        self.queued(move |tx| adopt(tx, &caller, &session.to_string(), &to))
+            .await
     }
 
     async fn remove_project(&self, caller: &StoreCaller, id: ProjectId) -> StoreResult<()> {

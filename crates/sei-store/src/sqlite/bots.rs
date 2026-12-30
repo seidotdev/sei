@@ -1078,8 +1078,12 @@ impl BotStore for StorePool {
                     json!({ "command": c["command"], "status": c["status"], "exit_code": c["exit_code"] })
                 });
                 if said.is_some() || check.is_some() {
-                    let told = Vec::new();
-                    reports.insert(task, RunReport { said, check, told });
+                    let report = RunReport {
+                        said,
+                        check,
+                        ..RunReport::default()
+                    };
+                    reports.insert(task, report);
                 }
             }
             // To write to a Session does not take it over, and wakes nobody. Whoever leads it can
@@ -1099,6 +1103,20 @@ impl BotStore for StorePool {
                 if let (task, Some(text)) = row? {
                     reports.entry(task).or_default().told.push(text);
                 }
+            }
+            for (task, one) in super::results::found(db, &bot.to_string())? {
+                reports.entry(task).or_default().found.push(one);
+            }
+            let mut query = db.prepare(
+                "SELECT w.id,g.title FROM work_items w JOIN gates g ON g.agent_id=w.active_agent_id AND g.status='pending'
+                 WHERE w.owner_agent_id=? AND w.origin_role='owner' AND w.lifecycle='open' ORDER BY g.created_at,g.id",
+            )?;
+            let rows = query.query_map([bot.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?))
+            })?;
+            for row in rows {
+                let (task, title) = row?;
+                reports.entry(task).or_default().asks.push(title);
             }
             Ok(reports)
         })

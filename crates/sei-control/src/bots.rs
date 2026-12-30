@@ -24,6 +24,9 @@ use std::sync::Arc;
 const MOST_TASKS: usize = 50;
 /// Most text of a run's report on the board, in bytes.
 const REPORT: usize = 2000;
+/// Most of what an open Task is for, in bytes, and most of what it handed in and asks.
+const FOR: usize = 400;
+const MOST_FOUND: usize = 5;
 /// Most text of the whole board, in bytes. Codex 0.180 cuts the middle out of what is above 40,000.
 const BOARD: usize = 36 * 1024;
 /// Most of that for what the Bot was woken for, with the Tasks and reports that belong to it.
@@ -312,6 +315,7 @@ fn pack(mut whole: Value, woken: Vec<Woken>) -> (Value, Vec<String>) {
                 bare["last_report"] = Value::Null;
                 bare["report_left_out"] = json!(true);
             }
+            (bare.as_object_mut().expect("it was made as one")).remove("for");
             [task, bare]
         })
         .collect();
@@ -593,7 +597,10 @@ async fn board(
             true => FROM_OUTSIDE,
             false => &task.title,
         };
-        json!({ "id": task.id, "title": title, "project": task.project_id, "goal": task.goal_id,
+        let open = !task.outside && task.lifecycle == "open";
+        let what_for = task.objective.as_deref().filter(|_| open);
+        let line = |text: &str| crate::daemon::one_line(text, 200);
+        let mut shown = json!({ "id": task.id, "title": title, "project": task.project_id, "goal": task.goal_id,
             "state": task.lifecycle, "plan": task.plan_status, "waits_for": task.held_back,
             "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
                 "outcome": run.outcome, "ended_at": run.ended_at })),
@@ -606,7 +613,27 @@ async fn board(
             "looks_later": match task.outside {
                 true => Vec::new(),
                 false => task.waits,
-            } })
+            } });
+        // Only where there is something, as there are many Tasks and little room.
+        let found = report.found.iter().take(MOST_FOUND);
+        let found: Vec<_> = found
+            .map(|(result, title)| json!({ "result": result, "title": line(title) }))
+            .collect();
+        let asks = report.asks.iter().take(MOST_FOUND).map(|one| line(one));
+        let went = task.deliveries.iter().map(|one| {
+            json!({ "branch": one.line, "state": one.state, "commit": one.commit, "why": one.reason })
+        });
+        for (name, value) in [
+            ("for", json!(what_for.map(|text| crate::daemon::one_line(text, FOR)))),
+            ("found_so_far", json!(found)),
+            ("asks_the_user", json!(asks.collect::<Vec<_>>())),
+            ("delivered", json!(went.collect::<Vec<_>>())),
+        ] {
+            if !value.is_null() && value != json!([]) {
+                shown[name] = value;
+            }
+        }
+        shown
     });
     Ok(json!({
         "projects": projects.iter().map(|(p, state)| json!({ "id": p.project_id, "name": state.name,

@@ -186,7 +186,8 @@ enum Command_ {
     /// Exits 3 when the harness asks for something not authorized, since nobody can approve it
     /// here.
     Exec {
-        /// The project whose coordinator delegates the turn.
+        /// The project whose coordinator delegates the turn. Without it and `--workspace`, the turn
+        /// belongs to no project and gets an empty folder; `sei project adopt` gives it one later.
         #[arg(long)]
         project: Option<String>,
         /// Work in this workspace instead of the project's own checkout.
@@ -317,9 +318,16 @@ enum Command_ {
     /// Show what turns used, by harness and model: tokens, cost and speed. What a harness did not
     /// report is shown as unknown, never as zero.
     Usage {
-        /// Sum it up by day, by Goal, or by what it was for instead.
-        #[arg(long, value_parser = ["model", "day", "goal", "purpose"], default_value = "model")]
+        /// Sum it up by day, by project, by Goal, by Task, or by what it was for instead. By project,
+        /// what its Bots used to coordinate stands apart from what its Sessions used to do the work.
+        #[arg(long, value_parser = ["model", "day", "project", "goal", "task", "purpose"], default_value = "model")]
         by: String,
+        /// Only this project.
+        #[arg(long, value_name = "PROJECT_ID")]
+        project: Option<String>,
+        /// Only from this day on, as in 2026-12-30.
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
         /// Only this Session, by full ID or exact name.
         #[arg(long, value_name = "SESSION")]
         agent: Option<String>,
@@ -530,6 +538,9 @@ enum Session {
         /// Use a new Session in any case.
         #[arg(long)]
         new_session: bool,
+        /// Go on in the same Session if it can, also if its model has to read all of that anew.
+        #[arg(long, conflicts_with = "new_session")]
+        same_session: bool,
         /// What a new Session runs on: codex, claude or pi.
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
@@ -877,6 +888,11 @@ enum Outbound {
 
 #[derive(Subcommand)]
 enum Project {
+    /// Show the projects, with their IDs and folders.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Register a folder or repository and create its Project Coordinator.
     Add {
         path: PathBuf,
@@ -927,6 +943,18 @@ enum Project {
         /// Whether you get no notice of what is merely done. What waits for you always gives one.
         #[arg(long, value_name = "on|off", value_parser = on_off)]
         quiet: Option<bool>,
+    },
+    /// Give a Session that belongs to no project one, with its history, its Tasks and its folder.
+    /// What has a project stays there for good.
+    Adopt {
+        /// The Session, by its ID, name or title.
+        session: String,
+        /// The project that gets it.
+        #[arg(long, value_name = "PROJECT_ID", required_unless_present = "new")]
+        into: Option<String>,
+        /// Make its folder a new project with this name.
+        #[arg(long, value_name = "NAME", conflicts_with = "into")]
+        new: Option<String>,
     },
     /// Pause a project and put it away with its coordinator. What you allowed for it is
     /// withdrawn; `restore` brings the project back, but not that.
@@ -1250,13 +1278,14 @@ fn run() -> ExitCode {
                     let done = race::start(&home, asked, (no_wait, false)).await;
                     return done.map_err(|(code, why)| (code, format!("{why} (Task {task})")));
                 }
+                let project_and_workspace = project.is_some() && workspace.is_some();
                 let params = json!({ "project_id": project, "workspace_id": workspace,
                     "harness": harness, "model": model, "effort": effort, "prompt": prompt, "pass_env": pass_env,
                     "background": no_wait, "interactive": attended(), "cwd": here().ok(), "verify": verify.command,
                     "repair_attempts": verify.repair_attempts,
                     "attach": attach::hand_over(&home, &attach).await? });
-                if params["project_id"].is_null() == params["workspace_id"].is_null() {
-                    return Err((2, "pass exactly one of --project or --workspace".into()));
+                if project_and_workspace {
+                    return Err((2, "pass only one of --project or --workspace".into()));
                 }
                 return exec(&home, "session.exec", params).await;
             }
@@ -1277,11 +1306,14 @@ fn run() -> ExitCode {
             Command_::Debug { action } => return trace::debug(&home, action).await,
             Command_::Usage {
                 by,
+                project,
+                since,
                 agent,
                 provider,
                 json,
             } => {
-                let params = json!({ "target": agent, "provider": provider, "by": by });
+                let params = json!({ "target": agent, "provider": provider, "by": by,
+                    "project_id": project, "since": since });
                 let found = (call(&home, "usage.get", params, None).await).map_err(fail)?;
                 if json {
                     println!("{found}");
@@ -1292,7 +1324,7 @@ fn run() -> ExitCode {
                     println!("no turns yet");
                 }
                 for model in models {
-                    println!("{}", usage_line(model));
+                    println!("{}", usage_line(model, &by));
                 }
                 return Ok(());
             }
@@ -1830,6 +1862,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             done_when,
             verify,
             new_session,
+            same_session,
             harness,
             model,
             effort,
@@ -1839,7 +1872,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
         } => {
             let params = json!({ "target": target, "content": content, "title": title, "goal_id": goal,
                 "done_when": done_when, "verify": verify.command, "repair_attempts": verify.repair_attempts,
-                "new_session": new_session, "dry_run": dry_run });
+                "new_session": new_session, "same_session": same_session, "dry_run": dry_run });
             let made = call(home, "session.continue", params, Some(new_key())).await;
             let made = made.map_err(fail)?;
             let on = &made["goes_on"];
@@ -2278,17 +2311,21 @@ async fn rewind(
 }
 
 /// One model's use. Sums leave out the turns nobody reported, so the line says how many.
-fn usage_line(used: &serde_json::Value) -> String {
+fn usage_line(used: &serde_json::Value, by: &str) -> String {
     let n = |key: &str| used[key].as_i64().unwrap_or_default();
     let turns = n("turns");
     let text = |key: &str| line(used[key].as_str().unwrap_or_default());
     let of = match used["group"].as_str() {
         None => format!("{}  {}", text("provider"), text("model")),
-        Some("") => "no Goal".to_owned(),
+        Some("") if used["part"].is_string() => "several projects, or none".to_owned(),
+        Some("") => format!("no {}", if by == "task" { "Task" } else { "Goal" }),
         Some(of) if used["title"].is_null() => line(of),
         Some(of) => format!("{}  {}", line(of), text("title")),
     };
-    let mut line = format!("{of}  turns {turns}");
+    let part = used["part"]
+        .as_str()
+        .map(|part| format!("  {}", line(part)));
+    let mut line = format!("{of}{}  turns {turns}", part.unwrap_or_default());
     if n("without_tokens") == turns {
         line.push_str("  tokens unknown");
     } else {
@@ -3058,6 +3095,31 @@ async fn outbound(home: &Path, action: Outbound) -> Result<(), LinkError> {
 
 async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
     let (method, params, key) = match action {
+        Project::List { json } => {
+            let all = call(home, "project.list", json!({}), None).await?;
+            if json {
+                println!("{all}");
+                return Ok(());
+            }
+            for project in all.as_array().into_iter().flatten() {
+                let text = |key: &str| line(project[key].as_str().unwrap_or_default());
+                let state = match (
+                    project["archived_at"].is_string(),
+                    project["paused_at"].is_string(),
+                ) {
+                    (true, _) => "  archived",
+                    (_, true) => "  paused",
+                    _ => "",
+                };
+                println!(
+                    "{}  {}  {}{state}",
+                    text("project_id"),
+                    text("name"),
+                    text("path")
+                );
+            }
+            return Ok(());
+        }
         Project::Add { path, .. } => {
             let path =
                 std::path::absolute(&path).map_err(|e| LinkError::Unreachable(e.to_string()))?;
@@ -3088,6 +3150,11 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
                 "model": model, "effort": effort, "any_harness": any_harness,
                 "goes_on_after_limit": after_limit, "quiet": quiet });
             ("project.settings", params, None)
+        }
+        Project::Adopt { session, into, new } => {
+            by_a_person()?;
+            let params = json!({ "target": session, "project_id": into, "title": new });
+            ("project.adopt", params, None)
         }
         Project::Archive { project_id } => {
             by_a_person()?;

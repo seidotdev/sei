@@ -293,6 +293,53 @@ fn a_project_with_a_goal_starts_with_suggestions_and_one_without_asks_nobody() {
 }
 
 #[test]
+fn what_was_asked_without_a_project_becomes_one_where_it_is() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    let _up = resident(home, &home.join("turns.log"));
+    let run = |args: &[&str]| {
+        let out = sei(home, "echo", args);
+        let said = text(&out.stdout) + &text(&out.stderr);
+        (out.status.success(), said)
+    };
+    let sessions = || -> Vec<Value> {
+        let out = sei(home, "echo", &["agents", "--json"]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let (projects, bots) = (run(&["project", "list"]).1, run(&["bot", "list"]).1);
+    let (fine, said) = run(&["exec", "fake:edit"]);
+    assert!(fine, "{said}");
+    let all = sessions();
+    assert_eq!(all.len(), 1, "{all:?}");
+    let id = all[0]["session_id"].as_str().unwrap();
+    // What keeps it is shown nowhere.
+    assert_eq!(run(&["project", "list"]).1, projects);
+    assert_eq!(run(&["bot", "list"]).1, bots);
+    let folder = fs::read_dir(home.join("space/loose"));
+    let folder = folder.unwrap().next().unwrap().unwrap().path();
+    let made = |folder: &Path| -> Vec<_> {
+        let all = fs::read_dir(folder).unwrap();
+        all.map(|one| one.unwrap().file_name()).collect()
+    };
+    let before = made(&folder);
+    assert!(!before.is_empty(), "the turn wrote nowhere else");
+
+    let mut agent = command(home, "echo", &["project", "adopt", id, "--new", "Found"]);
+    let agent = agent.env("SEI_CLI_RUN", "1").output().unwrap();
+    assert!(!agent.status.success());
+    let (fine, said) = run(&["project", "adopt", id, "--new", "Found"]);
+    assert!(fine, "{said}");
+    assert!(run(&["project", "list"]).1.contains("Found"));
+    let all = sessions();
+    assert_eq!((all.len(), all[0]["session_id"].as_str()), (1, Some(id)));
+    assert_eq!(made(&folder), before);
+    let (fine, said) = run(&["resume", id, "fake:edit"]);
+    assert!(fine, "{said}");
+    let (fine, said) = run(&["project", "adopt", id, "--into", &project]);
+    assert!(!fine && said.contains("stays there"), "{said}");
+}
+
+#[test]
 fn what_agents_run_stands_still_while_the_disk_is_nearly_full() {
     let (dir, _repo, project) = space();
     let home = dir.path();

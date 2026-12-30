@@ -110,29 +110,57 @@ impl StorePool {
     }
 }
 
+/// The project of what was used. A Bot works for the one that its turn was about, and that of several
+/// cannot be shared out.
+const PROJECT: &str = "CASE WHEN a.bot_role='specialist' OR a.bot_role='space_coordinator'
+      THEN coalesce(w.project_id,(SELECT s.scope_json->>0 FROM physical_sessions s WHERE s.id=u.attempt_id AND json_array_length(s.scope_json)=1))
+    ELSE a.project_id END";
+
 pub(super) fn totals(db: &Connection, of: &UsageQuery) -> Result<Vec<UsageTotal>> {
+    let project = format!("coalesce({PROJECT},'')");
     let (group, title, order) = match of.by {
+        UsageBy::Project => (
+            &*project,
+            "(SELECT p.title FROM projects p WHERE p.id=(PROJECT))",
+            "2,1,3",
+        ),
+        UsageBy::Task => ("coalesce(u.work_item_id,'')", "w.title", "1 DESC"),
         UsageBy::Model => ("NULL", "NULL", "provider,model"),
         // A day of every zone begins at a full or half hour, or 15 minutes from one.
         UsageBy::Day => ("unixepoch(occurred_at)/900*900", "NULL", "1 DESC"),
         UsageBy::Goal => ("coalesce(w.goal_id,'')", "g.title", "1 DESC"),
         UsageBy::Purpose => ("purpose", "NULL", "1"),
     };
+    let title = title.replace("(PROJECT)", &format!("({PROJECT})"));
+    let since = match &of.since {
+        None => None,
+        Some(day) => {
+            let day: jiff::civil::Date = day.parse().map_err(|_| StoreError::InvalidEvent)?;
+            let zone = jiff::tz::TimeZone::get(&of.zone).unwrap_or(jiff::tz::TimeZone::UTC);
+            let at = day
+                .to_zoned_datetime(zone)
+                .map_err(|_| StoreError::InvalidEvent)?;
+            Some(at.timestamp().as_second())
+        }
+    };
     let by = match of.by {
+        UsageBy::Project => "1,3",
         UsageBy::Model => "u.provider,u.model",
         _ => "1",
     };
     let mut query = db.prepare_cached(&format!(
-        "SELECT CAST({group} AS TEXT),{title},provider,model,count(*),sum(usage_status='missing'),sum(cost_microusd IS NULL),
+        "SELECT CAST({group} AS TEXT),{title},CASE a.kind WHEN 'bot' THEN 'coordination' ELSE 'execution' END,provider,model,count(*),sum(usage_status='missing'),sum(cost_microusd IS NULL),
            coalesce(sum(input_tokens),0),coalesce(sum(cached_tokens),0),coalesce(sum(output_tokens),0),sum(cost_microusd),
            sum(output_tokens) FILTER (WHERE model_ms>0),sum(model_ms) FILTER (WHERE output_tokens IS NOT NULL)
-         FROM usage_attempts u LEFT JOIN work_items w ON w.id=u.work_item_id LEFT JOIN work_items g ON g.id=w.goal_id
+         FROM usage_attempts u LEFT JOIN agents a ON a.id=u.agent_id LEFT JOIN work_items w ON w.id=u.work_item_id LEFT JOIN work_items g ON g.id=w.goal_id
          WHERE (?1 IS NULL OR u.agent_id=?1) AND (?2 IS NULL OR provider=?2)
+           AND (?3 IS NULL OR {PROJECT}=?3) AND (?4 IS NULL OR unixepoch(occurred_at)>=?4)
          GROUP BY {by} ORDER BY {order}"
     ))?;
     let agent = of.agent.map(|a| a.to_string());
-    let rows = query.query_map((agent, of.provider.as_deref()), |r| {
-        let speed: (Option<i64>, Option<i64>) = (r.get(11)?, r.get(12)?);
+    let project = of.project.map(|p| p.to_string());
+    let rows = query.query_map((agent, of.provider.as_deref(), project, since), |r| {
+        let speed: (Option<i64>, Option<i64>) = (r.get(12)?, r.get(13)?);
         let named = |i| match of.by {
             UsageBy::Model => r.get(i),
             _ => Ok(String::new()),
@@ -140,15 +168,19 @@ pub(super) fn totals(db: &Connection, of: &UsageQuery) -> Result<Vec<UsageTotal>
         let total = UsageTotal {
             group: r.get(0)?,
             title: r.get(1)?,
-            provider: named(2)?,
-            model: named(3)?,
-            turns: r.get(4)?,
-            without_tokens: r.get(5)?,
-            without_cost: r.get(6)?,
-            input_tokens: r.get(7)?,
-            cached_tokens: r.get(8)?,
-            output_tokens: r.get(9)?,
-            cost_microusd: r.get(10)?,
+            part: match of.by {
+                UsageBy::Project => r.get(2)?,
+                _ => None,
+            },
+            provider: named(3)?,
+            model: named(4)?,
+            turns: r.get(5)?,
+            without_tokens: r.get(6)?,
+            without_cost: r.get(7)?,
+            input_tokens: r.get(8)?,
+            cached_tokens: r.get(9)?,
+            output_tokens: r.get(10)?,
+            cost_microusd: r.get(11)?,
             output_tokens_per_second: None,
         };
         Ok((total, speed))

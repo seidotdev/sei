@@ -91,7 +91,9 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
             name: "sei_share_finding",
             description: "Hand in something you found out that other work in this project should \
                 know, before your Task is done or even if it fails. Say what you saw and how to \
-                see it again. What the Task delivers is shared by itself, so do not repeat it.",
+                see it again. Do so too, at once, when you have to assume something that decides how \
+                you go on, or lack something you need: begin the title with `Assumes:` or `Lacks:`. \
+                What the Task delivers is shared by itself, so do not repeat it.",
             schema: schema(
                 json!({
                     "title": text("What it is, in one line"),
@@ -234,7 +236,9 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                 description: "The projects you may suggest work in, and the Tasks you are in \
                     charge of there; `this_turn` says if others are left out: their state, why one waits, and what its last run reported. \
                     `checked` is the check that Sei ran itself on what that run left, so it need \
-                    not be run again. \
+                    not be run again. An open one also has what it is `for`, `asks_the_user` with what its \
+                    agent waits for, and `found_so_far` with what that found, assumed or could not get at. \
+                    `needs` and `delivered` say what has to come first and what is on which branch already. \
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
                     while the user had taken it over. One with `look_for` is a check: find out \
                     from this board whether its Goal needs something new, and suggest only that. If \

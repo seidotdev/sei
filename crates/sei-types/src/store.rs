@@ -707,6 +707,17 @@ pub struct ProjectRegistration {
     pub root_path: String,
 }
 
+/// The `canonical_key` of the one project that keeps what belongs to none. Nobody is shown it.
+pub const LOOSE: &str = "loose:";
+
+/// Where work goes that belonged to no project.
+#[derive(Clone, Debug)]
+pub enum Adopt {
+    Into(crate::id::ProjectId),
+    /// Made in the same step.
+    New(ProjectRegistration),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisteredProject {
     pub project_id: crate::id::ProjectId,
@@ -768,6 +779,14 @@ pub trait ProjectStore {
         &self,
         caller: &StoreCaller,
         id: crate::id::ProjectId,
+    ) -> StoreResult<RegisteredProject>;
+    /// Give a Session that belongs to no project one, with its Tasks and its folder, all of which
+    /// stay what and where they are. Nothing that has a project ever gets another.
+    async fn adopt(
+        &self,
+        caller: &StoreCaller,
+        session: crate::id::AgentId,
+        to: &Adopt,
     ) -> StoreResult<RegisteredProject>;
     async fn project(&self, id: crate::id::ProjectId) -> StoreResult<RegisteredProject>;
     /// Every project there is.
@@ -1082,10 +1101,16 @@ pub enum UsageBy {
     Day,
     Goal,
     Purpose,
+    /// What Bots used to coordinate a project apart from what its Sessions used.
+    Project,
+    Task,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct UsageQuery {
+    pub project: Option<crate::id::ProjectId>,
+    /// The first day that counts, in the zone that is given.
+    pub since: Option<String>,
     pub agent: Option<AgentId>,
     pub provider: Option<String>,
     pub by: UsageBy,
@@ -1099,11 +1124,15 @@ pub struct UsageTotal {
     pub provider: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// A day, a purpose, or a Goal's ID. Empty for what belongs to no Goal.
+    /// A day, a purpose, or the ID of a project, Goal or Task. Empty for what belongs to none, and for
+    /// what a Bot used for several projects at once, which is part of none of their sums.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// By project: `coordination` or `execution`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     pub turns: i64,
     /// Turns nobody reported tokens for; the sums below leave them out.
     pub without_tokens: i64,
@@ -2068,6 +2097,8 @@ pub struct GoOnFrom {
     pub task: crate::id::WorkItemId,
     /// In another Session, also if that one could go on.
     pub apart: bool,
+    /// In that Session if it can, also if its model has to read all of that anew.
+    pub same: bool,
 }
 
 /// Where something new goes on from what a Task did.
@@ -2612,6 +2643,10 @@ pub struct RunReport {
     pub check: Option<Value>,
     /// What a person told its Session directly since that run began, oldest first.
     pub told: Vec<String>,
+    /// What it handed in so far that still counts: each result and its title, newest first.
+    pub found: Vec<(String, String)>,
+    /// What its Session asks the user and waits for, oldest first.
+    pub asks: Vec<String>,
 }
 
 /// How much may be under way before what no person started waits.
@@ -3741,12 +3776,14 @@ pub trait TaskStore {
     /// What a delegated Task starts from, if it is one.
     async fn starts_from(&self, task: crate::id::WorkItemId) -> StoreResult<Option<StartsFrom>>;
     /// Where something new for `goal` would go on from this Task or Session. Without a Goal it is that
-    /// of the Task. `apart` says why it is to be in another Session.
+    /// of the Task. `apart` says why it is to be in another Session, and `same` that it is to be in that
+    /// one if it can, whatever that costs.
     async fn goes_on_from(
         &self,
         from: String,
         goal: Option<String>,
         apart: Option<String>,
+        same: bool,
     ) -> StoreResult<GoesOn>;
     /// What goes on from the Tasks of this Session.
     async fn led_to(&self, session: AgentId) -> StoreResult<Vec<LedTo>>;

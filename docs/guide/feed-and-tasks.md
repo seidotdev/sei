@@ -80,6 +80,8 @@ When you accept a Task, its Session has nothing left to do and takes no more inp
 
 A new Task goes on in the same Session, with what that knows and with its files, if both work towards the same open Goal and nothing speaks against it. Otherwise it gets a new Session, and Sei says why: another Bot leads the new work, the files were put away or are gone, the Session is at work on something else, or it holds what a stranger wrote. A new Session is given what the earlier Task was asked for and its report. If you have not delivered yet what that one left, the new one starts with those files. Use `--new-session` if you want a clean start.
 
+Sei also takes a new Session if the old one would cost you a lot to go on with. A model reads everything that its Session holds at every step, and that is cheap only while the provider still remembers it. So after about an hour without a turn on Codex, or five minutes on another harness, and for a Session that holds more than 100,000 tokens, new work starts in a small Session of its own. Use `--same-session` if the new work needs all of what the old one knows. If that one cannot go on, Sei still takes a new one and says why.
+
 `sei logs <session>` and `sei tasks origin <task-id>` name what came after.
 
 You can still write to a Session while its Task is open. The Bot that leads the Task sees what you wrote there the next time that it looks at its work. It is not woken for it.

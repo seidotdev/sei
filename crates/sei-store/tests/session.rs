@@ -3059,6 +3059,8 @@ mod handover {
                 UsageBy::Day,
                 UsageBy::Goal,
                 UsageBy::Purpose,
+                UsageBy::Project,
+                UsageBy::Task,
             ] {
                 let all = by(how, "UTC");
                 let sum = |of: fn(&sei_types::store::UsageTotal) -> i64| all.iter().map(of).sum();

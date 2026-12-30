@@ -18,7 +18,7 @@ use sei_types::{
     error::{ErrorCode, SeiError},
     id::{AgentId, DeviceId, HostId, ProjectId, WorkspaceId},
     schema::{CheckoutKind, GrantTarget, Permission, RevocationReason},
-    store::{Choice, ProjectRegistration, SessionDelegation, StoreCaller},
+    store::{Adopt, Choice, LOOSE, ProjectRegistration, SessionDelegation, StoreCaller},
 };
 use serde_json::{Value, json};
 use std::{
@@ -406,6 +406,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "checkpoint.create"
         | "checkpoint.rollback"
         | "project.apply"
+        | "project.adopt"
         | "project.archive"
         | "project.approve_config"
         | "project.inspect"
@@ -3067,11 +3068,17 @@ async fn handle(
                 by => serde_json::from_value(by.clone()).map_err(|_| {
                     error(
                         ErrorCode::InvalidParams,
-                        "`by` is model, day, goal or purpose",
+                        "`by` is model, day, project, goal, task or purpose",
                     )
                 })?,
             };
+            let project = match &params["project_id"] {
+                Value::Null => None,
+                _ => Some(project_id(params)?),
+            };
             let query = sei_types::store::UsageQuery {
+                project,
+                since: params["since"].as_str().map(str::to_owned),
                 agent,
                 provider: params["provider"].as_str().map(str::to_owned),
                 by,
@@ -3384,6 +3391,7 @@ async fn handle(
             shared.store.remove_project(&StoreCaller::Host, id).await?;
             Ok(json!({ "project_id": id, "removed": true }))
         }
+        "project.adopt" => give_project(shared, params).await,
         "project.archive" => {
             let id = project_id(params)?;
             // What runs ends first. A project that is archived already stays as it is.
@@ -3487,6 +3495,9 @@ async fn handle(
         "project.list" => {
             let mut all = Vec::new();
             for (project, more) in shared.store.projects().await? {
+                if project.canonical_key == LOOSE {
+                    continue;
+                }
                 let target = GrantTarget::Project(project.project_id);
                 if let Caller::Device(device) = shared.caller
                     && !terminal::sees(shared, device, target).await?
@@ -3970,6 +3981,7 @@ async fn accept_exec(
     };
     let project = match &existing {
         Some(workspace) => workspace.project_id,
+        None if params["project_id"].is_null() => loose(shared).await?,
         None => project_id(params)?,
     };
     let (requested, redactor) = approved_env(shared, project, params).await?;
@@ -3985,6 +3997,13 @@ async fn accept_exec(
         prepare(shared, project, &choice.provider, sandboxed, params).await?;
     let workspace = match existing {
         Some(workspace) => workspace,
+        None if params["project_id"].is_null() => {
+            // The same for the same request, and nothing of what it says.
+            let name = &format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&key))[..12];
+            let at = shared.path.join("loose").join(name);
+            sei_os::fs::home(&at).map_err(internal)?;
+            tasks::folder(shared, project, at, format!("{key}/workspace"), &title).await?
+        }
         None => own_checkout(shared, project, false, None, &title, &key).await?,
     };
     // Refused while a rollback is changing the checkout, before the input is accepted.
@@ -4036,6 +4055,67 @@ async fn accept_exec(
             joined: None,
         }),
     ))
+}
+
+/// The project that keeps what belongs to none, made when it is first needed.
+async fn loose(shared: &Shared) -> Result<ProjectId, SeiError> {
+    let known = shared.store.projects().await?;
+    if let Some((project, _)) = known.iter().find(|(p, _)| p.canonical_key == LOOSE) {
+        return Ok(project.project_id);
+    }
+    let root = shared.path.join("loose");
+    sei_os::fs::home(&root).map_err(internal)?;
+    let request = ProjectRegistration {
+        idempotency_key: LOOSE.into(),
+        canonical_key: LOOSE.into(),
+        kind: sei_types::schema::ProjectKind::Folder,
+        title: "No project".into(),
+        root_path: root.to_string_lossy().into_owned(),
+    };
+    let made = (shared.store.register_project(&StoreCaller::Host, &request)).await?;
+    Ok(made.project_id)
+}
+
+/// Give what belongs to no project one: a new one in the folder that it worked in, or one that is there.
+async fn give_project(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    knows(params, &["target", "project_id", "title"])?;
+    let target = params["target"].as_str().unwrap_or_default();
+    let session = resolve(&shared.store, target).await?;
+    let to = match (
+        params["title"].as_str().map(str::trim),
+        &params["project_id"],
+    ) {
+        (None, Value::String(_)) => Adopt::Into(project_id(params)?),
+        (Some(title), Value::Null) if !title.is_empty() => {
+            let workspace = session.workspace_id.ok_or_else(|| {
+                error(ErrorCode::InvalidParams, "only a Session can get a project")
+            })?;
+            let at = shared.store.workspace(workspace).await?.root_path;
+            let (at, host) = (std::path::PathBuf::from(at), shared.host);
+            let found = tokio::task::spawn_blocking(move || crate::project::identify(&at, host));
+            let found = found.await.map_err(internal)?;
+            let found = found.map_err(|e| error(ErrorCode::InvalidParams, &e.to_string()))?;
+            Adopt::New(ProjectRegistration {
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                canonical_key: found.canonical_key,
+                kind: found.kind,
+                title: title.into(),
+                root_path: found.root_path,
+            })
+        }
+        _ => {
+            return Err(error(
+                ErrorCode::InvalidParams,
+                "name either a project that is there or a new one",
+            ));
+        }
+    };
+    let project = (shared
+        .store
+        .adopt(&StoreCaller::Host, session.session_id, &to))
+    .await?;
+    shared.alarm.notify_one();
+    Ok(json!({ "session_id": session.session_id, "project": project }))
 }
 
 /// The project's own checkout, the default local isolation, or a sandbox of its own.

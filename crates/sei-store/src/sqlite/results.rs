@@ -142,6 +142,27 @@ pub(super) fn current(entries: &[Entry]) -> impl Iterator<Item = (usize, &Entry)
     })
 }
 
+/// What the open Tasks of this Bot handed in so far besides their reports, newest first, with the
+/// Task of each.
+pub(super) fn found(db: &Connection, bot: &str) -> Result<Vec<(String, (String, String))>> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT w.id,w.artifacts_json FROM work_items w WHERE w.owner_agent_id=? AND w.lifecycle='open'
+           AND w.artifacts_json IS NOT NULL AND NOT {OUTSIDE}"
+    ))?;
+    let rows = query.query_map([bot], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (task, kept) = row?;
+        let all = parse(kept)?;
+        let newer = |e: &Entry| {
+            (all.iter()).any(|o| o.artifact_id == e.artifact_id && o.version > e.version)
+        };
+        let its = (all.iter().rev()).filter(|e| e.kind == "finding" && e.stands() && !newer(e));
+        found.extend(its.map(|e| (task.clone(), (e.reference(), e.title.clone()))));
+    }
+    Ok(found)
+}
+
 pub(super) struct Holder {
     pub rowid: i64,
     task: String,

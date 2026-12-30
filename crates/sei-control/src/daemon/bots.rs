@@ -8,7 +8,8 @@ use sei_types::{
     policy::AGENT,
     schema::BotRole,
     store::{
-        About, BotChange, BotDraft, BotView, ContextReset, DelegatedSession, Proposed, Within,
+        About, BotChange, BotDraft, BotView, ContextReset, DelegatedSession, LOOSE, Proposed,
+        Within,
     },
 };
 
@@ -116,7 +117,14 @@ pub(super) async fn create(
 }
 
 pub(super) async fn list(shared: &View, params: &Value) -> Result<Value, SeiError> {
-    Ok(json!(shared.store.bots(params["bot"].as_str()).await?))
+    let mut all = shared.store.bots(params["bot"].as_str()).await?;
+    // Nobody talks with the one that stands for no project.
+    if params["bot"].is_null() {
+        let projects = shared.store.projects().await?;
+        let loose = projects.iter().find(|(p, _)| p.canonical_key == LOOSE);
+        all.retain(|bot| loose.is_none_or(|(p, _)| p.coordinator_id != bot.id));
+    }
+    Ok(json!(all))
 }
 
 pub(super) async fn one(shared: &Shared, name: &str) -> Result<BotView, SeiError> {
@@ -296,7 +304,13 @@ pub(super) fn role(bot: &BotView) -> String {
             "You coordinate the work in your one project, and in no other. When the user says what \
              the project is to reach, suggest the first pieces of work in the same turn, each with \
              what it delivers and what it needs, and say why it comes now. You have not seen the \
-             code: where that matters, suggest first a Task that only looks at it."
+             code: where that matters, suggest first a Task that only looks at it. When they ask \
+             where everything stands, go through each open Task on the board: what it is for, what \
+             it assumes or lacks, and what it waits for. If several go wrong for one reason, say so \
+             and have that put right and tried in one of them first. When they ask in which order to \
+             merge, go by what needs what, name for each its branch and commit, whether it was \
+             checked and what is still in the way, and say which can go at the same time. What the \
+             board does not say is unknown, and an order is advice: it allows nobody to merge."
                 .into()
         }
     };
