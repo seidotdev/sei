@@ -616,8 +616,22 @@ pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static
     }
 }
 
-/// Somebody has seen what the Task delivered, and accepts it.
-fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
+/// The Task has a check, and nothing shows that what there is now passed it.
+pub(super) fn unchecked(db: &Connection, id: &str) -> Result<bool> {
+    let has = "w.verifier_json->>'$.command' IS NOT NULL";
+    if against(db, id, &[(has, "")])?.is_none() {
+        return Ok(false);
+    }
+    let split = db
+        .prepare_cached("SELECT 1 FROM work_items WHERE parent_id=? LIMIT 1")?
+        .exists([id])?;
+    // Nothing runs the check of one that was split up.
+    Ok(split || !evidence::of(db, id)?.is_some_and(|shown| shown.checked()))
+}
+
+/// Somebody has seen what the Task delivered, and accepts it. `seen`: they were shown that its
+/// check did not pass on this, if so.
+fn complete(tx: &Transaction<'_>, id: &str, seen: bool) -> Result<()> {
     let goal: bool = tx.query_row("SELECT kind='goal' FROM work_items WHERE id=?", [id], |r| {
         r.get(0)
     })?;
@@ -625,6 +639,20 @@ fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
         return review::complete_goal(tx, id);
     }
     refuse(undeliverable(tx, id)?)?;
+    if unchecked(tx, id)? {
+        if !seen {
+            return Err(StoreError::CannotRun(
+                "its check did not pass on what there is now; run it again, or accept it all the same with \
+                 `sei tasks complete --seen <version>`, which `sei feed list` shows",
+            ));
+        }
+        // It is on record that a person let it pass, and what.
+        tx.execute(
+            &format!("UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{{}}'),'$.unchecked',
+               json_object('command',verifier_json->>'$.command','at',{NOW},'run',(SELECT r.id FROM runs r WHERE r.task_id=work_items.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1))) WHERE id=?"),
+            [id],
+        )?;
+    }
     results::deliver(tx, id)?;
     // That somebody did is what shows that it is good, where nothing else does.
     close(tx, id, "lifecycle='completed',review=1")
@@ -807,7 +835,7 @@ pub(super) fn change(
                 }
                 approve(tx, &id)?;
             }
-            WorkItemChange::Complete => complete(tx, &id)?,
+            WorkItemChange::Complete => complete(tx, &id, seen.is_some())?,
             WorkItemChange::Cancel => {
                 super::bots::turned_down(tx, &id)?;
                 cancel(tx, &id)?;

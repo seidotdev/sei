@@ -2322,8 +2322,17 @@ fn a_suggestion_settles_exactly_what_it_is_about_without_a_word() {
     ] {
         assert!(why(s.through(&turn, &duties, &by)).contains("none of these"));
     }
+    let made = |at: &str| {
+        let sql = format!("UPDATE work_items SET created_at={at} WHERE id=?");
+        s.db().execute(&sql, [next.to_string()]).unwrap();
+    };
+    made("'2020-01-01T00:00:00.000Z'");
+    let before = s.through(&turn, &[one], &next.to_string());
+    assert!(before.is_err(), "it was no answer to what it read later");
+    made("strftime('%Y-%m-%dT%H:%M:%fZ','now')");
     s.through(&turn, &[one], &next.to_string()).unwrap();
     s.through(&turn, &[one], &next.to_string()).unwrap();
+    assert_eq!(s.card(next).details["follows"][0]["title"], "one");
     // The turn fails and said nothing. What it suggested is there all the same.
     s.end(&turn, Outcome::Failed);
     s.later();
@@ -2364,6 +2373,25 @@ fn a_suggestion_settles_exactly_what_it_is_about_without_a_word() {
     s.settles(&turn);
     assert_eq!(s.duty(two), settled_by("escalation", next));
     assert_eq!(asked(), 0, "late is better than never");
+
+    // Nobody is shown a suggestion for a Goal that is over, so nobody can answer it.
+    let held = s.take_over(&tasks[0].to_string());
+    s.give_back(&held).unwrap();
+    let (turn, duty) = s.woken_again(bot);
+    let lost = s.propose(&turn, "lost", s.a, "Too late").unwrap();
+    s.through(&turn, &[&duty[0]], &lost.to_string()).unwrap();
+    let goal = s.goal("over");
+    let over = "UPDATE work_items SET lifecycle='completed' WHERE id=?";
+    s.db().execute(over, [goal.to_string()]).unwrap();
+    let its = "UPDATE work_items SET goal_id=? WHERE id=?";
+    (s.db().execute(its, [goal.to_string(), lost.to_string()])).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    s.settles(&turn);
+    assert_eq!(
+        s.duty(&duty[0]),
+        ("awaiting_fulfillment".into(), None, None)
+    );
+    assert_eq!(s.woken_again(bot).1, duty);
 }
 
 #[test]
@@ -2496,6 +2524,14 @@ fn a_question_settles_only_the_duties_that_it_is_about() {
     // Three together, and it says nothing about the third.
     let all = s.through(&turn, &[fast, small, other], &gate);
     assert!(why(all).contains("none of these"));
+    // One that it asked in another turn is no answer to these.
+    let asked = |turn: &str| {
+        let sql = "UPDATE rpc_idempotency_receipts SET idempotency_key=?||':k' WHERE method='feed.report_conflict'";
+        s.db().execute(sql, [turn]).unwrap();
+    };
+    asked("another");
+    assert!(s.through(&turn, &[fast, small], &gate).is_err());
+    asked(&turn.physical_session_id.to_string());
     s.through(&turn, &[fast, small], &gate).unwrap();
     s.end(&turn, Outcome::Succeeded);
     s.settles(&turn);
@@ -4779,10 +4815,10 @@ fn a_correction_must_name_the_newest_version() {
     for (old, title) in [(at(1), "other"), (at(2), "two"), (at(4), "other")] {
         assert!(why(corrects(&old, title)).contains(&at(3)), "{old}");
     }
-    assert!(
-        corrects(id, "four").is_err(),
-        "it does not say what it read"
-    );
+    // It does not say what it read, even if it says what the newest one does.
+    for (old, title) in [(id, "four"), (id, "three"), (&at(999), "three")] {
+        assert!(corrects(old, title).is_err(), "{old}");
+    }
     assert_eq!(versions(&s, task_id).len(), 3);
 
     // A Task can read what it corrects also when nobody else may, and only its own.
@@ -4952,8 +4988,15 @@ fn results_beside_something_erased_are_open_to_doubt_after_the_upgrade() {
     assert!(s.open(&reads.session, &kept[0].2).is_err());
     let judged = block_on((s.pool).judge_result(&StoreCaller::Host, &kept[0].2, true));
     assert!(judged.is_err());
-    // It is no base for a correction. A finding of its own begins anew.
+    // Nor is one that the user rejected: what came after it may have been erased.
     let turn = s.run_in(kept[0].0, "again", s.sandbox()).unwrap().session;
+    let wrong = (versions(&s, kept[0].0).into_iter()).find(|(_, state, _)| state == "rejected");
+    let new = NewFinding {
+        replaces: Some(wrong.unwrap().0),
+        ..noted("corrected")
+    };
+    assert!(why(s.finds(&turn, &new)).contains("erased"));
+    // It is no base for a correction. A finding of its own begins anew.
     let new = NewFinding {
         replaces: Some(kept[0].2.clone()),
         ..noted("corrected")
@@ -9181,6 +9224,86 @@ fn a_task_that_was_split_up_closes_by_itself_only_for_what_it_was_split_up_for()
     .unwrap();
     s.passes(two, "p5", || ());
     assert_eq!(s.is(wrong), "open");
+}
+
+#[test]
+fn a_person_accepts_exactly_what_they_saw_and_knows_what_did_not_pass() {
+    let s = space();
+    let one = s.add(&checked(&s, "one"));
+    let next = s.add(&WorkItemDraft {
+        depends_on: vec![one],
+        ..task(&s, "next")
+    });
+    let check = |key: &str, command: &str| {
+        let verify = json!({ "command": command, "repair_attempts": 0 });
+        let new = Wording {
+            verify: Some(verify),
+            ..Wording::default()
+        };
+        s.set(key, one, says(new)).unwrap();
+    };
+    s.passes(one, "one", || check("b", "make b"));
+    let accept = |key: &str, seen: &str| {
+        let change = WorkItemChange::Complete;
+        block_on((s.pool).answer_task(None, key, one, &change, seen)).map(|_| ())
+    };
+    let seen = s.card(one).version;
+    check("c", "make c");
+    assert!(accept("stale", &seen).is_err(), "it saw another check");
+
+    // Nobody says so by accident, and nothing goes on before.
+    let refused = s.set("blind", one, WorkItemChange::Complete);
+    assert!(why(refused).contains("did not pass"));
+    assert!(s.run(next, "early").is_err());
+    let card = s.card(one);
+    let label = card.options.iter().find(|o| o.id == "accept").unwrap();
+    assert!(label.label.contains("did not pass"));
+    accept("now", &card.version).unwrap();
+    let kept: String = (s.db())
+        .query_row(
+            "SELECT work_refs_json->>'$.unchecked.command' FROM work_items WHERE id=?",
+            [one.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, "make c");
+    s.run(next, "now").unwrap();
+    assert!(!block_on(s.pool.deliverable(one)).unwrap().checked);
+}
+
+#[test]
+fn what_the_person_rejected_stays_rejected_after_it_was_erased() {
+    let s = space();
+    let up = s.add(&checked(&s, "up"));
+    let down = s.add(&WorkItemDraft {
+        depends_on: vec![up],
+        ..task(&s, "down")
+    });
+    s.passes(up, "up", || ());
+    let report = s.report(up);
+    block_on((s.pool).judge_result(&StoreCaller::Host, &report, false)).unwrap();
+    let session = view_of(&s, up).session_id.unwrap();
+    let target = PurgeTarget::Session {
+        session,
+        shared: false,
+    };
+    s.erases(session, target);
+    let left = versions(&s, up);
+    assert_eq!(left, [(report, "rejected".into(), String::new())]);
+    assert!(why(s.run(down, "still")).contains("rejected what it delivered"));
+    // Without it, the other goes on, and what was rejected goes nowhere.
+    let drop = WorkItemChange::Update {
+        depends_on: vec![],
+        not_depends_on: vec![up],
+        goal_id: None,
+        max_open: None,
+        max_drafts: None,
+        budget: None,
+        share_results: None,
+    };
+    s.set("drop", down, drop).unwrap();
+    s.run(down, "now").unwrap();
+    assert!(block_on(s.pool.deliverable(up)).is_err());
 }
 
 #[test]

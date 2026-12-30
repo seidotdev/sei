@@ -54,7 +54,7 @@ pub(super) fn gone(db: &Connection, id: &str) -> Result<Vec<String>> {
         "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
            SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
          SELECT x.value->>'$.artifact_id' || '@' || (x.value->>'$.version') FROM tree JOIN work_items w ON w.id=tree.id,
-           json_each(w.artifacts_json) x WHERE x.value->>'$.state' IN ('rejected','erased') ORDER BY 1",
+           json_each(w.artifacts_json) x WHERE (x.value->>'$.state'='rejected' OR x.value->>'$.gone' IS NOT NULL) ORDER BY 1",
     )?;
     let gone = query.query_map([id], |r| r.get(0))?;
     Ok(gone.collect::<rusqlite::Result<_>>()?)
@@ -72,9 +72,12 @@ pub(super) struct Entry {
     pub title: String,
     pub summary: String,
     digest: String,
-    /// `submitted`, `verified`, `rejected` or `erased`. `unknown` is one from before erased
-    /// versions left their name behind, when a newer one of it may have been erased.
+    /// `submitted`, `verified` or `rejected`. That it was rejected holds also after it was erased.
     state: String,
+    /// `erased`, or `unsure` if it is from before erased versions left their name behind, when a
+    /// newer one of it may have been erased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone: Option<String>,
     /// As it was where it was handed in, so that moving its Task opens nothing.
     visibility: String,
     /// The turn it came of. It goes when anything of that turn is erased.
@@ -98,7 +101,17 @@ impl Entry {
     }
 
     fn stands(&self) -> bool {
-        matches!(self.state.as_str(), "submitted" | "verified")
+        self.gone.is_none() && self.state != "rejected"
+    }
+
+    /// What the user reads. What still speaks against its Task comes first.
+    fn shown(&self) -> &str {
+        match self.gone.as_deref() {
+            _ if self.state == "rejected" => "rejected",
+            Some("erased") => "erased",
+            Some(_) => "unknown",
+            None => &self.state,
+        }
     }
 
     fn open(&self) -> bool {
@@ -349,7 +362,9 @@ fn add(
                 e.artifact_id == newest.artifact_id
                     && format!("{}@{}", e.artifact_id, e.version - 1) == old
             });
-            let again = next.or(Some(newest)).filter(same);
+            // Said again of the newest itself, it is nothing new.
+            let itself = || Some(newest).filter(|e| e.reference() == old);
+            let again = next.or_else(itself).filter(same);
             if again.is_none() {
                 corrects(newest, old)?;
             }
@@ -380,6 +395,7 @@ fn add(
         summary: summary.into(),
         digest,
         state: "submitted".into(),
+        gone: None,
         visibility: if shared {
             "project_shared"
         } else {
@@ -399,14 +415,14 @@ fn add(
 /// Refuse a correction of anything but the newest version, and say which one that is.
 fn corrects(newest: &Entry, old: &str) -> Result<()> {
     let is = newest.reference();
-    Err(StoreError::Refused(match newest.state.as_str() {
-        "unknown" => {
+    Err(StoreError::Refused(match newest.gone.as_deref() {
+        Some("unsure") => {
             "nobody can tell any more whether a newer version of it was erased; hand this in as a \
              finding of its own, without `replaces`"
                 .into()
         }
         _ if is == old => return Ok(()),
-        "erased" => format!(
+        Some(_) => format!(
             "{is} came after {old} and was erased, so do not say again what it said; to correct it \
              with something else, name {is} in `replaces`"
         ),
@@ -506,7 +522,8 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
     }
     let cut = |text: &str, most: usize| text[..text.floor_char_boundary(most)].trim().to_owned();
     let entries = load(tx, task)?;
-    let before = (entries.iter().rev()).find(|e| e.kind == "report" && e.state != "unknown");
+    let before =
+        (entries.iter().rev()).find(|e| e.kind == "report" && e.gone.as_deref() != Some("unsure"));
     let before = before.map(Entry::reference);
     if entries.len() >= VERSIONS {
         return Ok(());
@@ -541,7 +558,11 @@ pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
                 title: String::new(),
                 summary: String::new(),
                 digest: String::new(),
-                state: "erased".into(),
+                state: match entry.state.as_str() {
+                    "rejected" => "rejected".into(),
+                    _ => "submitted".into(),
+                },
+                gone: Some("erased".into()),
                 visibility: "restricted".into(),
                 turn: String::new(),
                 based_on: Vec::new(),
@@ -587,13 +608,15 @@ fn judge(tx: &Transaction<'_>, caller: &StoreCaller, result: &str, holds: bool) 
     if holds && !current_any(&entries).any(|e| e.reference() == result) {
         return Err(StoreError::CannotRun("there is a newer version of it"));
     }
-    if !(entries.iter()).any(|e| e.reference() == result && (e.stands() || e.state == "rejected")) {
+    if !(entries.iter()).any(|e| e.reference() == result && e.gone.is_none()) {
         return Err(StoreError::CannotRun(
             "that version was erased, or a newer one of it may have been",
         ));
     }
-    let kept = |e: &&mut Entry| !matches!(e.state.as_str(), "erased" | "unknown");
-    for entry in (entries.iter_mut().filter(|e| e.artifact_id == id)).filter(kept) {
+    for entry in entries
+        .iter_mut()
+        .filter(|e| e.artifact_id == id && e.gone.is_none())
+    {
         if !holds {
             entry.state = "rejected".into();
         } else if entry.reference() == result {
@@ -617,6 +640,7 @@ fn all(db: &Connection, project: &str) -> Result<Vec<OwnedResult>> {
         let entries = parse(kept)?;
         let newest: BTreeSet<_> = current_any(&entries).map(Entry::reference).collect();
         for entry in entries {
+            let state = entry.shown().to_owned();
             all.push(OwnedResult {
                 shared: open && entry.open() && newest.contains(&entry.reference()),
                 result: entry.reference(),
@@ -624,7 +648,7 @@ fn all(db: &Connection, project: &str) -> Result<Vec<OwnedResult>> {
                 kind: entry.kind,
                 title: entry.title,
                 summary: entry.summary,
-                state: entry.state,
+                state,
             });
         }
     }

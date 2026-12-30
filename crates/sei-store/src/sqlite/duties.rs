@@ -326,15 +326,18 @@ pub(super) const OF_TURN: &str =
 /// on instead.
 const NAMED: &str = "d.read_at IS NOT NULL AND d.go_at IS NULL AND d.fulfillment_kind='summary' AND d.fulfillment_ref IS NULL";
 
-/// What the lead `d.lead_agent_id` suggested or asked, `?3`, if it did so in the turn `?2` or for this very
-/// check, about the same work as the duty `d`, and somebody can still answer it or it may start.
+/// What the lead `d.lead_agent_id` suggested or asked, `?3`, if it did so in the turn `?2`, after it had read
+/// about the duty `d`, or for this very check, about the same work, and somebody can still answer it or it
+/// may start.
 const ABOUT: &str = "(EXISTS(SELECT 1 FROM work_items s JOIN work_items w ON w.id=d.work_item_id
       WHERE s.id=?3 AND s.lifecycle='open' AND s.cancel_at IS NULL AND s.plan_status IN ('draft','ready')
-        AND (s.proposed_in=?2 OR (d.duty_kind='patrol' AND s.plan_status='draft' AND EXISTS(SELECT 1 FROM json_each(d.members_json) WHERE value=s.id)))
+        AND ((s.proposed_in=?2 AND s.created_at>=d.read_at) OR (d.duty_kind='patrol' AND s.plan_status='draft' AND EXISTS(SELECT 1 FROM json_each(d.members_json) WHERE value=s.id)))
         AND CASE WHEN s.goal_id IS NULL THEN s.project_id IN (SELECT o.project_id FROM work_items o WHERE w.id IN (o.id,o.goal_id,o.parent_id))
           ELSE s.goal_id IN (w.id,w.goal_id) END)
     OR EXISTS(SELECT 1 FROM gates q JOIN work_items w ON w.id=d.work_item_id
       WHERE q.id=?3 AND q.agent_id=d.lead_agent_id AND q.status='pending' AND q.payload_json->>'$.duty_id' IS NULL
+        AND EXISTS(SELECT 1 FROM rpc_idempotency_receipts c WHERE c.caller_key=?1 AND c.method='feed.report_conflict'
+          AND substr(c.idempotency_key,1,length(?2)+1)=?2||':' AND c.response_json=json_quote(q.id))
         AND (q.work_item_id IN (w.id,w.goal_id) OR EXISTS(SELECT 1 FROM json_tree(q.payload_json,'$.conflict') WHERE atom IN (w.id,w.goal_id)))))";
 
 /// What the duty `d` was named with waits until there is room for it to start.
@@ -458,12 +461,13 @@ fn nothing_new(tx: &Transaction<'_>, duty: &str, turn: &str) -> Result<Option<St
 /// Settle what was named with a suggestion or a question, once that is with a person or runs. What
 /// became of a suggestion of the turn `decided` is clear now.
 pub(super) fn shown(tx: &Transaction<'_>, decided: Option<&str>) -> Result<()> {
-    type Row = (String, String, Option<String>, bool, bool);
+    type Row = (String, String, Option<String>, bool, bool, bool);
     let named: Vec<Row> = tx
         .prepare_cached(
             // If Sei died before it was decided, a suggestion waits for a person.
             "SELECT d.id,d.fulfillment_ref,(SELECT r.id FROM runs r WHERE r.task_id=s.id ORDER BY r.admitted_at,r.id LIMIT 1),
-               ifnull(q.status IN ('pending','approved','denied'),0) OR ifnull(s.plan_status='rejected' OR (s.plan_status='draft' AND s.lifecycle='open' AND s.cancel_at IS NULL),0),
+               ifnull(q.status IN ('approved','denied'),0) OR ifnull(s.plan_status='rejected',0),
+               ifnull(q.status='pending',0) OR ifnull(s.plan_status='draft' AND s.lifecycle='open' AND s.cancel_at IS NULL,0),
                ifnull(s.lifecycle='open' AND s.cancel_at IS NULL AND (
                  (s.plan_status='draft' AND p.id IS NOT ?1 AND p.updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))
                  OR (s.plan_status='ready' AND s.trigger_config_json->'$.missed' IS NULL)),0)
@@ -474,10 +478,12 @@ pub(super) fn shown(tx: &Transaction<'_>, decided: Option<&str>) -> Result<()> {
              WHERE d.status IN ('awaiting_fulfillment','escalated') AND d.fulfillment_ref IS NOT NULL AND p.status<>'delivering'",
         )?
         .query_map([decided], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (duty, by, run, answerable, waits) in named {
+    for (duty, by, run, answered, open, waits) in named {
+        // What nobody is shown, such as a suggestion for a closed Goal, nobody can answer.
+        let answerable = answered || (open && feed::offered(tx, &by)?);
         match (run, answerable, waits) {
             (Some(run), ..) => follow(tx, &duty, "dispatch", &run)?,
             (None, _, true) => {}
@@ -562,7 +568,18 @@ fn dealt_with(
         (&lead, turn, through, serde_json::to_string(&duties)?),
     )?;
     match !duties.is_empty() && marked == duties.len() {
-        true => Ok(()),
+        true => {
+            // Whoever decides about it sees what it is said to be the answer to.
+            if let Some(by) = through {
+                tx.execute(
+                    "UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{}'),'$.follows',json((
+                       SELECT json_group_array(id) FROM (SELECT work_item_id AS id FROM coordination_duties WHERE fulfillment_ref=?1
+                         UNION SELECT value FROM json_each(work_refs_json,'$.follows') ORDER BY 1)))) WHERE id=?1",
+                    [by],
+                )?;
+            }
+            Ok(())
+        }
         false if through.is_some() => Err(StoreError::CannotRun(
             "name in `through` only what you suggested or asked in this turn and what still waits or may start, and in `duties` \
              only what it is about, as `waiting` in sei_board showed it to you in this turn; none of these was noted",

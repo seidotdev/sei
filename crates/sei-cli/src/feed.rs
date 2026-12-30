@@ -290,6 +290,9 @@ fn show(found: &Value) {
         if let Some(why) = details["reason"].as_str() {
             println!("    {}", line(why));
         }
+        for of in details["follows"].as_array().into_iter().flatten() {
+            println!("    follows up on: {}", line(&text(of, "title")));
+        }
         if details["reworded"] == true {
             println!("    its text was changed after this run began");
         }
@@ -301,6 +304,9 @@ fn show(found: &Value) {
             Some("erased") => println!(
                 "    what this run was given was erased, so nothing shows that its check passed"
             ),
+            _ if details["unchecked"] == true => {
+                println!("    its check did not pass on what there is now");
+            }
             _ => {}
         }
         // Paused for one reason, so one command answers exactly those that are listed.

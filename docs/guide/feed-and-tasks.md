@@ -89,7 +89,7 @@ What is shared is short: a finding that an agent hands in while it works, and th
 - **One project at a time.** A Bot that works in several names the one it looks in, and needs each one's permission.
 - **Taking it back works at once.** Turn a switch off, reject a result, or [erase](./security.md#purging) what it came of, and the next look no longer shows it, nor that something is missing. An agent that read it before still knows it.
 
-Results are claims, not facts. Each says whether you confirmed it, and nobody else can: `sei results list <project-id>` shows them, `sei results verify` and `sei results reject` decide. When you reject the report of a completed Task, that Task cannot be delivered, and Tasks that depend on it do not start, until you confirm the report or drop the dependency. An agent that disagrees hands in its own finding, and both then name each other. A finding can be corrected, which makes a new version. The agent must name the newest version, so a correction made from an old one is refused and nothing is overwritten. If you erase a version, its text goes and its number stays: `sei results list` shows it as `erased`, and no older version takes its place. A Task that relies on a result names the exact version in its report, and that version can still be opened after a newer one came.
+Results are claims, not facts. Each says whether you confirmed it, and nobody else can: `sei results list <project-id>` shows them, `sei results verify` and `sei results reject` decide. When you reject the report of a completed Task, that Task cannot be delivered, and Tasks that depend on it do not start, until you confirm the report or drop the dependency. An agent that disagrees hands in its own finding, and both then name each other. A finding can be corrected, which makes a new version. The agent must name the newest version, so a correction made from an old one is refused and nothing is overwritten. If you erase a version, its text goes and its number stays: `sei results list` shows it as `erased`, and no older version takes its place. If you had rejected it, it stays `rejected`, so erasing it lets nothing through: drop the dependency to go on without it. A Task that relies on a result names the exact version in its report, and that version can still be opened after a newer one came.
 
 Seeing a result opens nothing else. It gives no right to the history or files of the Task it came of, wakes nobody, and approves nothing.
 
@@ -101,7 +101,7 @@ A Bot hears when the Tasks that it sent out are done, when a run fails, and when
 - **It suggested what comes next, or asked you something**, about this very work. This counts once you can answer it in `sei feed list`, or once it runs. While it waits for room it does not count, and if it cannot start, the Bot gets it back.
 - **A run that failed** is not over because the Bot says so. It counts once you can decide about it in `sei feed list`, or once a later run went well.
 
-One answer can cover several things, but each has to be named. What nobody follows up on in time becomes a card for you.
+One answer can cover several things, but each has to be named. A suggestion counts only if the Bot made it after it read what came back, and its card tells you what it follows up on. What nobody follows up on in time becomes a card for you.
 
 ### Start a Goal from an existing task
 
@@ -176,7 +176,7 @@ The work stays, and changing the text starts no run. Sei then looks at each thin
 
 - **The check** still counts if the Task has the same command and what the run left is the same. New words alone do not make it run again.
 - **Accepting it** is another matter, because the title may be all that says what you wanted. A Task with `--no-review` no longer closes by itself. Accept it, let another model look at it, or run it again.
-- **A new check** has not run on anything yet, so nothing closes by itself. You can still accept the work, and the check then runs before it is delivered.
+- **A new check** has not run on anything yet, so nothing closes by itself. You can still accept the work, but not by accident: its card says that the check did not pass, and `sei tasks complete` needs `--seen` with the version of that card. The check then runs before the work is delivered.
 - **A Task that was split up** waits for you once its parts are done, if you changed it in the meantime or if it has a check of its own.
 
 If what a run was given was erased, Sei cannot tell what its check was, and treats it as one that did not run.

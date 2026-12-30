@@ -9,6 +9,17 @@ fn answer(home: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_default()
 }
 
+/// Accept it as its card shows it, with a check that did not pass on it.
+pub fn accept(home: &Path, task: &str) {
+    let cards = answer(home, &["feed", "list", "--json"]);
+    let cards = cards.as_array().or(cards["cards"].as_array()).unwrap();
+    let card = cards.iter().find(|card| card["card_id"] == *task).unwrap();
+    assert_eq!(card["details"]["unchecked"], true, "{card}");
+    let seen = card["version"].as_str().unwrap();
+    let (code, _, said) = tasks(home, &["complete", task, "--seen", seen]);
+    assert_eq!(code, 0, "{said}");
+}
+
 fn sh(dir: &Path, script: &str) -> String {
     let out = Command::new("sh")
         .args(["-ec", script])
@@ -215,7 +226,7 @@ fn a_check_that_was_changed_after_the_run_decides_whether_the_same_files_are_del
         let task = w.task(title, script, None);
         let check = format!("echo ran >>{}; {check}", home.join("checks").display());
         answer(home, &["tasks", "edit", &task, "--verify", &check]);
-        answer(home, &["tasks", "complete", &task]);
+        accept(home, &task);
         let ran = w.checks();
         let (code, out, said) = tasks(home, &["deliver", &task, "--json"]);
         assert_eq!(w.checks(), ran + 1, "{title}: {out}{said}");

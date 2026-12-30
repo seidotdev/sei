@@ -202,7 +202,10 @@ fn all_start_alike_and_are_judged_by_the_check_as_it_was() {
     assert_eq!(pick(weak, race["version"].as_str().unwrap()).0, 0);
     let (code, _, said) = tasks(&t.home, &["complete", good]);
     assert!(code == 1 && said.contains("pick it first"), "{said}");
-    assert_eq!(tasks(&t.home, &["complete", weak]).0, 0);
+    // Picking it is not accepting it, and its check did not pass.
+    let (code, _, said) = tasks(&t.home, &["complete", weak]);
+    assert!(code == 1 && said.contains("did not pass"), "{said}");
+    deliveries::accept(&t.home, weak);
     let state = [&task, weak, good].map(|task| t.lifecycle(task));
     assert_eq!(state, ["completed", "completed", "archived"]);
     assert_eq!(t.compare(&task)["picks"].as_array().unwrap().len(), 3);

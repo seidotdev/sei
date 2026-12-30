@@ -4,7 +4,7 @@ use super::{
     Result, StoreError, StorePool, authorization, bots, budget, channels, deliveries, dispatch,
     estop, evidence, gates, graph, limits,
     project::{NOW, new_id},
-    race, review,
+    race, results, review,
     session::{self, OBSERVED},
     tools,
 };
@@ -168,6 +168,15 @@ pub(super) fn answerable(db: &Connection, task: &str) -> Result<bool> {
     Ok(cards.iter().filter(its).any(can))
 }
 
+/// Whether somebody can say yes or no to this suggestion or question, of a person's own accord.
+pub(super) fn offered(db: &Connection, id: &str) -> Result<bool> {
+    let mut cards = Vec::new();
+    questions(db, &mut cards)?;
+    tasks(db, &mut cards)?;
+    let can = |card: &FeedCard| card.options.iter().any(|o| o.refused.is_none());
+    Ok(cards.iter().any(|card| card.card_id == id && can(card)))
+}
+
 fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
     struct Row {
         id: String,
@@ -193,6 +202,9 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         race: Option<Value>,
         /// What was set for it, if that was stopped.
         stopped: Option<String>,
+        command: Option<String>,
+        /// What its Bot says that it is the answer to.
+        follows: Value,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -203,7 +215,8 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
                CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
                iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',
-               iif({stopped},w.trigger_config_json,NULL)
+               iif({stopped},w.trigger_config_json,NULL),w.verifier_json->>'$.command',
+               (SELECT json_group_array(json_object('work_item_id',f.id,'title',f.title)) FROM json_each(w.work_refs_json,'$.follows') x JOIN work_items f ON f.id=x.value)
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
@@ -251,14 +264,21 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 program: r.get(17)?,
                 race: r.get::<_, Option<String>>(18)?.and_then(|race| serde_json::from_str(&race).ok()),
                 stopped: r.get(19)?,
+                command: r.get(20)?,
+                follows: r.get::<_, String>(21).map(|all| serde_json::from_str(&all).unwrap_or_default())?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
     for row in rows {
         let cancel = option("cancel", "Cancel the Task", None);
+        let unchecked = graph::unchecked(db, &row.id)?;
         let accept = |db| {
             let why = graph::undeliverable(db, &row.id)?;
-            Ok::<_, StoreError>(option("accept", "Accept what it delivered", why))
+            let label = match unchecked {
+                true => "Accept it although its check did not pass on this",
+                false => "Accept what it delivered",
+            };
+            Ok::<_, StoreError>(option("accept", label, why))
         };
         let review = review::current(db, &row.id)?;
         // What its parts show is with them.
@@ -320,6 +340,14 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             && matches!(kind, "failed" | "stopped")
             && budget::used_up(db, &row.id)?.is_some();
         let blocks = waiting_for(db, Some(&row.id))?;
+        // Whoever accepts it accepts exactly this.
+        let proof = match kind {
+            "review" | "failed" => {
+                json!({ "command": row.command, "gone": results::gone(db, &row.id)?,
+                "parts": review::parts(db, &row.id, false)? })
+            }
+            _ => Value::Null,
+        };
         let refused = match kind {
             "proposal" => super::patrols::refused_before(db, &row.id)?,
             _ => None,
@@ -336,7 +364,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "reworded": reworded, "evidence": shown, "refused_before": refused, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
+                "reworded": reworded, "evidence": shown, "proof": proof, "unchecked": unchecked, "refused_before": refused, "follows": row.follows, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
         })?);

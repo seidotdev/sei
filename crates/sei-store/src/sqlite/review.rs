@@ -42,7 +42,11 @@ fn of(db: &Connection, id: &str) -> Result<Of> {
 }
 
 /// The Tasks that it consists of, with how each stands and its last run.
-fn parts(db: &Connection, id: &str, goal: bool) -> Result<Vec<(String, String, Option<String>)>> {
+pub(super) fn parts(
+    db: &Connection,
+    id: &str,
+    goal: bool,
+) -> Result<Vec<(String, String, Option<String>)>> {
     let which = match goal {
         // A draft is only a suggestion.
         true => {
