@@ -38,6 +38,28 @@ const OPEN: &str = "p.deleted_at IS NULL AND p.default_visibility='project_share
       UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL
       UNION SELECT x.goal_id FROM up JOIN work_items x ON x.id=up.id WHERE x.goal_id IS NOT NULL)
     SELECT 1 FROM up JOIN work_items x ON x.id=up.id WHERE x.visibility<>'project_shared' OR x.origin_role<>'owner')";
+
+/// The user says that what the Task `of` delivered is wrong.
+pub(super) fn rejected(of: &str) -> String {
+    format!(
+        "coalesce((SELECT x.value->>'$.state' FROM json_each({of}.artifacts_json) x
+           WHERE x.value->>'$.kind'='report' ORDER BY x.key DESC LIMIT 1),'')='rejected'"
+    )
+}
+
+/// What was handed in for this Task or Goal, or for what it consists of, and does not count any
+/// more.
+pub(super) fn gone(db: &Connection, id: &str) -> Result<Vec<String>> {
+    let mut query = db.prepare_cached(
+        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
+           SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+         SELECT x.value->>'$.artifact_id' || '@' || (x.value->>'$.version') FROM tree JOIN work_items w ON w.id=tree.id,
+           json_each(w.artifacts_json) x WHERE x.value->>'$.state' IN ('rejected','erased') ORDER BY 1",
+    )?;
+    let gone = query.query_map([id], |r| r.get(0))?;
+    Ok(gone.collect::<rusqlite::Result<_>>()?)
+}
+
 const NONE: StoreError = StoreError::CannotRun("there is no such result that you may read");
 
 /// One version of a result. Nothing but its state and who may see it ever changes, until it is
@@ -456,7 +478,7 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
         .query_row(
             &format!(
                 "SELECT w.title,w.project_id,e.physical_session_id,e.payload_json->>'$.text' FROM work_items w
-                 JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=w.id AND outcome='completed' ORDER BY admitted_at DESC,id DESC LIMIT 1)
+                 JOIN runs r ON r.outcome='completed' AND r.id=(SELECT id FROM runs WHERE task_id=w.id ORDER BY admitted_at DESC,id DESC LIMIT 1)
                  JOIN run_attempts t ON t.run_id=r.id AND t.attempt_no=r.attempt_no
                  JOIN timeline_events e ON e.physical_session_id=t.physical_session_id AND e.seq>w.context_reset_seq
                    AND e.kind='message.assistant' AND e.codec=0 AND e.subagent_key IS NULL

@@ -1,11 +1,11 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    AttentionStore, BotStore, BranchStore, CallStore, ChannelStore, CheckStore, DeviceStore,
-    DutyStore, EffectStore, FailureStore, FeedStore, FlowStore, HostStore, LimitStore, LinkStore,
-    MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore, PurgeStore, PushStore,
-    QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore, SearchIndex, SessionStore,
-    StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    AttentionStore, BotStore, BranchStore, CallStore, ChannelStore, CheckStore, DeliveryStore,
+    DeviceStore, DutyStore, EffectStore, FailureStore, FeedStore, FlowStore, HostStore, LimitStore,
+    LinkStore, MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore, PurgeStore,
+    PushStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore, SearchIndex,
+    SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -23,16 +23,16 @@ use sei_types::{
     },
     store::{
         BotChange, BotDraft, BotView, CallAnswer, CallProof, Cause, ChannelDraft, ChannelEvent,
-        Choice, ConflictSide, ContextReset, CutPoint, DelegatedSession, DiaryQuery, DraftChange,
-        DraftEdit, DraftView, DueFlow, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard,
-        Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged, Lane, Maker, Most,
-        NewCall, NewEvent, NewFinding, NextPart, NextStep, PanelButton, PanelContent, PanelView,
-        PartFact, PluginContent, ProjectRegistration, Proposal, Proposed, PurgeRequest,
-        PurgeTarget, PushRegistration, PushState, QueueInput, RaceStart, ResultPage, Review,
-        RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption,
-        SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn,
-        StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict, VerificationFact,
-        When, Woken, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        Choice, ConflictSide, ContextReset, CutPoint, DelegatedSession, DeliveryIntent, DiaryQuery,
+        DraftChange, DraftEdit, DraftView, DueFlow, EffectClaim, EffectIntent, EventFact,
+        FailureNote, FeedCard, Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged,
+        Lane, Maker, Most, NewCall, NewEvent, NewFinding, NextPart, NextStep, PanelButton,
+        PanelContent, PanelView, PartFact, PluginContent, ProjectRegistration, Proposal, Proposed,
+        PurgeRequest, PurgeTarget, PushRegistration, PushState, QueueInput, RaceStart, ResultPage,
+        Review, RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation,
+        SessionResumption, SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope,
+        StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict,
+        VerificationFact, When, Woken, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -8878,4 +8878,355 @@ fn what_runs_by_itself_because_a_device_said_so_stops_with_that_device_and_asks(
     let seen = card(nightly).unwrap().version;
     block_on(s.pool.answer_task(None, "z", nightly, &off, &seen)).unwrap();
     assert_eq!(plan(nightly).0, "completed", "nothing is left to decide");
+}
+
+impl Space {
+    /// The Task runs once. Its check, if it has one, passes, and what the run left is kept.
+    /// `meanwhile` happens before the run ends.
+    fn passes(&self, task: WorkItemId, key: &str, meanwhile: impl FnOnce()) {
+        let run = self.run_in(task, key, self.sandbox()).unwrap();
+        self.says(&run.session, &format!("report of {key}"));
+        meanwhile();
+        block_on(self.pool.claim_step(&run.session, "d")).unwrap();
+        let snapshot = format!("cpk_{}", ulid::Ulid::generate());
+        self.db()
+            .execute(
+                "INSERT INTO checkpoints(id,workspace_id,agent_id,turn_id,ordinal,kind,refs_json,captured_at)
+                 SELECT ?1,workspace_id,id,?2,(SELECT count(*) FROM checkpoints),'turn_end','[]','2020-01-01T00:00:00.000Z' FROM agents WHERE id=?3",
+                [&snapshot, key, &run.session.session_id.to_string()],
+            )
+            .unwrap();
+        let end = TurnSettlement {
+            outcome: Outcome::Succeeded,
+            reason: "test".into(),
+            native_thread_id: Some("t1".into()),
+            turn_id: Some(key.into()),
+            model: None,
+            verification: Some(VerificationFact {
+                candidate_revision: snapshot,
+                check_id: "c".into(),
+                outcome: Outcome::Succeeded,
+                reason: "the check passed".into(),
+                detail: json!({}),
+            }),
+            usage: None,
+            cause: None,
+        };
+        block_on(self.pool.finish_step(&run.session, end, None)).unwrap();
+    }
+
+    /// A model that had no part in it says that it is done, just as it is now.
+    fn vouches(&self, task: WorkItemId) {
+        let review = Review {
+            version: block_on(self.pool.review_subject(task)).unwrap().version,
+            verdict: Verdict::Done,
+            reviewer: None,
+            independence: None,
+            fallback: None,
+            findings: vec![],
+            at: String::new(),
+        };
+        block_on(self.pool.reviewed(task, &review)).unwrap();
+    }
+
+    fn card(&self, task: WorkItemId) -> FeedCard {
+        let mut all = self.cards().into_iter();
+        all.find(|card| card.card_id == task.to_string()).unwrap()
+    }
+
+    fn is(&self, task: WorkItemId) -> String {
+        view_of(self, task).lifecycle
+    }
+
+    /// The report that the Task handed in when it was completed.
+    fn report(&self, task: WorkItemId) -> String {
+        let all = block_on(self.pool.results(self.a)).unwrap().into_iter();
+        let of = |one: &sei_types::store::OwnedResult| one.task == task.to_string();
+        all.filter(of)
+            .find(|one| one.kind == "report")
+            .unwrap()
+            .result
+    }
+}
+
+fn checked(s: &Space, key: &str) -> WorkItemDraft {
+    WorkItemDraft {
+        objective: Some("as it was".into()),
+        verify: Some(json!({ "command": "make test", "repair_attempts": 0 })),
+        no_review: true,
+        ..task(s, key)
+    }
+}
+
+fn says(new: Wording) -> WorkItemChange {
+    WorkItemChange::Edit(new)
+}
+
+#[test]
+fn a_check_goes_on_counting_after_the_text_changed_but_accepts_nothing_by_itself() {
+    let s = space();
+    let (text, is) = (|text: &str| Some(text.to_owned()), Wording::default);
+    let command = |command: &str| Some(json!({ "command": command, "repair_attempts": 0 }));
+    // What is changed while it runs, and what that leaves of what the run showed.
+    let cases = [
+        (
+            "title",
+            Wording {
+                title: text("other"),
+                ..is()
+            },
+            ["changed", "passed"],
+        ),
+        (
+            "objective",
+            Wording {
+                objective: text("other"),
+                ..is()
+            },
+            ["changed", "passed"],
+        ),
+        (
+            "done",
+            Wording {
+                done_when: text("other"),
+                ..is()
+            },
+            ["changed", "passed"],
+        ),
+        (
+            "check",
+            Wording {
+                verify: command("make all"),
+                ..is()
+            },
+            ["same", "changed"],
+        ),
+    ];
+    for (what, new, left) in cases {
+        let one = s.add(&checked(&s, what));
+        s.passes(one, what, || {
+            s.set(&format!("edit-{what}"), one, says(new)).unwrap()
+        });
+        assert_eq!(
+            (s.is(one).as_str(), view_of(&s, one).revision),
+            ("open", 2),
+            "{what}"
+        );
+        let of = s.card(one).details;
+        assert_eq!(
+            of["evidence"],
+            json!({ "text": left[0], "check": left[1] }),
+            "{what}"
+        );
+        // Another model holds the same work against the new text. That does not replace a check.
+        s.vouches(one);
+        let open = if what == "check" { "open" } else { "completed" };
+        assert_eq!(
+            (s.is(one).as_str(), view_of(&s, one).runs.len()),
+            (open, 1),
+            "{what}"
+        );
+    }
+    // The same text again is what the run was for, whatever its number.
+    let one = s.add(&checked(&s, "back"));
+    s.passes(one, "back", || {
+        for (key, title) in [("edit-to", "other"), ("edit-back", "back")] {
+            s.set(
+                key,
+                one,
+                says(Wording {
+                    title: text(title),
+                    ..is()
+                }),
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(
+        (s.is(one).as_str(), view_of(&s, one).revision),
+        ("completed", 3)
+    );
+}
+
+#[test]
+fn a_review_is_asked_for_once_for_each_thing_that_there_is_to_look_at() {
+    let s = space();
+    let draft = WorkItemDraft {
+        no_review: false,
+        independent_review: true,
+        ..checked(&s, "one")
+    };
+    let one = s.add(&draft);
+    let due = || block_on(s.pool.reviews_due()).unwrap();
+    let title = |key: &str, title: &str| {
+        let title = Some(title.to_owned());
+        s.set(
+            key,
+            one,
+            says(Wording {
+                title,
+                ..Wording::default()
+            }),
+        )
+        .unwrap();
+    };
+    s.passes(one, "one", || {
+        let session = view_of(&s, one).session_id.unwrap();
+        let turn = s.db().query_row(
+            "SELECT active_physical_session_id FROM agents WHERE id=?",
+            [session.to_string()],
+            |r| r.get::<_, String>(0),
+        );
+        let found = block_on(
+            s.pool
+                .share_finding(turn.unwrap().parse().unwrap(), &noted("lock")),
+        );
+        assert!(found.is_ok());
+    });
+    assert_eq!(due(), [one]);
+    s.vouches(one);
+    assert_eq!(due(), []);
+    // The title may be all that it says, so what was said of the old one is not enough.
+    title("a", "remove it");
+    assert_eq!(due(), [one]);
+    let refused = s.set("early", one, WorkItemChange::Complete).unwrap_err();
+    assert!(
+        refused.message.contains("had no part"),
+        "{}",
+        refused.message
+    );
+    s.vouches(one);
+    // Changed back, the first review is about exactly this, though it is not the last one.
+    title("b", "one");
+    assert_eq!(due(), []);
+    // Nobody pays for a look at what has to run again first.
+    let verify = Some(json!({ "command": "make all", "repair_attempts": 0 }));
+    let new = |verify| {
+        says(Wording {
+            verify,
+            ..Wording::default()
+        })
+    };
+    s.set("c", one, new(verify)).unwrap();
+    assert_eq!(due(), []);
+    let verify = Some(json!({ "command": "make test", "repair_attempts": 0 }));
+    s.set("d", one, new(verify)).unwrap();
+    assert_eq!(due(), []);
+
+    // The person looked at a card, and what it is about was taken back before they answered.
+    let seen = s.card(one).version;
+    let found = block_on(s.pool.results(s.a)).unwrap().remove(0).result;
+    block_on(s.pool.judge_result(&StoreCaller::Host, &found, false)).unwrap();
+    let accept = |key: &str, seen: &str| {
+        let change = WorkItemChange::Complete;
+        block_on((s.pool).answer_task(None, key, one, &change, seen)).map(|_| ())
+    };
+    assert!(accept("stale", &seen).is_err());
+    assert_eq!((s.is(one).as_str(), due()), ("open", vec![one]));
+    s.vouches(one);
+    accept("now", &s.card(one).version).unwrap();
+    assert_eq!(s.is(one), "completed");
+}
+
+#[test]
+fn a_task_that_was_split_up_closes_by_itself_only_for_what_it_was_split_up_for() {
+    let s = space();
+    let parent = |key: &str, verify: Option<Value>| {
+        s.add(&WorkItemDraft {
+            verify,
+            no_review: true,
+            ..task(&s, key)
+        })
+    };
+    let part = |of: WorkItemId, key: &str| {
+        s.add(&WorkItemDraft {
+            parent_id: Some(of),
+            no_review: true,
+            ..task(&s, key)
+        })
+    };
+    let same = parent("same", None);
+    s.passes(part(same, "p1"), "p1", || ());
+    assert_eq!(s.is(same), "completed");
+
+    let other = parent("other", None);
+    let first = part(other, "p2");
+    let new = Wording {
+        title: Some("more".into()),
+        ..Wording::default()
+    };
+    s.set("more", other, says(new)).unwrap();
+    s.passes(first, "p2", || ());
+    assert_eq!(
+        (s.is(first).as_str(), s.is(other).as_str()),
+        ("completed", "open")
+    );
+    s.set("accept", other, WorkItemChange::Complete).unwrap();
+    assert_eq!(s.is(other), "completed");
+
+    let own = parent(
+        "own",
+        Some(json!({ "command": "make test", "repair_attempts": 0 })),
+    );
+    s.passes(part(own, "p3"), "p3", || ());
+    assert_eq!(s.is(own), "open", "nothing ran its check");
+
+    let wrong = parent("wrong", None);
+    let (one, two) = (part(wrong, "p4"), part(wrong, "p5"));
+    s.passes(one, "p4", || ());
+    block_on(
+        s.pool
+            .judge_result(&StoreCaller::Host, &s.report(one), false),
+    )
+    .unwrap();
+    s.passes(two, "p5", || ());
+    assert_eq!(s.is(wrong), "open");
+}
+
+#[test]
+fn what_the_person_rejected_carries_nothing_further() {
+    let s = space();
+    let up = s.add(&checked(&s, "up"));
+    let down = s.add(&WorkItemDraft {
+        depends_on: vec![up],
+        ..task(&s, "down")
+    });
+    s.passes(up, "up", || ());
+    let of = block_on(s.pool.deliverable(up)).unwrap();
+    assert!(of.checked);
+    let intent = |key: &str| DeliveryIntent {
+        operation_id: key.into(),
+        task_id: up,
+        line: "main".into(),
+        old: None,
+        new: Some("c1".into()),
+        snapshot: of.snapshot,
+        unchecked: true,
+    };
+    let judge = |holds| {
+        block_on(
+            s.pool
+                .judge_result(&StoreCaller::Host, &s.report(up), holds),
+        )
+        .unwrap();
+    };
+    let why = |refused: SeiError| refused.message;
+    // It was looked at before, and is taken back before anything moves.
+    judge(false);
+    let refused = block_on(s.pool.begin_delivery(&intent("one"))).unwrap_err();
+    assert!(why(refused).contains("rejected"));
+    assert!(why(s.run(down, "early").unwrap_err()).contains("rejected what it delivered"));
+    judge(true);
+    s.run(down, "now").unwrap();
+    // Nobody can tell any more which check it was that passed.
+    let purged = "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE task_id=?";
+    s.db().execute(purged, [up.to_string()]).unwrap();
+    assert!(!block_on(s.pool.deliverable(up)).unwrap().checked);
+    let refused = block_on(s.pool.begin_delivery(&intent("two"))).unwrap_err();
+    assert!(why(refused).contains("deliver it again"));
+    let again = DeliveryIntent {
+        unchecked: false,
+        ..intent("three")
+    };
+    block_on(s.pool.begin_delivery(&again)).unwrap();
 }

@@ -22,6 +22,10 @@ use std::path::PathBuf;
 const ROUNDS: usize = 3;
 /// How long a check may take.
 const TIME_LIMIT: Duration = Duration::from_secs(600);
+/// Why the check of a Task ran again for its delivery, or did not.
+const SAME_FILES: &str = "exactly these files passed it before";
+const CHECK_CHANGED: &str = "it is not the one that the Task passed";
+const MORE_THERE: &str = "the branch has other changes as well";
 /// Files of a clash that are named.
 const NAMED: usize = 10;
 
@@ -195,6 +199,7 @@ async fn round(
         old: old.clone(),
         new: None,
         snapshot: work.of.snapshot,
+        unchecked: false,
     };
     let new = match joined {
         Together::Commit(new) if new == base => {
@@ -221,8 +226,20 @@ async fn round(
     };
     intent.new = Some(new.clone());
     let (lines, at) = (work.lines.clone(), new.clone());
-    // What was checked before is exactly what will be there.
-    if git(move || lines.tree(&at)).await? != work.tree {
+    let same = git(move || lines.tree(&at)).await? == work.tree;
+    let (again, first) = match (same, work.of.checked) {
+        (true, true) => (None, String::new()),
+        (true, false) => (
+            Some(CHECK_CHANGED),
+            "the Task has another check since it ran, and".to_owned(),
+        ),
+        (false, _) => (
+            Some(MORE_THERE),
+            format!("together with what is on {line},"),
+        ),
+    };
+    intent.unchecked = again.is_none();
+    if again.is_some() {
         let Some(command) = work.of.check.clone() else {
             let why = format!(
                 "{line} changed since, and the Task has no check that could show that both work \
@@ -235,7 +252,7 @@ async fn round(
             return Err(estop::ended(shared));
         }
         if checked.status != Status::Passed {
-            let why = format!("together with what is on {line}, {}", checked.reason);
+            let why = format!("{first} {}", checked.reason);
             let output = Some(checked.output);
             return failed(shared, &intent, &why, output).await.map(Some);
         }
@@ -274,7 +291,11 @@ async fn round(
     let (lines, project, to) = (work.lines.clone(), work.project(), line.to_owned());
     // It is delivered already; to see it is another matter.
     let _ = git(move || lines.show_line(&project, &to)).await;
-    Ok(Some(told(&view, None, files)))
+    let mut told = told(&view, None, files);
+    if work.of.check.is_some() {
+        told["check"] = json!({ "again": again.is_some(), "why": again.unwrap_or(SAME_FILES) });
+    }
+    Ok(Some(told))
 }
 
 async fn failed(

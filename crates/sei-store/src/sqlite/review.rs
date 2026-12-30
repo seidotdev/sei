@@ -1,7 +1,8 @@
 //! What a model says about work that it had no part in. It counts for exactly what it looked at:
 //! when a Task runs again, or a Goal gets another one, it says nothing any more.
 use super::{
-    Result, StoreError, StorePool, budget, feed, graph, patrols, project::NOW, race, session,
+    Result, StoreError, StorePool, budget, evidence, feed, graph, patrols, project::NOW, race,
+    results, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -89,19 +90,31 @@ fn version(db: &Connection, id: &str) -> Result<String> {
         };
         json!([row.run, row.outcome, snapshot])
     };
-    Ok(canonical_content_sha256(&json!([of.criteria, left]))?)
+    let gone = results::gone(db, id)?;
+    // Without any, it is what it always was, so that no review is asked for twice.
+    let about = match gone.is_empty() {
+        true => json!([of.criteria, left]),
+        false => json!([of.criteria, left, gone]),
+    };
+    Ok(canonical_content_sha256(&about)?)
 }
 
-/// The last review, if what it is about did not change since.
+/// The last review of exactly what there is now.
 pub(super) fn current(db: &Connection, id: &str) -> Result<Option<Review>> {
-    let Some(last) = race::load(db, id)?.reviews.pop() else {
+    let reviews = race::load(db, id)?.reviews;
+    if reviews.is_empty() {
         return Ok(None);
-    };
+    }
     match version(db, id) {
-        Ok(version) => Ok(Some(last).filter(|last| last.version == version)),
+        Ok(version) => Ok(reviews.into_iter().rfind(|one| one.version == version)),
         Err(StoreError::CannotRun(_)) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether one says that it is done, just as it is now.
+pub(super) fn done(db: &Connection, id: &str) -> Result<bool> {
+    Ok(current(db, id)?.is_some_and(|review| review.verdict == Verdict::Done))
 }
 
 /// Why it cannot be accepted yet, if that is for want of a review.
@@ -110,8 +123,7 @@ pub(super) fn missing(db: &Connection, id: &str) -> Result<Option<&'static str>>
     if super::runs::against(db, id, &[(&required, MISSING)])?.is_none() {
         return Ok(None);
     }
-    let done = current(db, id)?.is_some_and(|review| review.verdict == Verdict::Done);
-    Ok((!done).then_some(MISSING))
+    Ok((!done(db, id)?).then_some(MISSING))
 }
 
 fn open(db: &Connection, goal: &str) -> Result<bool> {
@@ -345,14 +357,15 @@ fn due(db: &Connection) -> Result<Vec<String>> {
         let ready = match race::of(db, &id)? {
             // Nobody pays for a review of one that is not gone on with.
             Some(race) => race::ahead(db, &race)?.as_deref() == Some(id.as_str()),
-            None => graph::undeliverable(db, &id)? == Some(MISSING),
+            // Nor of one that has to run again for its new check.
+            None => {
+                graph::undeliverable(db, &id)? == Some(MISSING)
+                    && evidence::of(db, &id)?.is_none_or(|shown| shown.checked())
+            }
         };
-        let Ok(version) = version(db, &id) else {
-            continue;
-        };
-        let said = race::load(db, &id)?.reviews.pop();
         if ready
-            && said.is_none_or(|last| last.version != version)
+            && version(db, &id).is_ok()
+            && current(db, &id)?.is_none()
             && budget::used_up(db, &id)?.is_none()
         {
             due.push(id);

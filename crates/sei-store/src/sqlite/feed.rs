@@ -2,7 +2,7 @@
 //! outlive what it stands for nor miss it.
 use super::{
     Result, StoreError, StorePool, authorization, bots, budget, channels, deliveries, dispatch,
-    estop, gates, graph, limits,
+    estop, evidence, gates, graph, limits,
     project::{NOW, new_id},
     race, review,
     session::{self, OBSERVED},
@@ -191,8 +191,6 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         program: Option<String>,
         /// Whom a Bot wants to give it to at the same time.
         race: Option<Value>,
-        /// Its text was changed after its last run began.
-        reworded: bool,
         /// What was set for it, if that was stopped.
         stopped: Option<String>,
     }
@@ -204,7 +202,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
                CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
-               iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',coalesce(r.task_revision<w.revision,0),
+               iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',
                iif({stopped},w.trigger_config_json,NULL)
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
@@ -252,8 +250,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 holds_up: r.get(16)?,
                 program: r.get(17)?,
                 race: r.get::<_, Option<String>>(18)?.and_then(|race| serde_json::from_str(&race).ok()),
-                reworded: r.get(19)?,
-                stopped: r.get(20)?,
+                stopped: r.get(19)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -264,6 +261,12 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             Ok::<_, StoreError>(option("accept", "Accept what it delivered", why))
         };
         let review = review::current(db, &row.id)?;
+        // What its parts show is with them.
+        let shown = match row.split {
+            true => None,
+            false => evidence::of(db, &row.id)?,
+        };
+        let reworded = shown.is_some_and(|shown| shown.text == evidence::Text::Changed);
         let unseen = row.outcome.as_deref() == Some("faulted");
         let failed = unseen || row.outcome.as_deref() == Some("failed");
         let refused = unseen.then_some(super::runs::UNSEEN);
@@ -333,7 +336,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when,
-                "reworded": row.reworded, "refused_before": refused, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
+                "reworded": reworded, "evidence": shown, "refused_before": refused, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
         })?);

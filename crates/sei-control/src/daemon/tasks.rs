@@ -291,12 +291,14 @@ pub(super) async fn change(
     let suggested = matches!(change, WorkItemChange::Approve)
         && (store.work_items(Some(id)).await?.first()).is_some_and(|t| t.proposed);
     let stuck = match (&change, params["version"].as_str()) {
-        (WorkItemChange::Approve, Some(seen)) if seen.len() < super::feed::SEEN => {
+        (WorkItemChange::Approve | WorkItemChange::Complete, Some(seen))
+            if seen.len() < super::feed::SEEN =>
+        {
             return Err(invalid(
                 "that is too little of the version to tell it from another",
             ));
         }
-        (WorkItemChange::Approve, Some(seen)) => {
+        (WorkItemChange::Approve | WorkItemChange::Complete, Some(seen)) => {
             store.answer_task(None, &key, id, &change, seen).await?
         }
         _ => (store.change_work_item(&StoreCaller::Host, &key, id, &change)).await?,

@@ -388,7 +388,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "the Task waits for an answer; see `sei gate list`",
         ),
         (Act, &given_up, graph::GIVEN_UP),
-        (Act, &unmet, "a Task it depends on is not completed"),
+        (Act, &unmet, graph::UNMET),
         (
             Start,
             "EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)",

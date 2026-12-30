@@ -269,7 +269,13 @@ pub enum Tasks {
     },
     /// Accept what a Task delivered. What waited for it may go on. A Goal is completed once a model
     /// that had no part in it says that it is done.
-    Complete { task: String },
+    Complete {
+        task: String,
+        /// The version you looked at, as `sei feed list` shows it. When anything about it changed
+        /// since, nothing is accepted.
+        #[arg(long, value_name = "VERSION")]
+        seen: Option<String>,
+    },
     /// Bring what a completed Task left to a branch: it is put together with what is there, checked
     /// again if that makes a difference, and kept on a line of its own. Your branch only moves
     /// with `sei project apply`.
@@ -789,8 +795,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             }
             Ok(())
         }
-        Tasks::Complete { task } => {
-            change(home, "work_item.complete", json!({ "work_item_id": task })).await
+        Tasks::Complete { task, seen } => {
+            let asked = json!({ "work_item_id": task, "version": seen });
+            change(home, "work_item.complete", asked).await
         }
         Tasks::Deliver { task, to, json } => {
             by_a_person().map_err(fail)?;
@@ -809,6 +816,13 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 "there" => println!("{to} has this already"),
                 "sent" => {
                     changes(&done["files"]);
+                    if let Some(why) = done["check"]["why"].as_str() {
+                        let how = match done["check"]["again"] == true {
+                            true => "ran again and passed",
+                            false => "did not run again",
+                        };
+                        println!("its check {how}: {why}");
+                    }
                     println!("delivered to {to}; `sei project apply` brings your branch there");
                 }
                 _ => {}

@@ -208,6 +208,29 @@ fn verified_deliverable_is_rechecked_once_before_landing_and_stale_evidence_bloc
 }
 
 #[test]
+fn a_check_that_was_changed_after_the_run_decides_whether_the_same_files_are_delivered() {
+    let (_dir, w, _demo, _up) = works();
+    let home = &w.home;
+    let deliver = |title: &str, script: &str, check: &str| {
+        let task = w.task(title, script, None);
+        let check = format!("echo ran >>{}; {check}", home.join("checks").display());
+        answer(home, &["tasks", "edit", &task, "--verify", &check]);
+        answer(home, &["tasks", "complete", &task]);
+        let ran = w.checks();
+        let (code, out, said) = tasks(home, &["deliver", &task, "--json"]);
+        assert_eq!(w.checks(), ran + 1, "{title}: {out}{said}");
+        (code, out, said)
+    };
+    let (code, _, said) = deliver("Bad", "echo 8 >low", "test $(cat low) = 7");
+    assert!(
+        code == 1 && said.contains("another check since it ran"),
+        "{said}"
+    );
+    let (code, out, said) = deliver("Good", "echo 7 >low", "test $(cat low) = 7");
+    assert!(code == 0 && out["check"]["again"] == true, "{out}{said}");
+}
+
+#[test]
 fn work_that_was_begun_early_waits_for_what_it_is_built_on() {
     let (_dir, w, demo, _up) = works();
     let home = &w.home;

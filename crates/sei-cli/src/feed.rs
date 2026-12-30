@@ -293,6 +293,16 @@ fn show(found: &Value) {
         if details["reworded"] == true {
             println!("    its text was changed after this run began");
         }
+        match details["evidence"]["check"].as_str() {
+            Some("passed") if details["reworded"] == true => {
+                println!("    its check still counts: the same command passed on what is there");
+            }
+            Some("changed") => println!("    it has another check now, which did not run yet"),
+            Some("erased") => println!(
+                "    what this run was given was erased, so nothing shows that its check passed"
+            ),
+            _ => {}
+        }
         // Paused for one reason, so one command answers exactly those that are listed.
         let count = card["same_cause"].as_u64().unwrap_or(1);
         let same = cards[nth + 1..].iter();

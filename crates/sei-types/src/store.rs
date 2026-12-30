@@ -2803,8 +2803,10 @@ pub struct Deliverable {
     /// Where the work was done.
     pub checkout: String,
     pub snapshot: crate::id::CheckpointId,
-    /// The check that this exact code passed. Without one, the user looked at it and accepted it.
+    /// The check that the Task has now. Without one, the user looked at it and accepted it.
     pub check: Option<String>,
+    /// This exact code passed that check, or there is none.
+    pub checked: bool,
 }
 
 /// To move the line of a branch from exactly `old` to `new`.
@@ -2817,6 +2819,8 @@ pub struct DeliveryIntent {
     /// `None` if it came to no such commit.
     pub new: Option<String>,
     pub snapshot: crate::id::CheckpointId,
+    /// Its check was not run again, since these exact files passed it before.
+    pub unchecked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

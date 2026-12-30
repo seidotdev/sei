@@ -18,6 +18,7 @@ mod dispatch;
 mod duties;
 mod effects;
 mod estop;
+mod evidence;
 mod failures;
 mod feed;
 mod gates;

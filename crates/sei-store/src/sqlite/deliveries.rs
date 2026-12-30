@@ -1,6 +1,9 @@
 //! What was delivered to the lines of a project, in the same ledger as every other action whose
 //! end could be missed. The line itself is in Git and moves outside of any transaction.
-use super::{Result, StoreError, StorePool, estop, feed, graph, project::NOW, runs::against};
+use super::{
+    Result, StoreError, StorePool, estop, evidence, feed, graph, project::NOW, results,
+    runs::against,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
     id::{CheckoutId, ProjectId, WorkItemId},
@@ -51,7 +54,7 @@ fn one(db: &Connection, id: &str) -> Result<Option<DeliveryView>> {
 
 fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
     let id = task.to_string();
-    let unmet = graph::unmet("w.id");
+    let (unmet, rejected) = (graph::unmet("w.id"), results::rejected("w"));
     let refused = against(
         db,
         &id,
@@ -78,7 +81,8 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
                 "the Task is not completed; accept what it did first, with `sei tasks complete`",
             ),
             (feed::HELD.0, feed::HELD.1),
-            (&unmet, "a Task it depends on is not completed"),
+            (&unmet, graph::UNMET),
+            (&rejected, "the user rejected what this Task delivered"),
         ],
     )?;
     if let Some(why) = refused {
@@ -89,7 +93,6 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
             r.get(0)
         })?;
     estop::refuse_new(db, goal.as_deref())?;
-    // What a run completed with a check passed it, and exactly with what it left.
     type Last = (
         String,
         String,
@@ -102,7 +105,7 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
     );
     let last: Option<Last> = db
         .query_row(
-            "SELECT w.title,w.project_id,h.root_path,a.workspace_id,r.outcome='completed',r.definition_snapshot_json->>'$.verify.command',w.review,
+            "SELECT w.title,w.project_id,h.root_path,a.workspace_id,r.outcome='completed',w.verifier_json->>'$.command',w.review,
                (SELECT s.result_json->>'$.turn_id' FROM run_steps s WHERE s.run_id=r.id AND s.kind='agent_turn' ORDER BY s.rowid DESC LIMIT 1)
              FROM work_items w JOIN project_hosts h ON h.project_id=w.project_id JOIN runs r ON r.task_id=w.id JOIN agents a ON a.id=r.agent_id
              WHERE w.id=? ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1",
@@ -146,6 +149,7 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
         project: (project.parse().map_err(|_| id())?, root),
         checkout,
         snapshot: snapshot.parse().map_err(|_| id())?,
+        checked: evidence::of(db, &task.to_string())?.is_some_and(|shown| shown.checked()),
         check,
     })
 }
@@ -183,9 +187,15 @@ fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str
 
 fn begin(tx: &Transaction<'_>, new: &DeliveryIntent) -> Result<()> {
     // It took a while to check, and the user may have changed their mind.
-    if deliverable(tx, new.task_id)?.snapshot != new.snapshot {
+    let now = deliverable(tx, new.task_id)?;
+    if now.snapshot != new.snapshot {
         return Err(StoreError::CannotRun(
             "the Task was run again meanwhile; deliver it again",
+        ));
+    }
+    if new.unchecked && !now.checked {
+        return Err(StoreError::CannotRun(
+            "what showed that its check passed is gone meanwhile; deliver it again",
         ));
     }
     put(tx, new, "sending", None)

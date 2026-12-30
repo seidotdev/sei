@@ -65,6 +65,11 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
     }
     tx.execute("UPDATE work_items SET revision=revision+1 WHERE id=?", [id])?;
     if says {
+        // Its parts were made of what it said until now, so somebody has to look at them together.
+        tx.execute(
+            "UPDATE work_items SET review=1 WHERE id=?1 AND EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=?1)",
+            [id],
+        )?;
         // What a check may start by itself was permitted for what it looked for until now.
         patrols::revoke(tx, id, "what it says was changed")?;
         duties::changed(tx, id, "what it says")?;

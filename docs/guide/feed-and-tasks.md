@@ -89,7 +89,7 @@ What is shared is short: a finding that an agent hands in while it works, and th
 - **One project at a time.** A Bot that works in several names the one it looks in, and needs each one's permission.
 - **Taking it back works at once.** Turn a switch off, reject a result, or [erase](./security.md#purging) what it came of, and the next look no longer shows it, nor that something is missing. An agent that read it before still knows it.
 
-Results are claims, not facts. Each says whether you confirmed it, and nobody else can: `sei results list <project-id>` shows them, `sei results verify` and `sei results reject` decide. An agent that disagrees hands in its own finding, and both then name each other. A finding can be corrected, which makes a new version. The agent must name the newest version, so a correction made from an old one is refused and nothing is overwritten. If you erase a version, its text goes and its number stays: `sei results list` shows it as `erased`, and no older version takes its place. A Task that relies on a result names the exact version in its report, and that version can still be opened after a newer one came.
+Results are claims, not facts. Each says whether you confirmed it, and nobody else can: `sei results list <project-id>` shows them, `sei results verify` and `sei results reject` decide. When you reject the report of a completed Task, that Task cannot be delivered, and Tasks that depend on it do not start, until you confirm the report or drop the dependency. An agent that disagrees hands in its own finding, and both then name each other. A finding can be corrected, which makes a new version. The agent must name the newest version, so a correction made from an old one is refused and nothing is overwritten. If you erase a version, its text goes and its number stays: `sei results list` shows it as `erased`, and no older version takes its place. A Task that relies on a result names the exact version in its report, and that version can still be opened after a newer one came.
 
 Seeing a result opens nothing else. It gives no right to the history or files of the Task it came of, wakes nobody, and approves nothing.
 
@@ -164,11 +164,22 @@ sei tasks review <task-id>          # or ask for one at any time
 
 It starts with nothing but what was asked for, the changes, and how Sei's own run of the check ended. It cannot change anything, and says one of three things: all is done, something is missing, or nobody can tell from this. Then it names the places.
 
-- **It counts for exactly what it saw.** When the Task runs again, you need a new one. In a race, a review of one candidate says nothing about another, even if both left the same files.
+- **It counts for exactly what it saw.** When the Task runs again, when you change its text, or when something it handed in is rejected or erased, you need a new one. Change the text back, and the review of that text counts again. In a race, a review of one candidate says nothing about another, even if both left the same files.
 - **It does not decide.** You still accept the result yourself. Only a race that you started with `--auto-pick` and a Task with `--no-review` go on without you, and then only if the reviewer said that all is done.
 - **You see who said it.** A model of another vendor finds more of what the first one overlooks, so Sei prefers one that you allowed. Otherwise it asks the same vendor, and tells you so.
 
 A Goal is only complete when its Tasks are, and when such a review says that together they are what you wanted.
+
+### When you change a Task after it ran
+
+The work stays, and changing the text starts no run. Sei then looks at each thing that spoke for the work by itself:
+
+- **The check** still counts if the Task has the same command and what the run left is the same. New words alone do not make it run again.
+- **Accepting it** is another matter, because the title may be all that says what you wanted. A Task with `--no-review` no longer closes by itself. Accept it, let another model look at it, or run it again.
+- **A new check** has not run on anything yet, so nothing closes by itself. You can still accept the work, and the check then runs before it is delivered.
+- **A Task that was split up** waits for you once its parts are done, if you changed it in the meantime or if it has a check of its own.
+
+If what a run was given was erased, Sei cannot tell what its check was, and treats it as one that did not run.
 
 ### From a Task's result to your branch
 
@@ -184,7 +195,7 @@ sei project apply <project-id>                   # see what is there and not on 
 sei project apply <project-id> --commit <commit> # bring your branch there
 ```
 
-**Checked as it will be there.** Two changes can each be good and break something together. Sei puts the work on top of the line and runs the Task's check on exactly that result, in a checkout of its own. If exactly these files passed already, it does not run again. When the line moves meanwhile, Sei starts over with what is there now. A Task without a check can only be delivered while nothing else changed on the branch since, because nothing could show that both go together.
+**Checked as it will be there.** Two changes can each be good and break something together. Sei puts the work on top of the line and runs the Task's check on exactly that result, in a checkout of its own. If exactly these files passed that same check already, it does not run again. If you gave the Task another check since, that one runs, even when the files are the same. When the line moves meanwhile, Sei starts over with what is there now. A Task without a check can only be delivered while nothing else changed on the branch since, because nothing could show that both go together.
 
 **When it does not fit.** The branch, the line and the work all stay as they are, and a `delivery` card says why: the check failed, or both changed the same places. Let a new Task start from the branch as it is now, or merge by hand. The line is in your repository as `refs/sei/integration/<branch>`. When you committed to the branch yourself, the next delivery goes on top of that. When you and the line went different ways, Sei asks you to merge one into the other first.
 

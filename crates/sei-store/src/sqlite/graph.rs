@@ -1,6 +1,6 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, budget, duties, effects, feed, patrols,
+    Result, StoreError, StorePool, budget, duties, effects, evidence, feed, patrols,
     project::NOW,
     queue, race, results, review,
     runs::{self, against},
@@ -44,14 +44,19 @@ fn line(task: &str, holds: &str) -> String {
     )
 }
 
-/// Whether something `task` needs is not delivered. What a Task needs, all of its parts need.
+/// Whether something `task` needs is not delivered, or is no good after all. What a Task needs, all
+/// of its parts need.
 pub(super) fn unmet(task: &str) -> String {
+    let rejected = results::rejected("d");
     line(
         task,
-        "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id
-           WHERE e.task_id=p.id AND d.lifecycle<>'completed')",
+        &format!(
+            "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id
+               WHERE e.task_id=p.id AND (d.lifecycle<>'completed' OR {rejected}))"
+        ),
     )
 }
+pub(super) const UNMET: &str = "a Task it depends on is not completed, or the user rejected what it delivered; `sei results verify` takes that back, and `sei tasks update --not-depends-on` drops it";
 
 /// Whether something `task` needs will never be delivered.
 pub(super) fn given_up(task: &str) -> String {
@@ -601,7 +606,7 @@ pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static
                 "none of its parts was completed; cancel it instead",
             ),
             (&given_up, GIVEN_UP),
-            (&unmet, "a Task it depends on is not completed"),
+            (&unmet, UNMET),
             (effects::UNSETTLED, effects::UNSETTLED_WHY),
         ],
     )?;
@@ -621,30 +626,44 @@ fn complete(tx: &Transaction<'_>, id: &str) -> Result<()> {
     }
     refuse(undeliverable(tx, id)?)?;
     results::deliver(tx, id)?;
-    close(tx, id, "lifecycle='completed'")
+    // That somebody did is what shows that it is good, where nothing else does.
+    close(tx, id, "lifecycle='completed',review=1")
 }
 
 /// Close the Task if nobody asked to look at it first and all it was for is done.
 pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    let done: bool = tx.query_row(
+    let (may, split, parts): (bool, bool, bool) = tx.query_row(
         &format!(
             "SELECT w.review=0 AND NOT {} AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
-               AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
-               AND (EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) OR 'completed' IS
-                 -- One that began before its text was changed did something else.
-                 (SELECT iif(r.task_revision=w.revision,r.outcome,NULL) FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1))
+               AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id),
+               EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id),
+               -- Nothing holds the parts together against a check of its own.
+               w.verifier_json->>'$.command' IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND {})
              FROM work_items w WHERE w.id=?",
             super::schedule::GOES_ON,
-            feed::HELD.0
+            feed::HELD.0,
+            results::rejected("c")
         ),
         [id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if done && undeliverable(tx, id)?.is_none() {
+    if may && (if split { parts } else { shown(tx, id)? }) && undeliverable(tx, id)?.is_none() {
         results::deliver(tx, id)?;
         close(tx, id, "lifecycle='completed'")?;
     }
     Ok(())
+}
+
+/// Whether the last run shows that the Task is done as it reads now. One that began with other text
+/// did something else, unless a model that had no part in it held the work against the new text.
+fn shown(db: &Connection, id: &str) -> Result<bool> {
+    Ok(match evidence::of(db, id)? {
+        Some(shown) if shown.checked() => {
+            shown.text == evidence::Text::Same || review::done(db, id)?
+        }
+        _ => false,
+    })
 }
 
 const RUNNING: (&str, &str) = (
