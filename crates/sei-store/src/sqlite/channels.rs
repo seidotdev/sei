@@ -515,6 +515,7 @@ fn intake(
             &thread,
         ),
     )?;
+    super::origins::made_for(tx, &task.to_string(), "channel", Some(&id.to_string()))?;
     Ok(Some(task))
 }
 

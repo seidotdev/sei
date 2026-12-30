@@ -98,7 +98,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
-| `work_item.board` | query | `workspace.read` * | `work_item_id?` | All Tasks and Goals, or one, with their `runs` |
+| `work_item.board` | query | `workspace.read` * | `work_item_id?`, `event_id?` | All Tasks and Goals, or one, or those that go back to a message, with their `runs` and `origins` |
 | `work_item.goals` | query | `workspace.read` * |  | The Goals that are open, with how far they are |
 | `work_item.create` | command | `automation.manage` * | `project_id`, `title`, … | Make a Task. See [below](#a-new-task) |
 | `work_item.edit` | command | `automation.manage` * | `work_item_id`, `title?`, `objective?`, `done_when?`, `ongoing?`, `verify?`, `repair_attempts?` | Change its text. A run that is under way keeps the old one |

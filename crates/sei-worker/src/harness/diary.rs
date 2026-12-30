@@ -201,6 +201,10 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                         "objective": text("All that the agent needs to know. It sees nothing of \
                             this conversation"),
                         "done_when": text("How to tell that it is done"),
+                        "quotes": { "type": "array", "items": { "type": "string" }, "maxItems": 5,
+                            "description": "What the user said in this conversation that asks for this, or \
+                                limits it, word for word, and only the part that matters. First what \
+                                asked for it, also if that was said some turns ago. The agent gets to see it" },
                         "check": text("Only if sei_board named several checks in `waiting`: the \
                             ID of the one that this came of"),
                         "object": text("Only for what a check found, together with `version` and \
@@ -216,6 +220,20 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                         "max_tokens": { "type": "integer", "description": "Most tokens that all its turns may use together" },
                     }),
                     &["project", "title", "objective"],
+                ),
+            },
+            Tool {
+                name: "sei_add_to_task",
+                description: "Add to a Task that you lead what the user has just said about it. Only \
+                    for something that they said in this turn. It counts from the next run of the \
+                    Task on and starts nothing.",
+                schema: schema(
+                    json!({
+                        "task": text("The Task's ID"),
+                        "quotes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5,
+                            "description": "What they said about it, word for word" },
+                    }),
+                    &["task", "quotes"],
                 ),
             },
             Tool {

@@ -128,6 +128,14 @@ pub async fn answer(
             store.dealt_with(turn, duties, through).await?;
             Ok(json!({ "state": "noted", "note": note }))
         }
+        Some("sei_add_to_task") => {
+            let task = asked["task"].as_str().and_then(|id| id.parse().ok());
+            let task = task.ok_or_else(|| invalid("name the Task by its ID"))?;
+            let turn = session.physical_session_id;
+            store.add_to_task(turn, task, quotes(asked)?).await?;
+            Ok(json!({ "work_item_id": task, "state": "added",
+                "note": "It counts from the Task's next run on. A run under way does not know of it, and nothing starts because of it." }))
+        }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
         Some("sei_remember") => {
             let project = match asked["project"].as_str().map(str::trim) {
@@ -409,6 +417,13 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
     }))
 }
 
+/// What the Bot says that the user said. The Space looks whether that is so.
+fn quotes(asked: &Value) -> Result<Vec<String>, SeiError> {
+    let all = asked["quotes"].as_array().into_iter().flatten();
+    let all: Option<Vec<_>> = all.map(|one| Some(one.as_str()?.to_owned())).collect();
+    all.ok_or_else(|| invalid("quotes is a list of texts"))
+}
+
 async fn propose(
     store: &StorePool,
     session: &DelegatedSession,
@@ -454,6 +469,7 @@ async fn propose(
             )
             .map_err(|_| invalid("max_usd and max_tokens are numbers above zero"))?,
         },
+        quotes: quotes(asked)?,
     };
     // The same suggestion twice in one turn is one: a harness may ask again after a lost answer.
     let same = serde_json::to_vec(&proposal).map_err(|e| invalid(e.to_string()))?;

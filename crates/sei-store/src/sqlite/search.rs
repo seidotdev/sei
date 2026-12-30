@@ -156,7 +156,8 @@ impl SearchDb {
             let mut out = Vec::new();
             for (order, scope) in applied_since(db, done.unsigned_abs())? {
                 let mut ranges = Vec::new();
-                if let PurgeScope::Event { event_id, .. } = &scope {
+                if let PurgeScope::Event { event_id, copies, .. } = &scope {
+                    ranges.extend(copies.iter().map(|copy| (copy.seq, copy.seq, None)));
                     let seq: Option<i64> = db
                         .query_row(
                             "SELECT seq FROM timeline_events WHERE id=?",

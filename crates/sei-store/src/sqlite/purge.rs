@@ -1,8 +1,8 @@
 //! Owner-confirmed permanent purge. Each purge first publishes an immutable out-of-database
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, failures, gates, project, race, review,
-    segment, session, steps,
+    Result, StoreError, StorePool, authorization, branch, failures, gates, origins, project, race,
+    review, segment, session, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -11,7 +11,7 @@ use sei_types::{
     schema::{ActorKind, GrantTarget, Permission},
     store::{
         PurgeGrant, PurgeReceipt, PurgeRequest, PurgeReview, PurgeScope, PurgeStore, PurgeTarget,
-        PurgedRange, PurgedSeal, StoreCaller, StoreResult, VendorCopy,
+        PurgedInput, PurgedRange, PurgedSeal, StoreCaller, StoreResult, VendorCopy,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,17 @@ fn readers(tx: &Transaction<'_>, segment: i64, stream_seq: i64) -> Result<Vec<Ag
         .query_map((segment, stream_seq), |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ids.into_iter().map(parse).collect()
+}
+
+fn readers_of(tx: &Transaction<'_>, segment: &str, stream_seq: i64) -> Result<Vec<AgentId>> {
+    let id: Option<i64> = tx
+        .query_row(
+            "SELECT segment_id FROM segments WHERE segment_uuid=?",
+            [segment],
+            |r| r.get(0),
+        )
+        .optional()?;
+    id.map_or_else(|| Ok(Vec::new()), |id| readers(tx, id, stream_seq))
 }
 
 fn add(all: &mut Vec<AgentId>, more: Vec<AgentId>) {
@@ -289,12 +300,18 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             if sealed {
                 return Err(StoreError::SealedEvent);
             }
+            let copies = origins::copies(tx, &event.to_string())?;
+            let mut all = readers(tx, segment_id, stream_seq)?;
+            for copy in &copies {
+                add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
+            }
             Ok(PurgeScope::Event {
                 event_id: *event,
                 writer: parse(writer)?,
                 segment,
                 stream_seq,
-                readers: readers(tx, segment_id, stream_seq)?,
+                copies,
+                readers: all,
                 blobs: blob_refs(
                     tx,
                     "SELECT j.value FROM timeline_events e, json_tree(e.payload_json) j
@@ -330,8 +347,12 @@ fn present_readers(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<Agent
         PurgeScope::Event {
             segment,
             stream_seq,
+            copies,
             ..
-        } => places.push((segment, *stream_seq)),
+        } => {
+            places.push((segment, *stream_seq));
+            places.extend(copies.iter().map(|copy| (&copy.segment, copy.stream_seq)));
+        }
         PurgeScope::Seal { .. } => {}
         PurgeScope::Session { ranges, .. } => {
             places.extend(ranges.iter().map(|range| (&range.segment, range.from)));
@@ -339,16 +360,7 @@ fn present_readers(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<Agent
     }
     let mut all = Vec::new();
     for (segment, from) in places {
-        let id: Option<i64> = tx
-            .query_row(
-                "SELECT segment_id FROM segments WHERE segment_uuid=?",
-                [segment],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = id {
-            add(&mut all, readers(tx, id, from)?);
-        }
+        add(&mut all, readers_of(tx, segment, from)?);
     }
     Ok(all)
 }
@@ -380,7 +392,10 @@ fn review(tx: &Transaction<'_>, caller: &StoreCaller, target: &PurgeTarget) -> R
     }
     let scope = resolve(tx, target)?;
     authorize(tx, caller, scope.readers())?;
-    let mut events = u64::from(matches!(scope, PurgeScope::Event { .. }));
+    let mut events = match &scope {
+        PurgeScope::Event { copies, .. } => 1 + copies.len() as u64,
+        _ => 0,
+    };
     if let PurgeScope::Session { ranges, .. } = &scope {
         for PurgedRange {
             segment,
@@ -582,9 +597,12 @@ fn forget_run(
     // Text that is not at hand could be of any of them.
     let input =
         (text.map(|text| canonical_content_sha256(&serde_json::json!(text)))).transpose()?;
+    // Some were told more than what they are known by.
     let runs = tx.execute(
-        "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE agent_id=?1 AND input_sha256=coalesce(?2,input_sha256)",
-        (writer, input),
+        "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE agent_id=?1 AND (input_sha256=coalesce(?2,input_sha256)
+           OR id IN (SELECT response_json->>'$.run_id' FROM rpc_idempotency_receipts
+             WHERE kind='run_lifetime' AND response_json->>'$.session.prompt_event_id'=?3))",
+        (writer, input, event.to_string()),
     )?;
     if runs > 0 {
         // One that waits would be told it again.
@@ -712,6 +730,77 @@ fn snapshots(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<String>> {
     Ok(found)
 }
 
+/// Empty one event, with all that is known to have come of it. Returns who reads it. That a Bot passed
+/// a `copy` of something on does not undo the rest of its turn.
+fn empty_event(
+    tx: &Transaction<'_>,
+    event_id: &EventId,
+    writer: &AgentId,
+    segment: &str,
+    stream_seq: i64,
+    confirmed: &[AgentId],
+    copy: bool,
+) -> Result<Vec<AgentId>> {
+    let row: Option<(String, String, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT e.agent_id,s.segment_uuid,e.stream_seq,e.seq,e.segment_id FROM timeline_events e
+             JOIN segments s ON s.segment_id=e.segment_id WHERE e.id=?",
+            [event_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let mut affected = Vec::new();
+    if let Some((agent, uuid, position, seq, segment_id)) = row {
+        if agent != writer.to_string() || uuid != segment || position != stream_seq {
+            return Err(StoreError::Reconcile);
+        }
+        forget_run(tx, &agent, event_id, confirmed)?;
+        let turn: Option<String> = tx.query_row(
+            "SELECT iif(kind='tool.call' AND ?2,NULL,physical_session_id) FROM timeline_events WHERE id=?1",
+            (event_id.to_string(), copy),
+            |r| r.get(0),
+        )?;
+        if let Some(turn) = turn {
+            gates::forget(tx, &agent, Some(&turn))?;
+            super::results::forget(tx, &agent, Some(&turn))?;
+            super::memory::forget(tx, &agent, Some(&turn))?;
+            super::panels::forget(tx, &agent, Some(&turn))?;
+            super::calls::forget(tx, &agent, &turn)?;
+        }
+        let changed = tx.execute(
+            "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=? AND codec<>254
+             AND NOT EXISTS(SELECT 1 FROM session_seals WHERE segment_id=? AND ? BETWEEN first_seq AND last_seq AND purged_at IS NULL)",
+            (event_id.to_string(), segment_id, seq),
+        )?;
+        let erased: bool = tx.query_row(
+            "SELECT codec=254 FROM timeline_events WHERE id=?",
+            [event_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if changed == 0 && !erased {
+            // The event was sealed after the purge was confirmed. Keep the Space isolated.
+            return Err(StoreError::Reconcile);
+        }
+        affected.extend(readers(tx, segment_id, position)?);
+    } else {
+        // Absent from a snapshot taken before the event existed, unless it is now archived.
+        let archived: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_seals l JOIN segments s ON s.segment_id=l.segment_id
+             WHERE s.segment_uuid=? AND l.last_stream_seq>=? AND l.purged_at IS NULL)",
+            (segment, stream_seq),
+            |r| r.get(0),
+        )?;
+        if archived {
+            return Err(StoreError::Reconcile);
+        }
+    }
+    tx.execute(
+        "UPDATE agent_queue_items SET content=NULL WHERE input_event_id=?",
+        [event_id.to_string()],
+    )?;
+    Ok(affected)
+}
+
 /// Apply a durable manifest. Recovery applies it even if the requesting device is now revoked.
 fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
     for snapshot in snapshots(tx, &manifest.scope)? {
@@ -727,66 +816,40 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             writer,
             segment,
             stream_seq,
+            copies,
             readers: confirmed,
             ..
         } => {
-            let row: Option<(String, String, i64, i64, i64)> = tx
-                .query_row(
-                    "SELECT e.agent_id,s.segment_uuid,e.stream_seq,e.seq,e.segment_id FROM timeline_events e
-                     JOIN segments s ON s.segment_id=e.segment_id WHERE e.id=?",
-                    [event_id.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
             let mut affected = confirmed.clone();
-            if let Some((agent, uuid, position, seq, segment_id)) = row {
-                if agent != writer.to_string() || uuid != *segment || position != *stream_seq {
-                    return Err(StoreError::Reconcile);
-                }
-                forget_run(tx, &agent, event_id, confirmed)?;
-                let turn: Option<String> = tx.query_row(
-                    "SELECT physical_session_id FROM timeline_events WHERE id=?",
-                    [event_id.to_string()],
-                    |r| r.get(0),
-                )?;
-                if let Some(turn) = turn {
-                    gates::forget(tx, &agent, Some(&turn))?;
-                    super::results::forget(tx, &agent, Some(&turn))?;
-                    super::memory::forget(tx, &agent, Some(&turn))?;
-                    super::panels::forget(tx, &agent, Some(&turn))?;
-                    super::calls::forget(tx, &agent, &turn)?;
-                }
-                let changed = tx.execute(
-                    "UPDATE timeline_events SET codec=254,payload_json='{}' WHERE id=? AND codec<>254
-                     AND NOT EXISTS(SELECT 1 FROM session_seals WHERE segment_id=? AND ? BETWEEN first_seq AND last_seq AND purged_at IS NULL)",
-                    (event_id.to_string(), segment_id, seq),
-                )?;
-                let erased: bool = tx.query_row(
-                    "SELECT codec=254 FROM timeline_events WHERE id=?",
-                    [event_id.to_string()],
-                    |r| r.get(0),
-                )?;
-                if changed == 0 && !erased {
-                    // The event was sealed after the purge was confirmed. Keep the Space isolated.
-                    return Err(StoreError::Reconcile);
-                }
-                affected.extend(readers(tx, segment_id, position)?);
-            } else {
-                // Absent from a snapshot taken before the event existed, unless it is now archived.
-                let archived: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_seals l JOIN segments s ON s.segment_id=l.segment_id
-                     WHERE s.segment_uuid=? AND l.last_stream_seq>=? AND l.purged_at IS NULL)",
-                    (segment, stream_seq),
-                    |r| r.get(0),
-                )?;
-                if archived {
-                    return Err(StoreError::Reconcile);
-                }
+            affected.extend(empty_event(
+                tx,
+                event_id,
+                writer,
+                segment,
+                *stream_seq,
+                confirmed,
+                false,
+            )?);
+            origins::forget(tx, &event_id.to_string())?;
+            for copy in copies {
+                let PurgedInput {
+                    event_id,
+                    writer,
+                    segment,
+                    stream_seq,
+                    ..
+                } = copy;
+                affected.extend(empty_event(
+                    tx,
+                    event_id,
+                    writer,
+                    segment,
+                    *stream_seq,
+                    confirmed,
+                    true,
+                )?);
+                leave_trace(tx, writer, &format!("event_erased {event_id}"))?;
             }
-            tx.execute(
-                "UPDATE agent_queue_items SET content=NULL WHERE input_event_id=?",
-                [event_id.to_string()],
-            )?;
             invalidate_bindings(tx, &affected)?;
         }
         PurgeScope::Seal {

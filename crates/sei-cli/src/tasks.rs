@@ -71,6 +71,13 @@ pub enum Tasks {
         #[arg(long)]
         json: bool,
     },
+    /// Show what a Task or a Goal goes back to, or which of them go back to a message.
+    Origin {
+        /// Its ID, or the ID of the message, as `sei logs --positions` shows it.
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// List the Goals, with how many Tasks of each are open and which wait for each other.
     Goals {
         #[arg(long)]
@@ -533,6 +540,62 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                         _ => format!("not delivered to {to}: {}", line(text(one, "reason"))),
                     };
                     println!("    {told}");
+                }
+            }
+            Ok(())
+        }
+        Tasks::Origin { id, json } => {
+            if id.starts_with("evt_") {
+                let from = all(home, "work_item.board", json!({ "event_id": id })).await?;
+                if json {
+                    println!("{}", json!(from));
+                    return Ok(());
+                }
+                if from.is_empty() {
+                    println!("Nothing goes back to that, as far as is known.");
+                }
+                for item in &from {
+                    println!("{}  {}", text(item, "id"), line(text(item, "title")));
+                }
+                return Ok(());
+            }
+            let item = board(home, Some(&id)).await?.pop();
+            let item =
+                item.ok_or_else(|| fail(crate::worker::invalid("there is no such Task or Goal")))?;
+            let origins = item["origins"].as_array().cloned().unwrap_or_default();
+            if json {
+                println!("{}", json!(origins));
+                return Ok(());
+            }
+            if origins.is_empty() {
+                println!("Nobody knows any more what this goes back to.");
+            }
+            for one in &origins {
+                let of = line(text(one, "of"));
+                let what = match text(one, "kind") {
+                    "person" => "somebody made it directly".to_owned(),
+                    "message" => format!("message {of} to {}", text(one, "session_id")),
+                    "work" => format!("other work, {of}"),
+                    kind => format!("the {kind} {of}"),
+                };
+                let when = if one["began"] == true {
+                    "made for"
+                } else {
+                    "also"
+                };
+                let gone = if one["erased"] == true {
+                    ", erased since"
+                } else {
+                    ""
+                };
+                let through = match one["through"].as_str() {
+                    Some(from) => format!(" (through {from})"),
+                    None => String::new(),
+                };
+                println!("{when:<8}  {what}{gone}{through}");
+                if let Some(said) = one["quote"].as_str() {
+                    said.lines()
+                        .for_each(|said| println!("          > {}", line(said)));
                 }
             }
             Ok(())

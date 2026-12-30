@@ -139,6 +139,30 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
     good(&["bot", "proposals", "withdraw", "reader", &last]);
     bad(&["bot", "proposals", "approve", "reader", &task]);
 
+    // A Task repeats what the user said, and shows what it goes back to.
+    let task = json!({ "project": "demo", "title": "Tidy", "objective": "Tidy it.",
+        "quotes": ["Keep the old names"] });
+    say(&format!(
+        "Keep the old names. fake:diary sei_propose_task {task}"
+    ));
+    let last = view()["proposals"][0].as_str().unwrap().to_owned();
+    let shown = good(&["tasks", "origin", &last]);
+    assert!(shown.starts_with("made for  message evt_"), "{shown}");
+    assert!(shown.contains("> Keep the old names\n"), "{shown}");
+    let message = shown.split_whitespace().nth(3).unwrap();
+    let from = good(&["tasks", "origin", message]);
+    assert!(from.contains(&last) && from.contains("Tidy"), "{from}");
+    let more = json!({ "task": last, "quotes": ["and the comments"] });
+    say(&format!(
+        "Keep them and the comments. fake:diary sei_add_to_task {more}"
+    ));
+    let shown = good(&["tasks", "origin", &last]);
+    assert!(
+        shown.contains("also      message evt_") && shown.contains("> and the comments"),
+        "{shown}"
+    );
+    good(&["bot", "proposals", "withdraw", "reader", &last]);
+
     // Its vendor made a summary of the conversation, so the next message brings what is open.
     let brought = |message: &str| {
         good(&["bot", "send", "reader", message]);

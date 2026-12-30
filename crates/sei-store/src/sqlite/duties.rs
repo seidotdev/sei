@@ -572,6 +572,15 @@ fn looked(tx: &Transaction<'_>, turn: &str, duties: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The work that came back to the lead, as far as it read of it in this turn.
+pub(super) fn read_in(tx: &Transaction<'_>, lead: &str, turn: &str) -> Result<Vec<String>> {
+    let mut query = tx.prepare_cached(&format!(
+        "SELECT DISTINCT d.work_item_id FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NOT NULL ORDER BY 1"
+    ))?;
+    let ids = query.query_map([lead, turn], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The turn suggests `task`, and what it has read by now is what that can be an answer to.
 pub(super) fn suggested(tx: &Transaction<'_>, lead: &str, turn: &str, task: &str) -> Result<()> {
     tx.execute(
@@ -704,7 +713,7 @@ fn goes_on(tx: &Transaction<'_>, turn: &str, task: WorkItemId) -> Result<()> {
         &format!("UPDATE coordination_duties SET go_at={NOW} WHERE id=?"),
         [duty],
     )?;
-    Ok(())
+    super::origins::also(tx, &lead, turn, &id)
 }
 
 /// The Tasks that a lead wants to go on, once its turn is over.

@@ -1,13 +1,13 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
-    estop, failures, feed, graph, handoff, patrols,
+    estop, failures, feed, graph, handoff, origins, patrols,
     project::{NOW, new_id},
     race, review, schedule, seal, session, steps,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, GateId, PhysicalSessionId, WorkItemId, WorkspaceId},
+    id::{AgentId, EventId, GateId, PhysicalSessionId, WorkItemId, WorkspaceId},
     sanitize::canonical_content_sha256,
     schema::{ActorKind, WorkItemKind},
     store::{
@@ -86,6 +86,7 @@ fn submit(tx: &Transaction<'_>, from: &str, new: &WorkItemDraft) -> Result<WorkI
         "UPDATE work_items SET event_match_key=? WHERE id=?",
         (&from, id.to_string()),
     )?;
+    origins::instead(tx, &id.to_string(), "program", &from[TOOL.len()..])?;
     tx.execute(
         "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json)
          VALUES('task_submit',?,?,?,?,'completed',?)",
@@ -232,6 +233,14 @@ pub(super) fn create(
     )?;
     let own = id.to_string();
     super::results::begin(tx, &own)?;
+    match new.parent_id.or(new.copied_from).or(new.from_task) {
+        Some(from) => {
+            let from = from.to_string();
+            origins::made_for(tx, &own, "work", Some(&from))?;
+            origins::inherit(tx, &own, &from)?;
+        }
+        None => origins::made_for(tx, &own, "person", None)?,
+    }
     if new.independent_review {
         review::require(tx, &own)?;
     }
@@ -343,7 +352,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     );
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
-    let all: [(Check, &str, &'static str); 20] = [
+    let all: [(Check, &str, &'static str); 21] = [
         (
             Start,
             "w.kind<>'task'",
@@ -381,6 +390,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         (Act, bots::PAUSED.0, bots::PAUSED.1),
         (Act, feed::HELD.0, feed::HELD.1),
         (Start, bots::UNBOUND.0, bots::UNBOUND.1),
+        (Act, origins::GONE.0, origins::GONE.1),
         (Act, &not_ready, "the Task is not ready"),
         (
             Start,
@@ -890,6 +900,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             deliveries: Vec::new(),
             ongoing: false,
             copied_from: None,
+            origins: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -903,6 +914,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         }
         let kept = super::race::load(db, &view.id)?;
         (view.ongoing, view.copied_from) = (kept.ongoing, kept.copied_from);
+        view.origins = origins::of(db, &view.id)?;
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs
@@ -950,6 +962,13 @@ impl TaskStore for StorePool {
         })
         .await
         .map_err(Into::into)
+    }
+
+    async fn work_from(&self, message: EventId) -> StoreResult<Vec<String>> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| origins::from_message(db, message)))
+            .await
+            .map_err(Into::into)
     }
 
     async fn work_items(&self, only: Option<WorkItemId>) -> StoreResult<Vec<WorkItemView>> {

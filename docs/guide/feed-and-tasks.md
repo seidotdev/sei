@@ -54,6 +54,16 @@ On mobile, press and hold to speak directly to **`@sei`** from the bottom dock (
 | **Triggered** | Recurring or event-driven jobs (schedules, PR updates, CI failures, Slack, webhooks) |
 | **Goal** | Multi-step, long-running objectives an agent plans, verifies, and advances across runs |
 
+### What a Task goes back to
+
+A Task remembers what it was made for. `sei tasks origin <task-id>` shows it: the message in which you asked a Bot, the other Task that it came of, or the channel, program or plugin that brought it. A Bot can answer over several turns before it suggests something, so this is the message that asked for the work and not simply the last one. What you said later about the same Task is listed too. `sei tasks origin <event-id>` goes the other way, from a message to all that came of it.
+
+- **Your own words.** A Bot can repeat in a Task what you said, word for word, and Sei refuses a quotation that is not in the conversation. It is part of the Task's text, so you see it on the card before you approve. The rest of the conversation stays where it is: the agent that gets the Task cannot read it.
+- **Said later.** When you tell the Bot more about a Task, it can add those words to it. They count from the next run on, and nothing starts because of them.
+- **Not known.** Of work from before Sei kept this, it says that nobody knows. It does not guess.
+
+If you [erase](./security.md#purging) the message, its words go from the Tasks that repeat them and from what their agents were given. Such a Task waits until you change its text, so that nobody works on without what you had asked for. A Task that only goes back to the message goes on.
+
 ### Views Inside Tasks
 
 Switch tabs at the top of **Tasks** depending on how you want to inspect work:

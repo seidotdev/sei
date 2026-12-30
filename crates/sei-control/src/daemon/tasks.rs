@@ -347,7 +347,14 @@ pub(super) async fn changed(
 
 pub(super) async fn board(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let only = item(params, "work_item_id")?;
-    Ok(json!(shared.store.work_items(only).await?))
+    let mut all = shared.store.work_items(only).await?;
+    if let Some(event) = params["event_id"].as_str() {
+        let event = event.parse();
+        let event = event.map_err(|_| invalid("event_id is the full ID of a message"))?;
+        let from = shared.store.work_from(event).await?;
+        all.retain(|one| from.contains(&one.id));
+    }
+    Ok(json!(all))
 }
 
 pub(super) async fn goals(shared: &Shared) -> Result<Value, SeiError> {

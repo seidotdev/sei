@@ -285,6 +285,7 @@ pub(super) fn suggest(
                  found.subject.as_ref().map(|subject| json!({ "subject": subject }).to_string())),
             )?;
             super::results::begin(tx, &id.to_string())?;
+            super::origins::made_for(tx, &id.to_string(), "work", Some(of_check))?;
             Suggested::New(id.to_string())
         }
     };

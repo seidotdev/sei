@@ -1,7 +1,7 @@
 //! Work that plugins carry on from one event to the next. All that is needed to go on is here, so
 //! nothing of a plugin has to run meanwhile, and a restart changes nothing.
 use super::{
-    Result, StoreError, StorePool, bots, channels, feed, graph,
+    Result, StoreError, StorePool, bots, channels, feed, graph, origins,
     project::{NOW, new_id},
     requests, runs, schedule, session,
 };
@@ -653,6 +653,7 @@ fn begin(tx: &Transaction<'_>, project: ProjectId, flow: &Flow, new: &Task) -> R
         "UPDATE work_items SET event_match_key=? WHERE id=?",
         (format!("{}{}, a plugin", runs::PLUGIN, flow.package), &task),
     )?;
+    origins::instead(tx, &task, "plugin", &flow.package)?;
     tx.execute(
         "UPDATE plugin_flows SET work_item_id=?,after_run=NULL WHERE id=?",
         (&task, &flow.id),

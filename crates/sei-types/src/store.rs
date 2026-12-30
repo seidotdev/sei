@@ -506,6 +506,16 @@ pub struct PurgedRange {
     pub through: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgedInput {
+    pub event_id: EventId,
+    pub writer: AgentId,
+    pub segment: String,
+    pub stream_seq: i64,
+    pub seq: i64,
+}
+
 /// Stable identifiers that locate a purge in any snapshot. Never contains content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -515,6 +525,9 @@ pub enum PurgeScope {
         writer: AgentId,
         segment: String,
         stream_seq: i64,
+        /// Later events that repeat it for a Task, word for word. They go with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        copies: Vec<PurgedInput>,
         /// Every live Session or Bot whose visible history includes the event, shared forks included.
         readers: Vec<AgentId>,
         /// Content addresses the event referenced. Each is removed once nothing else holds it.
@@ -2792,6 +2805,31 @@ pub struct WorkItemView {
     /// A Goal that goes on until a person ends it.
     pub ongoing: bool,
     pub copied_from: Option<String>,
+    /// What it goes back to, first what it was made for. Nothing if nobody knows any more.
+    pub origins: Vec<Origin>,
+}
+
+/// Something that work goes back to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Origin {
+    /// `person` made it directly, `message` was said to a Bot, `work` is another Task or Goal, and
+    /// `channel`, `program` and `plugin` are what came from outside.
+    pub kind: String,
+    /// The event, the work or the channel by its ID, and the others by their name.
+    pub of: Option<String>,
+    /// The conversation that the message is in. To read it takes the right to that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<AgentId>,
+    /// The work was made for this. Otherwise it was said later, or along with it.
+    pub began: bool,
+    /// What of the message the Task repeats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// The message was erased.
+    pub erased: bool,
+    /// It is the origin of this other work, which this work came of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
 }
 
 /// The code that the last run of a completed Task left, and what shows that it is good.
@@ -3236,6 +3274,8 @@ pub trait TaskStore {
     ) -> StoreResult<crate::id::WorkItemId>;
     /// Whether the program of that name submitted this Task.
     async fn submitted(&self, from: &str, id: crate::id::WorkItemId) -> StoreResult<bool>;
+    /// The Tasks and Goals that go back to this message, also through other work.
+    async fn work_from(&self, message: EventId) -> StoreResult<Vec<String>>;
     /// Every Task and Goal with its runs, newest first, or only the one asked for.
     async fn work_items(
         &self,
@@ -4932,6 +4972,9 @@ pub struct Proposal {
     pub race: Vec<Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<crate::policy::Budget>,
+    /// What the user said to this Bot that the Task goes back to, word for word.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quotes: Vec<String>,
 }
 
 /// How far an emergency stop reaches.
@@ -5142,6 +5185,13 @@ pub trait BotStore {
     async fn remind(&self, turn: PhysicalSessionId, input: &str) -> StoreResult<Option<String>>;
     /// Sessions of the Bot and its own conversation that still take a turn.
     async fn at_work_for(&self, bot: AgentId) -> StoreResult<Vec<AgentId>>;
+    /// Add to a Task of the Bot what the user has just said about it, word for word.
+    async fn add_to_task(
+        &self,
+        turn: PhysicalSessionId,
+        task: crate::id::WorkItemId,
+        quotes: Vec<String>,
+    ) -> StoreResult<()>;
     /// Keep a suggestion of the Bot's running turn as a draft. The same key gives the same one.
     async fn propose(
         &self,

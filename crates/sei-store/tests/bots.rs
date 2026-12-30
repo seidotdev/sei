@@ -189,6 +189,7 @@ impl Space {
                 subject: None,
                 race: Vec::new(),
                 budget: None,
+                quotes: Vec::new(),
             },
         ))
     }
@@ -927,6 +928,7 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
         subject: None,
         race: vec![codex(); 2],
         budget,
+        quotes: Vec::new(),
     };
     let ask =
         |key: &str, with: &Proposal| block_on(s.pool.propose(turn.physical_session_id, key, with));
@@ -2420,6 +2422,7 @@ fn what_may_start_by_itself_settles_a_duty_only_once_it_runs() {
             subject: finding("x", Some(["the guide", version, "fix it"])).subject,
             race: Vec::new(),
             budget: None,
+            quotes: Vec::new(),
         };
         let fix = block_on((s.pool).propose(turn.physical_session_id, version, &new)).unwrap();
         s.through(&turn, &[&duty[0]], &fix.to_string()).unwrap();
@@ -4031,6 +4034,7 @@ fn a_bot_woken_for_two_checks_says_which_one_its_suggestion_is_for() {
         subject: None,
         race: Vec::new(),
         budget: None,
+        quotes: Vec::new(),
     };
     let fix = block_on(s.pool.propose(turn.physical_session_id, "1", &named)).unwrap();
     assert_eq!(s.looked(checks[1]).tasks, [fix.to_string()]);
@@ -4356,8 +4360,14 @@ impl Space {
     }
 
     fn erases(&self, agent: AgentId, target: PurgeTarget) {
+        self.erases_of(&[agent], target).unwrap();
+    }
+
+    /// By a device that may purge these.
+    fn erases_of(&self, agents: &[AgentId], target: PurgeTarget) -> Answer<()> {
         let device = format!("dev_{}", ulid::Ulid::generate());
-        let grant = json!([{ "permission": "history.purge", "target": { "agent": agent } }]);
+        let may = |agent| json!({ "permission": "history.purge", "target": { "agent": agent } });
+        let grant: Value = agents.iter().map(may).collect();
         self.db()
             .execute(
                 "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
@@ -4369,7 +4379,7 @@ impl Space {
             id: device.parse().unwrap(),
             member_id: "owner".into(),
         };
-        let review = block_on(self.pool.purge_preview(&caller, &target)).unwrap();
+        let review = block_on(self.pool.purge_preview(&caller, &target))?;
         let request = PurgeRequest {
             target,
             idempotency_key: format!("erase-{}", ulid::Ulid::generate()),
@@ -4377,7 +4387,7 @@ impl Space {
             grant: None,
             vendor_copies: false,
         };
-        block_on(self.pool.purge(&caller, &request)).unwrap();
+        block_on(self.pool.purge(&caller, &request)).map(|_| ())
     }
 
     fn open(&self, turn: &DelegatedSession, result: &str) -> Answer<SharedResult> {
@@ -10064,4 +10074,253 @@ mod durable_waits {
         assert_eq!(wakes[0].duty_id, active);
         assert_eq!(s.duty(&stopped).0, "watching_batch");
     }
+}
+
+impl Space {
+    /// The person says this to the Bot, and this is the turn it takes.
+    fn asks(&self, bot: AgentId, text: &str) -> (DelegatedSession, EventId) {
+        let input = QueueInput {
+            attach: Vec::new(),
+            idempotency_key: ulid::Ulid::generate().to_string(),
+            session_id: bot,
+            content: text.into(),
+            pass_env: Vec::new(),
+            origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
+            steer: false,
+            turn: None,
+            attended: true,
+        };
+        let item = block_on(self.pool.enqueue(&input)).unwrap().queue_item_id;
+        let turn = block_on(self.pool.dispatch(item)).unwrap().unwrap().0;
+        let said = turn.prompt_event_id.unwrap();
+        (turn, said)
+    }
+
+    fn quotes(&self, turn: &DelegatedSession, title: &str, quotes: &[&str]) -> Answer<WorkItemId> {
+        let new = Proposal {
+            project_id: self.a,
+            title: title.into(),
+            objective: Some("What the Bot wrote".into()),
+            done_when: None,
+            check: None,
+            subject: None,
+            race: Vec::new(),
+            budget: None,
+            quotes: quotes.iter().map(ToString::to_string).collect(),
+        };
+        block_on(self.pool.propose(turn.physical_session_id, title, &new))
+    }
+
+    /// Kind, what it is, whether the work was made for it, and through which other work.
+    fn origins(&self, task: WorkItemId) -> Vec<(String, String, bool, Option<String>)> {
+        let all = view_of(self, task).origins.into_iter();
+        all.map(|one| (one.kind, one.of.unwrap_or_default(), one.began, one.through))
+            .collect()
+    }
+
+    fn work_from(&self, said: EventId) -> Vec<String> {
+        let mut all = block_on(self.pool.work_from(said)).unwrap();
+        all.sort();
+        all
+    }
+
+    /// Where the database holds this text, by table and column.
+    fn holds(&self, text: &str) -> Vec<String> {
+        let db = self.db();
+        let mut query = db
+            .prepare("SELECT m.name,c.name FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type='table' ORDER BY 1,2")
+            .unwrap();
+        let columns = query
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(Result::unwrap);
+        let has = |(table, column): &(String, String)| {
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM \"{table}\" WHERE instr(CAST(\"{column}\" AS TEXT),?)>0)"
+            );
+            db.query_row(&sql, [text], |r| r.get::<_, bool>(0)).unwrap()
+        };
+        let found = columns.filter(has);
+        found
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect()
+    }
+}
+
+fn from_message(said: EventId, began: bool) -> (String, String, bool, Option<String>) {
+    ("message".into(), said.to_string(), began, None)
+}
+
+fn sorted(all: &[WorkItemId]) -> Vec<String> {
+    let mut all: Vec<_> = all.iter().map(ToString::to_string).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn work_goes_back_to_what_asked_for_it_and_not_to_the_last_turn() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let (turn, first) = s.asks(bot, "Fix the login.\nKeep the old API working.");
+    s.end(&turn, Outcome::Succeeded);
+    let (turn, second) = s.asks(bot, "In alpha, please.");
+    assert!(why(s.quotes(&turn, "made up", &["Rewrite it all"])).contains("did not say that"));
+    let login = s.quotes(&turn, "login", &["Fix the login."]).unwrap();
+    let api = s
+        .quotes(&turn, "api", &["Keep the old API working."])
+        .unwrap();
+    let plain = s.quotes(&turn, "plain", &[]).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+
+    let both = [from_message(first, true), from_message(second, false)];
+    assert_eq!(
+        (s.origins(login), s.origins(api)),
+        (both.to_vec(), both.to_vec())
+    );
+    assert_eq!(s.origins(plain), [from_message(second, true)]);
+    assert_eq!(s.work_from(first), sorted(&[login, api]));
+    assert_eq!(s.work_from(second), sorted(&[login, api, plain]));
+    let text = view_of(&s, login).objective.unwrap();
+    assert!(
+        text.ends_with("In the user's own words:\n> Fix the login."),
+        "{text}"
+    );
+
+    // What is said later about one of them is added to that one, and only what was said just now.
+    let (turn, third) = s.asks(bot, "No new dependencies for the login.");
+    let adds = |task, quote: &str| {
+        block_on(
+            s.pool
+                .add_to_task(turn.physical_session_id, task, vec![quote.into()]),
+        )
+    };
+    assert!(why(adds(login, "Keep the old API working.")).contains("in this turn"));
+    let was = view_of(&s, login).revision;
+    adds(login, "No new dependencies").unwrap();
+    adds(login, "No new dependencies").unwrap();
+    let now = view_of(&s, login);
+    assert_eq!(now.revision, was + 1, "said twice");
+    assert!(now.objective.unwrap().ends_with("> No new dependencies"));
+    let all = [both.to_vec(), vec![from_message(third, false)]].concat();
+    assert_eq!(s.origins(login), all);
+    assert_eq!(s.work_from(third), sorted(&[login]));
+    let foreign = s.add(&task(&s, "of another Bot"));
+    assert!(why(adds(foreign, "No new dependencies")).contains("lead no such Task"));
+    s.end(&turn, Outcome::Succeeded);
+
+    // Made by hand, copied, and from before anybody kept this.
+    assert_eq!(
+        s.origins(foreign),
+        [("person".into(), String::new(), true, None)]
+    );
+    let copy = WorkItemDraft {
+        objective: view_of(&s, login).objective,
+        copied_from: Some(login),
+        ..task(&s, "copy")
+    };
+    let copy = s.add(&copy);
+    assert_eq!(
+        s.origins(copy)[0],
+        ("work".into(), login.to_string(), true, None)
+    );
+    assert_eq!(s.work_from(first), sorted(&[login, api, copy]));
+    (s.db().execute(
+        "DELETE FROM work_origins WHERE work_item_id=?",
+        [plain.to_string()],
+    ))
+    .unwrap();
+    assert_eq!(s.origins(plain), []);
+}
+
+#[test]
+fn what_a_lead_suggests_after_it_was_woken_goes_back_to_the_first_message() {
+    let s = space();
+    let (bot, task, session) = led(&s);
+    let [(_, said, true, None)] = &s.origins(task)[..] else {
+        panic!("{:?}", s.origins(task));
+    };
+    let said: EventId = said.parse().unwrap();
+    let held = s.take_over(&session.to_string());
+    s.give_back(&held).unwrap();
+    let turn = s.woken(bot);
+    s.reads_now(turn.physical_session_id);
+    let next = s.quotes(&turn, "next", &[]).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    let through = Some(task.to_string());
+    assert_eq!(
+        s.origins(next),
+        [
+            ("work".into(), task.to_string(), true, None),
+            ("message".into(), said.to_string(), true, through)
+        ]
+    );
+    assert_eq!(s.work_from(said), sorted(&[task, next]));
+    // Another lead changes nothing about where it came from.
+    let other = s.create(&draft("other", &[s.a])).unwrap().id;
+    let seen = block_on(s.pool.led_by(next, other)).unwrap().seen;
+    s.set("lead", next, WorkItemChange::Lead { to: other, seen })
+        .unwrap();
+    assert_eq!(s.work_from(said), sorted(&[task, next]));
+}
+
+#[test]
+fn an_erased_message_takes_its_words_out_of_all_that_repeats_them() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let words = "the zebra \"must\" stay";
+    let (turn, said) = s.asks(bot, &format!("Fix the login, {words}."));
+    let call = json!({ "kind": "tool.call", "payload_json": {
+        "tool_call_id": "c1", "tool_name": "mcp__sei__sei_propose_task", "input_is_raw_string": false,
+        "input": { "title": "repeats", "quotes": [words] },
+        "producer": { "provider": null, "api": null, "model": null } } });
+    s.adds(&turn, call);
+    let repeats = s.quotes(&turn, "repeats", &[words]).unwrap();
+    let apart = s.quotes(&turn, "apart", &[]).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    s.approve(repeats).unwrap();
+    s.approve(apart).unwrap();
+    let run = s.run(repeats, "one").unwrap();
+    let worker = run.session.session_id;
+    assert!(run.prompt.contains("zebra"));
+    s.ran(run, Outcome::Failed);
+    let copy = WorkItemDraft {
+        objective: view_of(&s, repeats).objective,
+        copied_from: Some(repeats),
+        ..task(&s, "copy")
+    };
+    let copy = s.add(&copy);
+
+    let target = PurgeTarget::Event {
+        agent: bot,
+        event: said,
+    };
+    // Whoever may only purge the conversation cannot reach into the Session that got the words.
+    let few = s.erases_of(&[bot], target.clone()).unwrap_err();
+    assert_eq!(few.code, ErrorCode::ScopeForbidden);
+    assert_ne!(s.holds("zebra"), Vec::<String>::new());
+    s.erases_of(&[bot, worker], target).unwrap();
+    assert_eq!(s.holds("zebra"), Vec::<String>::new());
+
+    for (key, task) in [("two", repeats), ("copied", copy)] {
+        let view = view_of(&s, task);
+        assert!(
+            view.objective
+                .unwrap()
+                .ends_with("What the Bot wrote\n\nIn the user's own words:\n> (erased)")
+        );
+        assert!(why(s.run(task, key)).contains("erased since"));
+        assert!(
+            view.origins
+                .iter()
+                .any(|one| one.erased && one.quote.is_none())
+        );
+    }
+    s.runs(apart, "apart", Outcome::Succeeded);
+    assert_eq!(s.work_from(said), sorted(&[repeats, apart, copy]));
+    let text = Wording {
+        objective: Some("Fix the login and nothing else".into()),
+        ..Wording::default()
+    };
+    s.set("says", repeats, WorkItemChange::Edit(text)).unwrap();
+    s.runs(repeats, "three", Outcome::Succeeded);
 }

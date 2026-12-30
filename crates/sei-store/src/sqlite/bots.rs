@@ -2,7 +2,7 @@
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
     Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handoff,
-    memory, patrols,
+    memory, origins, patrols,
     project::{NOW, new_id, root_segment},
     race, session,
 };
@@ -609,6 +609,7 @@ fn propose(
     }
     let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > TEXT);
     let title = asked.title.trim();
+    let objective = origins::with(asked.objective.as_deref(), &asked.quotes)?;
     if key.trim().is_empty()
         || title.is_empty()
         || title.len() > TITLE
@@ -635,6 +636,11 @@ fn propose(
         if !asked.race.is_empty() || asked.budget.is_some() {
             return Err(StoreError::CannotRun(
                 "what a check suggests has the budget of its Goal, and is no race",
+            ));
+        }
+        if !asked.quotes.is_empty() {
+            return Err(StoreError::CannotRun(
+                "nobody asked for what a check found, so there is nothing to quote",
             ));
         }
         let found = Finding {
@@ -685,10 +691,11 @@ fn propose(
     tx.execute(
         &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,created_at,updated_at)
          VALUES(?,'task','owner',?,?,?,?,?,'draft',?,?,{NOW},{NOW})"),
-        (id.to_string(), &bot, &project, title, &asked.objective, &asked.done_when, &turn,
+        (id.to_string(), &bot, &project, title, &objective, &asked.done_when, &turn,
          canonical_content_sha256(&json!([project, title.to_lowercase()]))?),
     )?;
     super::results::begin(tx, &id.to_string())?;
+    origins::suggested(tx, &bot, &turn, &id.to_string(), &asked.quotes)?;
     if !asked.race.is_empty() {
         race::ask(tx, &id.to_string(), &asked.race)?;
     }
@@ -840,6 +847,16 @@ impl BotStore for StorePool {
         blocking::unblock(move || pool.read(|db| at_work(db, &bot.to_string())))
             .await
             .map_err(Into::into)
+    }
+
+    async fn add_to_task(
+        &self,
+        turn: PhysicalSessionId,
+        task: WorkItemId,
+        quotes: Vec<String>,
+    ) -> StoreResult<()> {
+        self.queued(move |tx| origins::add(tx, turn, task, &quotes))
+            .await
     }
 
     async fn propose(
