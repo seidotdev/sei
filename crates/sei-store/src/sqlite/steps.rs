@@ -10,7 +10,8 @@ use sei_types::{
     id::{AgentId, PhysicalSessionId},
     schema::ActorKind,
     store::{
-        DelegatedSession, DueStep, Lane, NextStep, RunState, StoreResult, TurnSettlement, When,
+        AFTER_LIMIT, Asked, DelegatedSession, DueStep, Lane, NextStep, RunState, StoreResult,
+        TurnSettlement, When,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,9 @@ struct State {
     /// How much of the turn was stored when a daemon last took it over.
     #[serde(default)]
     seen: i64,
+    /// It rests because of a usage limit.
+    #[serde(default)]
+    limited: bool,
 }
 
 struct Step {
@@ -238,6 +242,7 @@ pub(super) fn settle(
     step.state = State {
         prompt,
         launch,
+        limited: matches!(when, When::At(_)),
         ..State::default()
     };
     step.restarts = 0;
@@ -483,11 +488,12 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
             "SELECT s.agent_id,s.phase,w.held_by_member_id IS NOT NULL,
                w.lifecycle<>'open' OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle NOT IN ('open','completing')),
                w.estop_at IS NOT NULL OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.estop_at IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL) OR {}
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
              WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT {})
                OR (?1 AND s.phase='pending')) 
              ORDER BY NOT EXISTS(SELECT 1 FROM delegations d WHERE d.by_run=r.id OR d.work_item_id=w.id),s.next_wake_at,s.agent_id LIMIT ?2",
+            super::estop::PAUSED.0,
             held()
         ))?;
         let limit = if left { -1 } else { BATCH as i64 };
@@ -496,7 +502,7 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
                 let against = match (r.get(2)?, r.get(3)?, r.get(4)?) {
                     (true, _, _) => Some("somebody took the Task over"),
                     (_, true, _) => Some("the Task or its Goal is closed"),
-                    (_, _, true) => Some("an emergency stop is in force"),
+                    (_, _, true) => Some("an emergency stop or a paused project keeps it"),
                     _ => None,
                 };
                 Ok((r.get(0)?, r.get(1)?, against))
@@ -510,7 +516,7 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
             drop_step(tx, &agent, false, why)?;
             continue;
         }
-        let step = current(tx, &agent)?.ok_or(StoreError::Reconcile)?;
+        let mut step = current(tx, &agent)?.ok_or(StoreError::Reconcile)?;
         if phase == "sleeping"
             && let Some((project, harness, model)) = limits::next_of(tx, &agent)?
             && let Some(until) = limits::waits(
@@ -522,11 +528,36 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
                 None,
             )?
         {
+            step.state.limited = true;
+            step.store(tx)?;
             tx.execute(
                 "UPDATE run_steps SET next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',?,'unixepoch') WHERE run_id=? AND step_name=?",
                 (until, &step.run, &step.name),
             )?;
             continue;
+        }
+        if phase == "sleeping" && std::mem::take(&mut step.state.limited) {
+            step.store(tx)?;
+            if !super::project::goes_on_after_limit(tx, &agent)? {
+                tx.execute(
+                    "UPDATE run_steps SET phase='held',next_wake_at=NULL WHERE run_id=? AND step_name=?",
+                    (&step.run, &step.name),
+                )?;
+                let turn: String = tx.query_row(
+                    "SELECT active_physical_session_id FROM agents WHERE id=?",
+                    [&agent],
+                    |r| r.get(0),
+                )?;
+                let asked = Asked {
+                    what: "go on now that the usage limit is over".into(),
+                    tool: AFTER_LIMIT.into(),
+                    params: Value::Null,
+                    sha256: String::new(),
+                };
+                let turn = turn.parse().map_err(|_| StoreError::Reconcile)?;
+                gates::open(tx, &step.run, &agent, turn, &[asked])?;
+                continue;
+            }
         }
         if phase == "sleeping" && hosts::waits(tx, &agent)? {
             // Looked at again at once when a machine connects.

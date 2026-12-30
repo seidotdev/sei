@@ -109,11 +109,16 @@ pub(super) async fn enforce(
 }
 
 fn scope(params: &Value) -> Result<StopScope, SeiError> {
-    match &params["goal_id"] {
-        Value::Null => Ok(StopScope::Space),
-        goal => (goal.as_str().and_then(|id| id.parse().ok()))
-            .map(StopScope::Goal)
-            .ok_or_else(|| error(ErrorCode::InvalidParams, "goal_id is not a Goal's ID")),
+    let invalid = |message| error(ErrorCode::InvalidParams, message);
+    match (&params["goal_id"], &params["project_id"]) {
+        (Value::Null, Value::Null) => Ok(StopScope::Space),
+        (goal, Value::Null) => (goal.as_str().and_then(|id| id.parse().ok()))
+            .map(|goal_id| StopScope::Goal { goal_id })
+            .ok_or_else(|| invalid("goal_id is not a Goal's ID")),
+        (Value::Null, _) => Ok(StopScope::Project {
+            project_id: project_id(params)?,
+        }),
+        _ => Err(invalid("name a Goal or a project, not both")),
     }
 }
 
@@ -162,7 +167,8 @@ pub(super) async fn trigger(
     let stops = stops["stops"].as_array_mut().expect("a list");
     let mine = stops.iter().position(|stop| match scope {
         StopScope::Space => stop["scope"] == "space",
-        StopScope::Goal(id) => stop["goal_id"] == json!(id),
+        StopScope::Goal { goal_id } => stop["goal_id"] == json!(goal_id),
+        StopScope::Project { project_id } => stop["project_id"] == json!(project_id),
     });
     // Somebody may have released it meanwhile.
     Ok(json!({ "stop": mine.map(|at| stops.swap_remove(at)) }))

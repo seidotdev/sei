@@ -124,6 +124,7 @@ fn open(space: &Path) -> (StorePool, DelegatedSession) {
             title: "t".into(),
             provider: "codex".into(),
             model: None,
+            effort: None,
             prompt: "fix the build".into(),
             verify: None,
         },
@@ -467,6 +468,7 @@ mod queue {
                     session_id: first.session_id,
                     provider: "codex".into(),
                     model: None,
+                    effort: None,
                     switch: false,
                     prompt: Some("me first".into()),
                     author: ActorKind::User,
@@ -555,6 +557,7 @@ mod queue {
                     session_id: first.session_id,
                     provider: "codex".into(),
                     model: None,
+                    effort: None,
                     switch: false,
                     prompt: Some("go on".into()),
                     author: ActorKind::User,
@@ -1405,6 +1408,7 @@ mod handover {
         Choice {
             provider: provider.into(),
             model: None,
+            effort: None,
         }
     }
 
@@ -1437,6 +1441,7 @@ mod handover {
                 session_id: turn.session_id,
                 provider: provider.into(),
                 model: None,
+                effort: None,
                 switch: true,
                 prompt: Some(text.into()),
                 author: ActorKind::User,
@@ -2192,6 +2197,7 @@ mod handover {
                 session_id: own,
                 provider: "claude".into(),
                 model: None,
+                effort: None,
                 switch: true,
                 prompt: Some("three".into()),
                 author: ActorKind::User,
@@ -2501,6 +2507,7 @@ mod handover {
                 session_id: own,
                 provider: "codex".into(),
                 model: None,
+                effort: None,
                 switch: false,
                 prompt: Some("go on".into()),
                 author: ActorKind::User,
@@ -2803,6 +2810,7 @@ mod handover {
                 choice: provider.map(|provider| Choice {
                     provider: provider.into(),
                     model: None,
+                    effort: None,
                 }),
                 fresh_context: None,
                 reviewed: false,
@@ -4920,6 +4928,7 @@ mod handover {
                         let to = BotChange::Choose(Choice {
                             provider: "codex".into(),
                             model: None,
+                            effort: None,
                         });
                         let key = format!("choose-{}", bot.id);
                         block_on(pool.change_bot(&StoreCaller::Host, &key, bot.id, &to)).unwrap();
@@ -7188,6 +7197,7 @@ mod recovery {
                 session_id: turn.session_id,
                 provider: provider.into(),
                 model: None,
+                effort: None,
                 switch: true,
                 prompt: Some(text.into()),
                 author: ActorKind::User,

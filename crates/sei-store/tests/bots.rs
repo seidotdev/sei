@@ -125,6 +125,7 @@ fn codex() -> Choice {
     Choice {
         provider: "codex".into(),
         model: None,
+        effort: None,
     }
 }
 
@@ -889,6 +890,7 @@ fn a_standing_permission_holds_for_one_project_and_one_model_until_either_change
     let model = Choice {
         provider: "claude".into(),
         model: None,
+        effort: None,
     };
     let other = s.create(&BotDraft {
         choice: Some(model.clone()),
@@ -1277,6 +1279,7 @@ fn a_stop_keeps_everything_from_starting_until_it_is_released() {
                 title: "t".into(),
                 provider: "codex".into(),
                 model: None,
+                effort: None,
                 prompt: "go".into(),
                 verify: None,
             },
@@ -1397,7 +1400,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
         on: Vec::new(),
     };
     s.change("allow", bot, allowed).unwrap();
-    let scope = StopScope::Goal(goal);
+    let scope = StopScope::Goal { goal_id: goal };
     let stopped = block_on(s.pool.stop(&StoreCaller::Host, "stop", scope)).unwrap();
     assert_eq!(stopped.turns[0].session_id, run.session.session_id);
     assert_eq!(stopped.suspended, []);
@@ -1442,6 +1445,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
         session_id: session,
         provider: "codex".into(),
         model: None,
+        effort: None,
         prompt: Some("go on".into()),
         switch: false,
         author: ActorKind::User,
@@ -8295,6 +8299,7 @@ fn answers_get_a_message_of_their_own_only_if_nothing_else_takes_them() {
         session_id: bot,
         provider: "codex".into(),
         model: None,
+        effort: None,
         prompt: Some("go on".into()),
         switch: false,
         author: ActorKind::User,
@@ -11601,6 +11606,7 @@ fn nobody_takes_the_place_of_who_was_named_and_who_only_looks_reaches_nobody() {
     let with = |by: &str| Choice {
         provider: by.into(),
         model: None,
+        effort: None,
     };
     let named = |bot: Option<&str>| How {
         way: Some(Way::Reads),
@@ -12609,6 +12615,7 @@ mod going_on {
             session_id: session,
             provider: "codex".into(),
             model: None,
+            effort: None,
             prompt: Some("go on".into()),
             switch: false,
             author: ActorKind::User,
@@ -13330,6 +13337,7 @@ mod routes {
         Choice {
             provider: "claude".into(),
             model: Some("opus".into()),
+            effort: None,
         }
     }
 
@@ -13472,6 +13480,7 @@ mod routes {
         // What is not among these waits for the user, and what somebody runs goes where they are.
         let model = |model: &str| Choice {
             model: Some(model.into()),
+            effort: None,
             ..claude()
         };
         let waits = wants(&s, bot, "on another model", Some(model("haiku")));
@@ -14349,6 +14358,7 @@ mod apart {
         let claude = Choice {
             provider: "claude".into(),
             model: None,
+            effort: None,
         };
         s.change("elsewhere", bot, BotChange::Choose(claude))
             .unwrap();
@@ -14649,5 +14659,220 @@ mod apart {
             block_on(s.pool.talks_about(bot, About::Same)).unwrap(),
             sorted(vec![s.a, s.b])
         );
+    }
+}
+
+/// A project as a whole: paused, put away and brought back.
+mod projects {
+    use super::*;
+    use sei_types::store::{EffectClaim, EffectIntent, ProjectSettings};
+
+    impl Space {
+        fn pauses(&self, key: &str, project: ProjectId) -> sei_types::store::StopView {
+            let scope = StopScope::Project {
+                project_id: project,
+            };
+            block_on(self.pool.stop(&StoreCaller::Host, key, scope)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_paused_project_starts_nothing_and_the_others_go_on() {
+        let s = space();
+        let lead = s.coordinator();
+        let (mine, next, other) = (
+            s.add(&task(&s, "mine")),
+            s.add(&task(&s, "next")),
+            s.add(&WorkItemDraft {
+                project_id: s.b,
+                ..task(&s, "other")
+            }),
+        );
+        let action = "git:origin:push:refs/heads/x";
+        let list = vec![action.to_string().try_into().unwrap()];
+        block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, list)).unwrap();
+        let run = s.run(mine, "r1").unwrap();
+        let effect = EffectIntent {
+            operation_id: "held".into(),
+            agent_id: run.session.session_id,
+            task_id: Some(mine),
+            run_id: Some(run.run_id.clone()),
+            action: action.into(),
+            destination: "https://host/x".into(),
+            payload: json!({}),
+            grant_ref: "project".into(),
+        };
+        block_on(s.pool.intend(&effect)).unwrap();
+        // What its Bot owes has a clock that stands still with the project.
+        let failed = s.suggests(lead, "k", true, Some(s.a), &[(s.a, "failed")]);
+        let failed = failed.ready.unwrap();
+        let broke = s.start(failed, "f", s.sandbox(), None, true).unwrap();
+        s.ran(broke, Outcome::Failed);
+        s.later();
+        let left = || {
+            let sql = "SELECT count(*) FROM coordination_duties WHERE work_item_id=? AND left_ms IS NOT NULL";
+            s.db()
+                .query_row(sql, [failed.to_string()], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(left(), 0);
+
+        let paused = s.pauses("p", s.a);
+        assert_eq!(paused.turns.len(), 1);
+        assert_eq!(paused.turns[0].session_id, run.session.session_id);
+        assert_eq!(paused.outside[0].operation_id, "held");
+        assert_eq!(left(), 1);
+        assert!(s.wakes().unwrap().is_empty());
+        let claim = block_on(s.pool.claim_effect("held")).unwrap();
+        assert!(matches!(claim, EffectClaim::Taken(state) if state == "pending"));
+        assert!(why(s.run(next, "r2")).contains("the project is paused"));
+        assert!(block_on(s.pool.stopped(run.session.session_id)).unwrap());
+        assert!(block_on(s.pool.work_stopped(mine)).unwrap());
+        // One may still ask its Bot, and another project does not notice.
+        let turn = s.turn(lead, "ask", true);
+        s.end(&turn, Outcome::Succeeded);
+        assert!(!block_on(s.pool.work_stopped(other)).unwrap());
+
+        // It is put away only once nothing of it runs.
+        let away = || block_on(s.pool.archive_project(&StoreCaller::Host, s.a));
+        assert!(why(away()).contains("not seen to end"));
+        s.ran(run, Outcome::Cancelled);
+        away().unwrap();
+        away().unwrap();
+        assert_eq!(block_on(s.pool.stops()).unwrap(), []);
+        let bots = block_on(s.pool.bots(Some(&lead.to_string()))).unwrap();
+        assert!(bots.is_empty(), "its Bot goes with it");
+        assert!(why(s.run(next, "r3")).contains("the project is paused"));
+    }
+
+    #[test]
+    fn what_was_allowed_does_not_come_back_with_a_project() {
+        let s = space();
+        let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+        let allowed = BotChange::AllowDispatch {
+            project_id: s.a,
+            max_open: 3,
+            days: 1,
+            on: Vec::new(),
+        };
+        s.change("allow", bot, allowed).unwrap();
+        let next = s.add(&task(&s, "next"));
+        let away = || block_on(s.pool.archive_project(&StoreCaller::Host, s.a));
+        assert!(why(away()).contains("pause the project"));
+        let at = s.pauses("p", s.a).at;
+        away().unwrap();
+        let scope = StopScope::Project { project_id: s.a };
+        let go = |key| block_on((s.pool).release(&StoreCaller::Host, key, scope, &at, &[]));
+        assert!(why(go("early")).contains("archived"));
+
+        block_on(s.pool.restore_project(&StoreCaller::Host, s.a)).unwrap();
+        assert!(why(s.run(next, "r1")).contains("the project is paused"));
+        go("go").unwrap();
+        s.run(next, "r2").unwrap();
+        assert!(s.view(bot).dispatch[0].revoked_reason.is_some());
+    }
+
+    #[test]
+    fn a_project_is_set_up_and_its_coordinator_goes_by_its_name() {
+        let s = space();
+        let lead = s.coordinator();
+        let now = || block_on(s.pool.project_settings(s.a)).unwrap();
+        let set = |to: &ProjectSettings| {
+            block_on((s.pool).set_project_settings(&StoreCaller::Host, s.a, to))
+        };
+        let usual = now();
+        assert!(usual.goes_on_after_limit && !usual.quiet && usual.works_on.is_none());
+        let to = ProjectSettings {
+            title: " Shop ".into(),
+            works_on: Some(Choice {
+                effort: Some("high".into()),
+                ..codex()
+            }),
+            goes_on_after_limit: false,
+            quiet: true,
+        };
+        set(&to).unwrap();
+        let title = to.title.trim().to_owned();
+        assert_eq!(
+            now(),
+            ProjectSettings {
+                title,
+                ..to.clone()
+            }
+        );
+        assert_eq!(s.view(lead).title, "Shop");
+        assert_eq!(
+            block_on(s.pool.quiet_projects()).unwrap(),
+            [s.a.to_string()]
+        );
+        set(&usual).unwrap();
+        assert_eq!(now(), usual);
+        for title in [" ".to_owned(), "x".repeat(121)] {
+            assert!(
+                set(&ProjectSettings {
+                    title,
+                    ..usual.clone()
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_limit_a_run_asks_first_where_the_project_wants_that() {
+        let s = space();
+        s.pool.set_accounts(vec![], Some(20));
+        let settings = block_on(s.pool.project_settings(s.a)).unwrap();
+        let asks = ProjectSettings {
+            goes_on_after_limit: false,
+            ..settings
+        };
+        block_on((s.pool).set_project_settings(&StoreCaller::Host, s.a, &asks)).unwrap();
+        let until = in_seconds(LATER);
+        let reached = Reached {
+            until: Some(until),
+            ..SOON
+        };
+        let runs = ["one", "two"].map(|name| {
+            let run = s.run(s.add(&task(&s, name)), name).unwrap();
+            s.limited(&run.session, reached);
+            s.rests(&run, until);
+            run
+        });
+        assert_eq!(s.due(), 0);
+        let gates = || -> Vec<FeedCard> {
+            let cards = s.cards().into_iter();
+            cards.filter(|card| card.kind == "gate").collect()
+        };
+        assert!(gates().is_empty(), "nobody is asked before it is over");
+        s.pool_is("until", in_seconds(-400));
+        s.pool_is("from", in_seconds(-361));
+        assert_eq!((s.due(), s.due()), (0, 0));
+        let cards = gates();
+        assert_eq!(cards.len(), 2, "{cards:?}");
+        assert!(cards.iter().all(|card| card.options[0].label == "Go on"));
+        let answer = |card: &FeedCard, approve| {
+            let answer = GateAnswer {
+                idempotency_key: card.card_id.clone(),
+                gate_id: card.card_id.parse().unwrap(),
+                approve,
+                note: None,
+                choice: None,
+            };
+            block_on(s.pool.resolve_gate(&StoreCaller::Host, &answer)).unwrap()
+        };
+        answer(&cards[0], true);
+        answer(&cards[1], false);
+        assert!(gates().is_empty());
+        // One goes on, the other one is over.
+        let going = block_on(s.pool.due_steps(true)).unwrap();
+        assert_eq!(going.len(), 1);
+        let ended = runs.iter().filter(|run| {
+            let sql = "SELECT outcome IS NOT NULL FROM runs WHERE id=?";
+            s.db()
+                .query_row(sql, [run.run_id.to_string()], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(ended.count(), 1);
     }
 }

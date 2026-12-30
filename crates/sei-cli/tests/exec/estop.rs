@@ -97,6 +97,202 @@ fn estop_commits_marker_before_ack_blocks_admission_holds_outbound_and_freezes_s
 }
 
 #[test]
+fn a_paused_project_ends_its_turns_and_an_archived_one_comes_back_paused() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = home.join("turns.log");
+    let _up = resident(home, &log);
+    let run = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        let said = text(&out.stdout) + &text(&out.stderr);
+        (out.status.success(), said)
+    };
+    let of_project = |to: &str| run(&["project", to, &project]);
+    let new = || {
+        let args = ["exec", "--project", &project];
+        let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
+        run(&[&args[..], &pass, &["fake:edit"]].concat())
+    };
+
+    let (client, pids) = hanging_exec(home, &project, &log);
+    let (fine, said) = of_project("pause");
+    assert!(fine && said.contains("  stopped  "), "{said}");
+    assert!(!client.wait_with_output().unwrap().status.success());
+    assert!(!alive(pids["tool"].as_i64().unwrap()));
+    let (fine, said) = new();
+    assert!(!fine && said.contains("sei project resume"), "{said}");
+    let (_, said) = run(&["estop", "--status"]);
+    assert!(
+        said.contains(&format!("project {project} is stopped since")),
+        "{said}"
+    );
+    // An agent does not let it go on.
+    let mut agent = command(home, "hang", &["project", "resume", &project]);
+    assert!(
+        !agent
+            .env("SEI_CLI_RUN", "1")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(of_project("resume").0);
+    let (fine, said) = new();
+    assert!(fine, "{said}");
+
+    let (fine, said) = of_project("archive");
+    assert!(fine, "{said}");
+    assert!(!of_project("pause").0 && !new().0);
+    assert!(of_project("restore").0);
+    assert!(!new().0, "it comes back paused");
+    assert!(of_project("resume").0 && new().0);
+}
+
+#[test]
+fn what_a_project_works_on_is_said_once_and_an_effort_is_never_lowered() {
+    let (dir, _repo, project) = space();
+    let home = dir.path();
+    allow(home, &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
+    let log = home.join("turns.log");
+    let _up = resident(home, &log);
+    let run = |args: &[&str]| {
+        let mut run = command(home, "edit", args);
+        let out = run.env("FAKE_TURNS_LOG", &log).output().unwrap();
+        let said = text(&out.stdout) + &text(&out.stderr);
+        (out.status.success(), said)
+    };
+    let set = |args: &[&str]| run(&[&["project", "settings", &project], args].concat());
+    let new = |args: &[&str]| {
+        let _ = fs::remove_file(log.with_extension("log.sent"));
+        let pass = ["--pass-env", "FAKE_CODEX", "--pass-env", "FAKE_TURNS_LOG"];
+        let done = run(&[
+            &["exec", "--project", &project],
+            &pass[..],
+            args,
+            &["fake:edit"],
+        ]
+        .concat());
+        let sent = fs::read_to_string(log.with_extension("log.sent")).unwrap_or_default();
+        (done.0, done.1, sent)
+    };
+    assert!(
+        !set(&["--effort", "high"]).0,
+        "an effort is one of a harness"
+    );
+    let (fine, said) = set(&["--name", "Shop", "--harness", "codex", "--effort", "high"]);
+    assert!(
+        fine && said.contains("Shop") && said.contains("high"),
+        "{said}"
+    );
+    let (fine, said, sent) = new(&[]);
+    assert!(fine && sent.contains("effort:high"), "{said}{sent}");
+    // Another model gets nothing of what was chosen for the usual one.
+    let (fine, said, sent) = new(&["--model", "gpt-old"]);
+    assert!(fine && !sent.contains("effort:"), "{said}{sent}");
+    let (fine, said, sent) = new(&["--effort", "xhigh"]);
+    assert!(!fine && said.contains("takes only low, high"), "{said}");
+    assert!(!sent.contains("prompt:"), "{sent}");
+    let (fine, said) = set(&["--any-harness", "--after-limit", "off", "--quiet", "on"]);
+    assert!(fine && !said.contains("high"), "{said}");
+    assert!(!new(&[]).2.contains("effort:"));
+}
+
+#[test]
+fn a_project_with_a_goal_starts_with_suggestions_and_one_without_asks_nobody() {
+    let (dir, _repo, _) = space();
+    let home = dir.path();
+    let log = home.join("turns.log");
+    let _up = resident(home, &log);
+    let run = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        let said = text(&out.stdout) + &text(&out.stderr);
+        (out.status.success(), said)
+    };
+    let json = |args: &[&str]| -> Value {
+        let out = sei(home, "hang", args);
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {args:?}"))
+    };
+    let place = |name: &str| {
+        git_repo(&home.join(name));
+        home.join(name).to_str().unwrap().to_owned()
+    };
+    let shop = place("shop");
+    let suggest = |title: &str| {
+        let task =
+            json!({ "project": "shop", "title": title, "objective": "Look.", "way": "reads" });
+        format!("fake:diary sei_propose_task {task}")
+    };
+    let goal = suggest("Who calls the old interface");
+    let begin = ["project", "add", &shop, "--goal", &goal];
+    let (fine, said) = run(&begin);
+    assert!(!fine && said.contains("nothing was added"), "{said}");
+    assert!(!run(&["project", "list"]).1.contains("shop"));
+
+    let (fine, said) = run(&[&begin[..], &["--harness", "codex"]].concat());
+    assert!(
+        fine && said.contains("Who calls the old interface"),
+        "{said}"
+    );
+    let tasks = || {
+        let board = json(&["tasks", "board", "--json"]);
+        board
+            .as_array()
+            .unwrap_or_else(|| panic!("{board}"))
+            .clone()
+    };
+    let first = tasks();
+    assert_eq!(first.len(), 1, "{first:?}");
+    // The same folder again starts nothing.
+    let (fine, said) = run(&[&begin[..], &["--harness", "codex"]].concat());
+    assert!(!fine && said.contains("prj_"), "{said}");
+    assert_eq!(tasks().len(), 1);
+
+    // Several are approved at once, each as it was read.
+    let more = suggest("Move the web page");
+    let (fine, said) = run(&["bot", "send", "shop", &more]);
+    assert!(fine, "{said}");
+    let cards = json(&["feed", "list", "--json"]);
+    let cards = cards["cards"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{cards}"));
+    let read: Vec<String> = (cards.iter())
+        .filter(|card| card["kind"] == "proposal")
+        .map(|card| {
+            format!(
+                "{}@{}",
+                card["work_item_id"].as_str().unwrap(),
+                card["version"].as_str().unwrap()
+            )
+        })
+        .collect();
+    let [one, two] = &read[..] else {
+        panic!("{cards:?}")
+    };
+    let bare = |read: &str| read.split('@').next().unwrap().to_owned();
+    let (fine, said) = run(&["tasks", "approve", &bare(one), &bare(two)]);
+    assert!(!fine && said.contains("need the version"), "{said}");
+    let edit = ["tasks", "edit", &bare(one), "--title", "Something else"];
+    assert!(run(&edit).0);
+    let (fine, said) = run(&["tasks", "approve", one, two]);
+    assert!(!fine && said.contains("1 of 2 still wait"), "{said}");
+    let waits: Vec<_> = (tasks().iter())
+        .filter(|task| task["plan_status"] == "draft")
+        .map(|task| task["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(waits, [bare(one)]);
+
+    // Without a goal its coordinator is not asked anything.
+    let (fine, said) = run(&["project", "add", &place("quiet")]);
+    assert!(fine, "{said}");
+    assert!(
+        run(&["bot", "send", "quiet", "hello"])
+            .1
+            .contains("choose what this Bot runs on")
+    );
+}
+
+#[test]
 fn what_agents_run_stands_still_while_the_disk_is_nearly_full() {
     let (dir, _repo, project) = space();
     let home = dir.path();

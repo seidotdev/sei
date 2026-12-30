@@ -62,6 +62,9 @@ pub struct Request {
     /// A model that harness knows. Without it, the harness chooses.
     #[arg(long)]
     pub model: Option<String>,
+    /// How much the model is to think, in the harness's own words, such as `low` or `high`.
+    #[arg(long)]
+    pub effort: Option<String>,
     #[arg(long = "pass-env", value_name = "NAME")]
     pub pass_env: Vec<String>,
     #[command(flatten)]
@@ -187,6 +190,7 @@ pub async fn run(home: &Path, request: Request) -> Result<(), (u8, String)> {
     params["attach"] = crate::attach::hand_over(home, &request.attach).await?;
     params["harness"] = json!(request.harness);
     params["model"] = json!(request.model);
+    params["effort"] = json!(request.effort);
     params["pass_env"] = json!(request.pass_env);
     params["cwd"] = json!(cwd);
     params["background"] = json!(request.background);

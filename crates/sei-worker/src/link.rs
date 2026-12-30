@@ -57,6 +57,8 @@ struct Activity {
     rollover: Option<bool>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
     cwd: PathBuf,
     /// See [`harness::TurnSpec::delegates`].
     #[serde(default)]
@@ -577,6 +579,7 @@ async fn work(
         returning_to: activity.returning_to,
         rollover: activity.rollover,
         model: activity.model,
+        effort: activity.effort,
         program: activity.program.clone(),
         env: clean_env(
             std::env::vars_os(),

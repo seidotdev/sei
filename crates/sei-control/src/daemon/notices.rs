@@ -45,6 +45,8 @@ pub(super) struct Pace {
     /// Those that were told one by one, and when.
     told: Vec<(String, tokio::time::Instant)>,
     stopped: bool,
+    /// The projects of which nobody wants to hear what is merely done.
+    pub(super) quiet: Vec<String>,
 }
 
 fn one(card: &FeedCard) -> Value {
@@ -119,6 +121,15 @@ impl Pace {
             }
             self.known
                 .insert(card.card_id.clone(), card.version.clone());
+            // It counts as told, so that it does not come up once they do want to hear of it.
+            if done
+                && card
+                    .project_id
+                    .as_ref()
+                    .is_some_and(|id| self.quiet.contains(id))
+            {
+                continue;
+            }
             if card.urgent() {
                 self.waiting.remove(&card.card_id);
                 said.push(Notice::One(card.card_id.clone()));
@@ -189,13 +200,15 @@ pub(super) async fn watch(
                 false => None,
             };
             let stopped = !view.store.stops().await?.is_empty();
-            Ok::<_, SeiError>((cards, mode, stopped, list))
+            let quiet = view.store.quiet_projects().await?;
+            Ok::<_, SeiError>((cards, mode, stopped, list, quiet))
         };
-        let (cards, mode, stopped, list) = match looked.await {
+        let (cards, mode, stopped, list, quiet) = match looked.await {
             Ok(looked) => looked,
             Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
         };
         let now = tokio::time::Instant::now();
+        pace.quiet = quiet;
         let notices = pace.next(now, mode, here, stopped, &cards);
         let changed = list.filter(|list| shown.as_ref() != Some(list));
         shown = changed.clone().or(shown);
@@ -296,6 +309,34 @@ mod tests {
         assert!(pace.next(at(1901), Quiet, true, true, &cards).is_empty());
         cards.pop();
         assert!(pace.next(at(4000), Quiet, true, true, &cards).is_empty());
+    }
+
+    #[test]
+    fn a_quiet_project_tells_only_of_what_waits() {
+        let of = |id: &str, kind: &str, project: &str| FeedCard {
+            project_id: Some(project.into()),
+            ..card(id, kind, false)
+        };
+        let mut cards = vec![
+            of("a", "done", "quiet"),
+            of("b", "gate", "quiet"),
+            of("c", "done", "other"),
+        ];
+        let mut pace = Pace {
+            quiet: vec!["quiet".into()],
+            ..Pace::default()
+        };
+        let mut now = tokio::time::Instant::now();
+        let mut next = |quiet: &[&str], cards: &[FeedCard]| {
+            now += Duration::from_secs(600);
+            pace.quiet = quiet.iter().map(|id| (*id).into()).collect();
+            pace.next(now, Presence::Away, false, false, cards).len()
+        };
+        assert_eq!(next(&["quiet"], &cards), 2);
+        // What was not told then is not told later, but what comes is.
+        assert_eq!(next(&[], &cards), 0);
+        cards.push(of("d", "done", "quiet"));
+        assert_eq!(next(&[], &cards), 1);
     }
 
     #[test]

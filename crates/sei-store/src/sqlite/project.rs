@@ -7,7 +7,8 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{GrantTarget, Permission},
     store::{
-        ProjectRegistration, ProjectStore, RegisteredProject, SpaceInit, StoreCaller, StoreResult,
+        ProjectRegistration, ProjectSettings, ProjectState, ProjectStore, RegisteredProject,
+        SpaceInit, StoreCaller, StoreResult,
     },
 };
 use serde_json::json;
@@ -262,6 +263,56 @@ fn register(
     Ok(registered)
 }
 
+/// Its coordinator goes with a project, and so does what was allowed for it.
+fn leave(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        &format!("UPDATE agents SET status='archived',updated_at={NOW} WHERE project_id=? AND bot_role='project_coordinator'"),
+        [id],
+    )?;
+    tx.execute(
+        &format!("UPDATE standing_grants SET revoked_at={NOW},revoked_reason='project_closed' WHERE project_id=? AND revoked_at IS NULL"),
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Nothing of it runs any more: it was paused before, so nothing began since.
+fn archive(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<()> {
+    authorize(tx, caller)?;
+    let state: Option<(bool, bool)> = tx
+        .query_row(
+            "SELECT archived_at IS NOT NULL,paused_at IS NOT NULL FROM projects WHERE id=? AND deleted_at IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match state {
+        None => return Err(StoreError::Conflict),
+        Some((true, _)) => return Ok(()),
+        Some((false, false)) => {
+            return Err(StoreError::CannotRun(
+                "pause the project before you archive it",
+            ));
+        }
+        Some((false, true)) => {}
+    }
+    let busy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE project_id=? AND deleted_at IS NULL AND status='running')",
+        [id],
+        |r| r.get(0),
+    )?;
+    if busy {
+        return Err(StoreError::CannotRun(
+            "something in the project was not seen to end; look at `sei estop --status`",
+        ));
+    }
+    tx.execute(
+        &format!("UPDATE projects SET archived_at={NOW},updated_at={NOW} WHERE id=?"),
+        [id],
+    )?;
+    leave(tx, id)
+}
+
 /// Tombstone the project and archive its coordinator in one transaction. Rows stay for history.
 fn remove(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<()> {
     authorize(tx, caller)?;
@@ -295,17 +346,13 @@ fn remove(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<()> {
         &format!("UPDATE projects SET deleted_at={NOW},updated_at={NOW} WHERE id=?"),
         [id],
     )?;
-    tx.execute(
-        &format!("UPDATE agents SET status='archived',updated_at={NOW} WHERE project_id=? AND bot_role='project_coordinator'"),
-        [id],
-    )?;
-    Ok(())
+    leave(tx, id)
 }
 
 /// Clear the tombstone and bring the coordinator back under its original ID.
 fn restore(tx: &Transaction<'_>, caller: &StoreCaller, id: &str) -> Result<RegisteredProject> {
     authorize(tx, caller)?;
-    tx.execute(&format!("UPDATE projects SET deleted_at=NULL,updated_at={NOW} WHERE id=? AND deleted_at IS NOT NULL"), [id])?;
+    tx.execute(&format!("UPDATE projects SET deleted_at=NULL,archived_at=NULL,updated_at={NOW} WHERE id=? AND (deleted_at IS NOT NULL OR archived_at IS NOT NULL)"), [id])?;
     tx.execute(
         &format!("UPDATE agents SET status='idle',updated_at={NOW} WHERE project_id=? AND bot_role='project_coordinator' AND status='archived'"),
         [id],
@@ -345,6 +392,64 @@ fn set_listed(
         return Err(StoreError::Conflict);
     }
     Ok(())
+}
+
+fn settings(db: &rusqlite::Connection, id: &str) -> Result<ProjectSettings> {
+    let (title, works_on, asks, quiet): (String, Option<String>, bool, bool) = db
+        .query_row(
+            "SELECT title,default_model_json,coalesce(meta_json->>'$.asks_after_limit',0),coalesce(meta_json->>'$.quiet',0)
+             FROM projects WHERE id=? AND deleted_at IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::Conflict)?;
+    Ok(ProjectSettings {
+        title,
+        works_on: works_on
+            .map(|works_on| serde_json::from_str(&works_on))
+            .transpose()?,
+        goes_on_after_limit: !asks,
+        quiet,
+    })
+}
+
+fn set_settings(
+    tx: &Transaction<'_>,
+    caller: &StoreCaller,
+    id: &str,
+    to: &ProjectSettings,
+) -> Result<()> {
+    authorize(tx, caller)?;
+    let title = to.title.trim();
+    if title.is_empty() || title.chars().count() > 120 {
+        return Err(StoreError::Refused(
+            "a project's name has 1 to 120 characters".into(),
+        ));
+    }
+    // Its coordinator goes by the project's name.
+    tx.execute(
+        &format!("UPDATE agents SET title=?2,updated_at={NOW} WHERE project_id=?1 AND bot_role='project_coordinator'"),
+        [id, title],
+    )?;
+    let works_on = to
+        .works_on
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    tx.execute(
+        &format!("UPDATE projects SET title=?2,default_model_json=?3,updated_at={NOW} WHERE id=?1 AND deleted_at IS NULL"),
+        (id, title, works_on),
+    )?;
+    set_listed(tx, id, "asks_after_limit", &!to.goes_on_after_limit)?;
+    set_listed(tx, id, "quiet", &to.quiet)
+}
+
+/// Whether what `agent` does goes on by itself after a usage limit.
+pub(super) fn goes_on_after_limit(db: &rusqlite::Connection, agent: &str) -> Result<bool> {
+    let asked = "SELECT coalesce(p.meta_json->>'$.asks_after_limit',0)=0 FROM agents a LEFT JOIN projects p ON p.id=a.project_id WHERE a.id=?";
+    let goes_on = db.query_row(asked, [agent], |r| r.get(0)).optional()?;
+    Ok(goes_on.unwrap_or(true))
 }
 
 const HARNESS_ENV: &str = "harness_env";
@@ -457,6 +562,47 @@ impl ProjectStore for StorePool {
         .map_err(Into::into)
     }
 
+    async fn project_settings(&self, id: ProjectId) -> StoreResult<ProjectSettings> {
+        let pool = self.clone();
+        blocking::unblock(move || pool.read(|db| settings(db, &id.to_string())))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn set_project_settings(
+        &self,
+        caller: &StoreCaller,
+        id: ProjectId,
+        to: &ProjectSettings,
+    ) -> StoreResult<()> {
+        let (caller, to) = (caller.clone(), to.clone());
+        self.queued(move |tx| set_settings(tx, &caller, &id.to_string(), &to))
+            .await
+    }
+
+    async fn quiet_projects(&self) -> StoreResult<Vec<String>> {
+        let pool = self.clone();
+        blocking::unblock(move || {
+            pool.read(|db| {
+                let mut query = db.prepare(
+                    "SELECT id FROM projects WHERE meta_json->>'$.quiet'=1 AND deleted_at IS NULL",
+                )?;
+                let ids = query
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(ids)
+            })
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    async fn archive_project(&self, caller: &StoreCaller, id: ProjectId) -> StoreResult<()> {
+        let caller = caller.clone();
+        self.queued(move |tx| archive(tx, &caller, &id.to_string()))
+            .await
+    }
+
     async fn restore_project(
         &self,
         caller: &StoreCaller,
@@ -470,14 +616,22 @@ impl ProjectStore for StorePool {
         .map_err(Into::into)
     }
 
-    async fn projects(&self) -> StoreResult<Vec<(RegisteredProject, String)>> {
+    async fn projects(&self) -> StoreResult<Vec<(RegisteredProject, ProjectState)>> {
         self.reading(|db| {
-            let mut query =
-                db.prepare("SELECT id,title FROM projects WHERE deleted_at IS NULL ORDER BY id")?;
-            let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+            let mut query = db.prepare(
+                "SELECT id,title,paused_at,archived_at FROM projects WHERE deleted_at IS NULL ORDER BY id",
+            )?;
+            let rows = query.query_map([], |r| {
+                let state = ProjectState {
+                    name: r.get(1)?,
+                    paused_at: r.get(2)?,
+                    archived_at: r.get(3)?,
+                };
+                Ok((r.get::<_, String>(0)?, state))
+            })?;
             rows.map(|row| {
-                let (id, title) = row?;
-                Ok((load(db, &id)?, title))
+                let (id, state) = row?;
+                Ok((load(db, &id)?, state))
             })
             .collect()
         })

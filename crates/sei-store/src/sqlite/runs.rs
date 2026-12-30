@@ -385,7 +385,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
     let (wrong, fallen) = (inputs::wrong("w"), inputs::fallen("w"));
-    let all: [(Check, &str, &'static str); 26] = [
+    let all: [(Check, &str, &'static str); 27] = [
         (
             Start,
             "w.kind<>'task'",
@@ -421,6 +421,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "somebody took this Task over; it runs again once it is given back",
         ),
         (Act, super::estop::OF_WORK, "an emergency stop is in force"),
+        (Act, super::estop::PAUSED.0, super::estop::PAUSED.1),
         (Act, bots::PAUSED.0, bots::PAUSED.1),
         (Act, feed::HELD.0, feed::HELD.1),
         (Start, bots::UNBOUND.0, bots::UNBOUND.1),

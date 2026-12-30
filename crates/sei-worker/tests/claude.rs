@@ -34,6 +34,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
         returning_to: None,
         rollover: None,
         model: None,
+        effort: None,
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.py"),
         cwd: dir.join("work"),
         prompt: prompt.into(),
@@ -460,5 +461,34 @@ async fn claude_stops_before_the_41st_request_and_repeated_requests_count() {
         // Claude Code knows the limit. What it repeats on its own is seen only once it is asked.
         let (asked, stopped) = [(40, 0), (41, 1)][usize::from(mode == "repeats")];
         assert_eq!((count("asked"), count("interrupt")), (asked, stopped));
+    }
+}
+
+/// It would take another effort without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effort_that_would_not_be_used_is_sent_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for (effort, prompts) in [("low", 1), ("max", 1)] {
+        let (mut turn, _outs) = spec(dir.path(), "fake:edit");
+        turn.effort = Some(effort.into());
+        let mut runtime = None;
+        let outcome = run_turn(&mut runtime, turn, pending()).await;
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+        assert_eq!(
+            sent(dir.path())
+                .iter()
+                .filter(|s| s.starts_with("prompt:"))
+                .count(),
+            prompts
+        );
+        match (effort, outcome) {
+            ("low", outcome) => assert_eq!(outcome.unwrap().end, TurnEnd::Completed),
+            (_, outcome) => {
+                let why = outcome.unwrap_err().to_string();
+                assert!(why.contains(r#"would use `medium`"#), "{why}");
+            }
+        }
     }
 }

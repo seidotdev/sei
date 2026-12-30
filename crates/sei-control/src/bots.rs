@@ -10,8 +10,8 @@ use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId},
     memory::Note,
     store::{
-        BotView, ConflictSide, DelegatedSession, LookLater, Proposal, RegisteredProject,
-        SliceReader, Subject, Within, Woken,
+        BotView, ConflictSide, DelegatedSession, LookLater, ProjectState, Proposal,
+        RegisteredProject, SliceReader, Subject, Within, Woken,
     },
 };
 use sei_worker::stream::Redactor;
@@ -45,7 +45,7 @@ const ONE_PROJECT: &str =
 const TOGETHER: &str = "This turn is about all projects of a Goal that you lead. Whoever works in one of them does not \
 see the others, so nothing for one is written here: use sei_go_to_project, and you go on in that one alone";
 
-type Project = (RegisteredProject, String);
+type Project = (RegisteredProject, ProjectState);
 
 /// Answer a tool that only a Bot has, for the turn that runs.
 pub async fn answer(
@@ -94,7 +94,7 @@ pub async fn answer(
                 });
                 let others = all.iter().filter(|(p, _)| !held(&p.project_id)).take(20);
                 let others: Vec<Value> = others
-                    .map(|(p, name)| json!({ "id": p.project_id, "name": crate::daemon::one_line(name, 80) }))
+                    .map(|(p, state)| json!({ "id": p.project_id, "name": crate::daemon::one_line(&state.name, 80) }))
                     .collect();
                 board["other_projects"] = json!(others);
             }
@@ -609,8 +609,8 @@ async fn board(
             } })
     });
     Ok(json!({
-        "projects": projects.iter().map(|(p, title)| json!({ "id": p.project_id, "name": title,
-            "source": p.canonical_key })).collect::<Vec<_>>(),
+        "projects": projects.iter().map(|(p, state)| json!({ "id": p.project_id, "name": state.name,
+            "source": p.canonical_key, "paused": state.paused_at.is_some() })).collect::<Vec<_>>(),
         "tasks": tasks.collect::<Vec<_>>(), "more": more,
         "starts_alone_on": bot.dispatch.iter().filter(|grant| grant.revoked_reason.is_none()
                 && within.as_ref().is_none_or(|of| of.contains(&grant.project_id)))
@@ -824,9 +824,9 @@ async fn conflict(
 /// The projects with exactly this ID, name or address.
 fn exactly(wanted: &str, projects: &[Project]) -> Vec<ProjectId> {
     let address = crate::project::normalize_remote(wanted);
-    let is = |(p, title): &&Project| {
+    let is = |(p, state): &&Project| {
         p.project_id.to_string() == wanted
-            || title == wanted
+            || state.name == wanted
             || p.root_path == wanted
             || p.canonical_key == wanted
             || (!address.is_empty() && p.canonical_key == address)
@@ -851,7 +851,7 @@ pub fn named(text: &str, projects: &[Project]) -> Vec<ProjectId> {
         .filter(|word| word.contains('/'))
         .map(crate::project::normalize_remote)
         .collect();
-    let is = |(p, title): &&Project| {
+    let is = |(p, state): &&Project| {
         let id = p.project_id.to_string();
         // Each project in one repository is named by the repository's address.
         let source = p.canonical_key.split("#subdir:").next().unwrap_or_default();
@@ -861,7 +861,7 @@ pub fn named(text: &str, projects: &[Project]) -> Vec<ProjectId> {
         };
         words().any(|word| word == id || word == p.root_path)
             || (!source.is_empty() && addresses.iter().any(inside))
-            || says(text, title)
+            || says(text, &state.name)
     };
     projects
         .iter()
@@ -1029,7 +1029,11 @@ mod tests {
                 canonical_key: key.into(),
                 root_path: root.into(),
             };
-            (project, title.to_owned())
+            let state = ProjectState {
+                name: title.into(),
+                ..Default::default()
+            };
+            (project, state)
         };
         let all = [
             project("github.com/acme/site", "/src/site", "site"),

@@ -372,6 +372,7 @@ pub(super) fn approve(tx: &Transaction<'_>, id: &str) -> Result<()> {
                 "g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
                 "an emergency stop is in force",
             ),
+            super::estop::PAUSED,
             (&given_up, GIVEN_UP),
         ],
     )?)?;

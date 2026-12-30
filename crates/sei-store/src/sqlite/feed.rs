@@ -13,8 +13,8 @@ use sei_types::{
     id::{DeviceId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        CardOption, ConflictSide, FeedCard, FeedStore, MutualWait, QUESTION, StoreResult,
-        WorkItemChange,
+        AFTER_LIMIT, CardOption, ConflictSide, FeedCard, FeedStore, MutualWait, QUESTION,
+        StoreResult, WorkItemChange,
     },
 };
 use serde_json::{Value, json};
@@ -143,6 +143,7 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             let (yes, no) = match () {
                 () if asked["duty_id"].is_string() => ("Have it looked at again", "Let it be"),
                 () if asked["requests"][0]["tool"] == QUESTION => ("Answer, in the note", "Deny"),
+                () if asked["requests"][0]["tool"] == AFTER_LIMIT => ("Go on", "End the run"),
                 () => ("Approve once", "Deny"),
             };
             let options = vec![option("approve", yes, None), option("deny", no, None)];

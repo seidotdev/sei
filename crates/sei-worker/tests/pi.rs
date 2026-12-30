@@ -35,6 +35,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         returning_to: None,
         rollover: None,
         model: None,
+        effort: None,
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-pi.py"),
         cwd: dir.join("work"),
         prompt: prompt.into(),
@@ -430,5 +431,28 @@ async fn the_41st_request_to_the_model_ends_a_pi_turn_before_its_tools() {
         assert!(end.starts_with("Failed"), "{end}");
         assert!(end.contains("more than 40 times"), "{end}");
         assert_eq!(outcome.cause, Some(sei_types::store::Cause::TooLong));
+    }
+}
+
+/// It would take another effort without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effort_that_would_not_be_used_is_sent_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for (effort, prompts) in [("low", 1), ("xhigh", 1)] {
+        let (mut turn, _outs) = spec(dir.path(), "fake:edit");
+        turn.effort = Some(effort.into());
+        let mut runtime = None;
+        let outcome = run_turn(&mut runtime, turn, pending()).await;
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+        assert_eq!(sent(dir.path(), "prompt:").len(), prompts);
+        match (effort, outcome) {
+            ("low", outcome) => assert_eq!(outcome.unwrap().end, TurnEnd::Completed),
+            (_, outcome) => {
+                let why = outcome.unwrap_err().to_string();
+                assert!(why.contains(r#"would use "high""#), "{why}");
+            }
+        }
     }
 }

@@ -188,9 +188,11 @@ pub enum Tasks {
         #[arg(long, value_name = "on|off", value_parser = super::on_off)]
         auto_pick: Option<bool>,
     },
-    /// Let a draft become an open Task.
+    /// Let a draft become an open Task. Several at once each need the version that you read, as in
+    /// `wrk_…@<version>`; one that changed since is left as it is, and the others go on.
     Approve {
-        task: String,
+        #[arg(required = true, value_name = "TASK")]
+        tasks: Vec<String>,
         /// The version you read, as `sei feed list` shows it. A Task that somebody outside can still
         /// add to needs it.
         #[arg(long, value_name = "VERSION")]
@@ -372,6 +374,9 @@ pub enum Tasks {
         harness: Option<String>,
         #[arg(long, conflicts_with = "off")]
         model: Option<String>,
+        /// How much its model is to think, as in `sei exec`.
+        #[arg(long, conflicts_with = "off")]
+        effort: Option<String>,
         /// Let the harness see this environment variable. Repeat for each.
         #[arg(long = "pass-env", value_name = "NAME", conflicts_with = "off")]
         pass_env: Vec<String>,
@@ -389,12 +394,15 @@ pub enum Tasks {
         /// yet, in a checkout of its own. That one has to be delivered first later.
         #[arg(long, value_name = "TASK", conflicts_with = "workspace")]
         on: Option<String>,
-        /// Codex on the first run, and what ran last on a later one, unless you name it: codex,
-        /// claude or pi.
+        /// What the project's settings say on the first run, and what ran last on a later one, unless
+        /// you name it: codex, claude or pi.
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// How much the model is to think, as in `sei exec`.
+        #[arg(long)]
+        effort: Option<String>,
         /// Let the harness see this environment variable. Repeat for each.
         #[arg(long = "pass-env", value_name = "NAME")]
         pass_env: Vec<String>,
@@ -850,9 +858,34 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             println!("sei tasks lead {id} {bot} --seen {}", text(&plan, "seen"));
             Ok(())
         }
-        Tasks::Approve { task, seen } => {
-            let asked = json!({ "work_item_id": task, "version": seen });
-            change(home, "work_item.approve", asked).await
+        Tasks::Approve { tasks, seen } => {
+            if let ([task], Some(seen)) = (&tasks[..], &seen) {
+                let asked = json!({ "work_item_id": task, "version": seen });
+                return change(home, "work_item.approve", asked).await;
+            }
+            let read: Vec<_> = (tasks.iter())
+                .map(|task| (task.split_once('@')).map_or((&**task, None), |(id, v)| (id, Some(v))))
+                .collect();
+            if seen.is_some() || (read.len() > 1 && read.iter().any(|(_, seen)| seen.is_none())) {
+                let why =
+                    "several at once each need the version that you read, as in `wrk_…@<version>`";
+                return Err((2, why.into()));
+            }
+            let mut left = 0;
+            for (task, seen) in &read {
+                let asked = json!({ "work_item_id": task, "version": seen });
+                match change(home, "work_item.approve", asked).await {
+                    Err((_, why)) if read.len() > 1 => {
+                        eprintln!("{task} still waits: {why}");
+                        left += 1;
+                    }
+                    done => done?,
+                }
+            }
+            match left {
+                0 => Ok(()),
+                _ => Err((1, format!("{left} of {} still wait for you", read.len()))),
+            }
         }
         Tasks::Allow {
             check,
@@ -1033,6 +1066,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             workspace,
             harness,
             model,
+            effort,
             pass_env,
         } => {
             // It lets work start later without anybody there.
@@ -1040,7 +1074,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             let params = json!({ "work_item_id": task, "cron": cron, "every": every, "at": at,
                 "on": on, "events": events, "off": off,
                 "matches": matches.into_iter().collect::<std::collections::BTreeMap<_, _>>(), "zone": timezone, "workspace_id": workspace, "harness": harness,
-                "model": model, "pass_env": pass_env });
+                "model": model, "effort": effort, "pass_env": pass_env });
             change(home, "work_item.schedule", params).await
         }
         Tasks::Run {
@@ -1049,6 +1083,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             on,
             harness,
             model,
+            effort,
             pass_env,
             fresh_context,
             reviewed,
@@ -1059,7 +1094,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 return change(home, "work_item.look", json!({ "work_item_id": task })).await;
             }
             let params = json!({ "work_item_id": task, "workspace_id": workspace, "on": on,
-                "harness": harness, "model": model, "pass_env": pass_env,
+                "harness": harness, "model": model, "effort": effort, "pass_env": pass_env,
                 "fresh_context": fresh_context, "reviewed": reviewed,
                 "background": no_wait, "interactive": attended() });
             exec(home, "work_item.run_again", params).await

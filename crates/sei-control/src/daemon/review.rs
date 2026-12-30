@@ -50,6 +50,7 @@ pub(crate) fn named(named: &str) -> Result<Choice, SeiError> {
     Ok(Choice {
         provider: provider.into(),
         model: super::model(&json!({ "model": model }))?,
+        effort: None,
     })
 }
 
@@ -96,6 +97,7 @@ fn reviewers(by: &[Choice], of: &ReviewSubject) -> Vec<(Choice, Independence)> {
         let fresh = known.map(|provider| Choice {
             provider: provider.into(),
             model: None,
+            effort: None,
         });
         // One of the same vendor is only known to be allowed as it was used.
         let far = fresh.filter(|it| independence(it, &of.authors) == Independence::CrossVendor);
@@ -408,6 +410,7 @@ mod tests {
         Choice {
             provider: provider.into(),
             model: Some(model.to_owned()).filter(|model| !model.is_empty()),
+            effort: None,
         }
     }
 

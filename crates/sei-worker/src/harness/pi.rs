@@ -169,6 +169,7 @@ impl Setup {
             .iter()
             .flat_map(|m| ["--model".into(), m.clone()]);
         args.extend(model);
+        args.extend((spec.effort.iter()).flat_map(|e| ["--thinking".into(), e.clone()]));
         (args, env)
     }
 }
@@ -318,6 +319,13 @@ impl Session {
         let state = session.ask(json!({ "type": "get_state" })).await?;
         if state["sessionId"] != session.thread {
             return Err(unavailable("Pi opened another session"));
+        }
+        // It takes the nearest one that the model has when it does not have the one it was told.
+        if let Some(asked) = &spec.effort
+            && state["thinkingLevel"] != asked.as_str()
+        {
+            let why = format!("Pi would use {} with this model", state["thinkingLevel"]);
+            return Err(super::no_effort(asked, why));
         }
         session.window = state["model"]["contextWindow"].as_u64();
         if spec.resume_thread_id.is_some() {

@@ -339,6 +339,8 @@ pub struct TurnSpec {
     pub rollover: Option<bool>,
     /// `None` leaves the model to the harness.
     pub model: Option<String>,
+    /// How much the model is to think, in the harness's own word. `None` leaves it to the harness.
+    pub effort: Option<String>,
     /// The complete child environment, from [`process::clean_env`].
     pub env: Vec<(OsString, OsString)>,
     pub policy: Policy,
@@ -567,6 +569,14 @@ impl Runtime {
             let why =
                 "without tools of its own it runs on codex or claude, where they can be turned off";
             return Err(unavailable(io::Error::other(why)));
+        }
+        if let Some(effort) = &spec.effort
+            && !matches!(spec.engine, Engine::Codex | Engine::Claude | Engine::Pi)
+        {
+            return Err(no_effort(
+                effort,
+                "this harness cannot be told how much to think",
+            ));
         }
         if cfg!(windows) && !matches!(spec.engine, Engine::Codex) {
             return Err(unavailable(io::Error::other(
@@ -1172,6 +1182,14 @@ fn account_limit(
 fn now() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |since| since.as_secs() as i64)
+}
+
+/// The turn is not sent with less, or more, than what was asked for.
+fn no_effort(asked: &str, why: impl std::fmt::Display) -> (NotSent, io::Error) {
+    unavailable(io::Error::other(format!(
+        "nothing was sent, because the effort `{asked}` was asked for and {why}. Choose another \
+         one, or leave it to the harness"
+    )))
 }
 
 /// A failure that says nothing about whether the vendor still has the thread.

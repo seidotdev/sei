@@ -89,6 +89,7 @@ async fn can(shared: &Shared, due: &DueFlow, next: &Next) -> Result<(), SeiError
             let choice = Choice {
                 provider: harness.to_owned(),
                 model: None,
+                effort: None,
             };
             continuation(shared, summary, Some(choice), &nothing).await?;
         }

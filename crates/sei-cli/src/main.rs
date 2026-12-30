@@ -193,15 +193,20 @@ enum Command_ {
         #[arg(long)]
         workspace: Option<String>,
         /// What runs the turn: codex, claude or pi. Pi has no sandbox, so it edits workspace files
-        /// but runs no commands, and only while you wait at a terminal.
-        #[arg(long, value_name = "NAME", default_value = "codex")]
-        harness: String,
+        /// but runs no commands, and only while you wait at a terminal. Without it, what
+        /// `sei project settings` says, and else codex.
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
         /// A model that harness knows. Without it, the harness chooses.
         #[arg(long)]
         model: Option<String>,
+        /// How much the model is to think, in the harness's own words, such as `low` or `high`. One
+        /// that it does not take is refused before anything is sent.
+        #[arg(long)]
+        effort: Option<String>,
         /// Only ask a Bot: `--agent`, or the coordinator of `--project`, or else `@sei`. Neither
         /// the question nor the answer is kept, and nothing can be changed.
-        #[arg(long, conflicts_with_all = ["workspace", "harness", "model", "pass_env", "no_wait", "command", "repair_attempts"])]
+        #[arg(long, conflicts_with_all = ["workspace", "harness", "model", "effort", "pass_env", "no_wait", "command", "repair_attempts"])]
         ephemeral: bool,
         /// The Bot that `--ephemeral` asks.
         #[arg(
@@ -220,7 +225,7 @@ enum Command_ {
         no_wait: bool,
         /// Make it a Task and give it to these two or three at once, as `sei tasks race` does.
         #[arg(long, value_name = "HARNESS[:MODEL]", value_delimiter = ',', requires = "project",
-            conflicts_with_all = ["workspace", "harness", "model", "ephemeral"])]
+            conflicts_with_all = ["workspace", "harness", "model", "effort", "ephemeral"])]
         race: Vec<String>,
         #[command(flatten)]
         how: race::RaceRules,
@@ -347,6 +352,9 @@ enum Command_ {
         /// Go on with this model from now on.
         #[arg(long)]
         model: Option<String>,
+        /// Have the model think this much from now on, as in `sei exec`.
+        #[arg(long)]
+        effort: Option<String>,
         /// Go on in a new vendor thread, because the old one is gone. It starts from the end
         /// of the stored history.
         #[arg(long)]
@@ -527,6 +535,9 @@ enum Session {
         harness: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// How much its model is to think, as in `sei exec`.
+        #[arg(long)]
+        effort: Option<String>,
         /// Only show where it would go on. Nothing is made and nothing runs.
         #[arg(long)]
         dry_run: bool,
@@ -554,17 +565,21 @@ enum Session {
     Switch {
         /// Full Session ID or exact name.
         target: String,
-        /// codex, claude or pi. Without it, only the model changes.
+        /// codex, claude or pi. Without it, only the model or the effort changes.
         #[arg(
             long,
             visible_alias = "provider",
             value_name = "NAME",
-            required_unless_present = "model"
+            required_unless_present_any = ["model", "effort"]
         )]
         harness: Option<String>,
         /// A model that harness knows. Without it, the harness chooses.
         #[arg(long)]
         model: Option<String>,
+        /// How much the model is to think, in the harness's own words, such as `low` or `high`. One
+        /// that it does not take is refused before anything is sent.
+        #[arg(long)]
+        effort: Option<String>,
         /// Also stop the turn that runs now. A Task goes on at once on the new harness; any other
         /// Session waits for your next message. Without it, that turn ends on the harness it
         /// started on.
@@ -863,12 +878,62 @@ enum Outbound {
 #[derive(Subcommand)]
 enum Project {
     /// Register a folder or repository and create its Project Coordinator.
-    Add { path: PathBuf },
+    Add {
+        path: PathBuf,
+        /// What you want to reach. The coordinator suggests the first pieces of work for it at once.
+        /// Without it nothing runs, and no model is asked.
+        #[arg(long, value_name = "TEXT")]
+        goal: Option<String>,
+        /// What the coordinator runs on: codex, claude or an agent elsewhere. Without it, what @sei
+        /// runs on.
+        #[arg(long, value_name = "NAME", requires = "goal")]
+        harness: Option<String>,
+        #[arg(long, requires = "harness")]
+        model: Option<String>,
+        /// How much its model is to think, as in `sei exec`.
+        #[arg(long, requires = "harness")]
+        effort: Option<String>,
+    },
     /// Show a project and the repository configuration waiting for approval.
     Inspect { project_id: String },
+    /// Stop all that runs in a project, here and on other machines, and start nothing more in it.
+    /// Its Tasks and their order stay, and its coordinator still answers you.
+    Pause { project_id: String },
+    /// Let a paused project go on, once you looked at what the pause found.
+    Resume { project_id: String },
+    /// Show or set how a project works. What you change counts for what begins after that. What its
+    /// coordinator itself runs on is set with `sei bot set`.
+    Settings {
+        project_id: String,
+        /// What the project is called.
+        #[arg(long)]
+        name: Option<String>,
+        /// What new Sessions run on where nobody names something else: codex, claude, pi or opencode.
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+        #[arg(long, requires = "harness")]
+        model: Option<String>,
+        /// How much the model is to think, in the harness's own words, such as `low` or `high`. One
+        /// that it does not take is refused before anything is sent.
+        #[arg(long, requires = "harness")]
+        effort: Option<String>,
+        /// Forget that again. Sessions run on codex then, and work of a Bot on what the Bot runs on.
+        #[arg(long, conflicts_with = "harness")]
+        any_harness: bool,
+        /// Whether runs that a usage limit stopped go on by themselves once it is over. Off, each asks
+        /// you then.
+        #[arg(long, value_name = "on|off", value_parser = on_off)]
+        after_limit: Option<bool>,
+        /// Whether you get no notice of what is merely done. What waits for you always gives one.
+        #[arg(long, value_name = "on|off", value_parser = on_off)]
+        quiet: Option<bool>,
+    },
+    /// Pause a project and put it away with its coordinator. What you allowed for it is
+    /// withdrawn; `restore` brings the project back, but not that.
+    Archive { project_id: String },
     /// Remove a project and archive its coordinator. History is kept; `restore` undoes it.
     Remove { project_id: String },
-    /// Bring back a removed project and its coordinator under the same IDs.
+    /// Bring back a removed or archived project and its coordinator under the same IDs.
     Restore { project_id: String },
     /// Show or set which of the daemon's launching environment variables this project's
     /// harnesses may see when `sei exec --pass-env` asks for them.
@@ -1110,6 +1175,19 @@ fn run() -> ExitCode {
             Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),
             Command_::Provider { action } => return provider(&home, action).await,
             Command_::Outbound { action } => return outbound(&home, action).await.map_err(fail),
+            Command_::Project {
+                action:
+                    Project::Add {
+                        path,
+                        goal: Some(goal),
+                        harness,
+                        model,
+                        effort,
+                    },
+            } => {
+                let choice = json!({ "harness": harness, "model": model, "effort": effort });
+                return bot::kickoff(&home, &path, goal, choice).await;
+            }
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Tool { action } => return tool::tool(&home, action).await.map_err(fail),
             Command_::Results { action } => {
@@ -1144,6 +1222,7 @@ fn run() -> ExitCode {
                 workspace,
                 harness,
                 model,
+                effort,
                 ephemeral,
                 agent,
                 pass_env,
@@ -1172,7 +1251,7 @@ fn run() -> ExitCode {
                     return done.map_err(|(code, why)| (code, format!("{why} (Task {task})")));
                 }
                 let params = json!({ "project_id": project, "workspace_id": workspace,
-                    "harness": harness, "model": model, "prompt": prompt, "pass_env": pass_env,
+                    "harness": harness, "model": model, "effort": effort, "prompt": prompt, "pass_env": pass_env,
                     "background": no_wait, "interactive": attended(), "cwd": here().ok(), "verify": verify.command,
                     "repair_attempts": verify.repair_attempts,
                     "attach": attach::hand_over(&home, &attach).await? });
@@ -1236,6 +1315,7 @@ fn run() -> ExitCode {
                 prompt,
                 harness,
                 model,
+                effort,
                 rebuild,
                 pass_env,
                 attach,
@@ -1256,6 +1336,7 @@ fn run() -> ExitCode {
                     workspace: None,
                     harness,
                     model,
+                    effort,
                     pass_env,
                     verify: Verify::default(),
                     prompt: Some(prompt),
@@ -1751,6 +1832,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             new_session,
             harness,
             model,
+            effort,
             dry_run,
             no_wait,
             json,
@@ -1790,7 +1872,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             }
             let from = (on["undelivered"] == true).then(|| on["from"].clone());
             let params = json!({ "work_item_id": task, "on": from, "harness": harness, "model": model,
-                "background": no_wait, "interactive": attended() });
+                "effort": effort, "background": no_wait, "interactive": attended() });
             return exec(home, "work_item.run_again", params).await;
         }
         Session::Link { session, other } => return link(home, session, other, true).await,
@@ -1799,10 +1881,11 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             target,
             harness,
             model,
+            effort,
             now,
         } => {
             let params = json!({ "target": target, "harness": harness, "model": model,
-                "now": now, "interactive": attended() });
+                "effort": effort, "now": now, "interactive": attended() });
             let key = Some(new_key());
             let to = (call(home, "agent.switch_provider", params, key).await).map_err(fail)?;
             let text = |v: &serde_json::Value| line(v.as_str().unwrap_or_default());
@@ -2270,10 +2353,19 @@ fn held_line(held: &serde_json::Value) -> String {
 
 fn next_line(choice: &serde_json::Value) -> String {
     let harness = line(choice["provider"].as_str().unwrap_or_default());
-    match choice["model"].as_str() {
-        Some(model) => format!("next inputs run on {harness}, {}", line(model)),
-        None => format!("next inputs run on {harness}"),
-    }
+    let named = |name: &str| {
+        let named = choice[name].as_str();
+        named.map_or(String::new(), |named| format!(", {}", line(named)))
+    };
+    let effort = match choice["effort"].is_string() {
+        true => " effort",
+        false => "",
+    };
+    format!(
+        "next inputs run on {harness}{}{}{effort}",
+        named("model"),
+        named("effort")
+    )
 }
 
 /// Whether the harness acknowledged an input and how its turn ended are separate facts.
@@ -2966,7 +3058,7 @@ async fn outbound(home: &Path, action: Outbound) -> Result<(), LinkError> {
 
 async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
     let (method, params, key) = match action {
-        Project::Add { path } => {
+        Project::Add { path, .. } => {
             let path =
                 std::path::absolute(&path).map_err(|e| LinkError::Unreachable(e.to_string()))?;
             // One key per invocation, so the retry below cannot register twice.
@@ -2975,6 +3067,32 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
         }
         Project::Inspect { project_id } => {
             ("project.inspect", json!({ "project_id": project_id }), None)
+        }
+        Project::Pause { project_id } => return estop::pause(home, &project_id).await,
+        Project::Resume { project_id } => return estop::resume(home, &project_id).await,
+        Project::Settings {
+            project_id,
+            name,
+            harness,
+            model,
+            effort,
+            any_harness,
+            after_limit,
+            quiet,
+        } => {
+            if any_harness || name.is_some() || harness.is_some() || after_limit.or(quiet).is_some()
+            {
+                by_a_person()?;
+            }
+            let params = json!({ "project_id": project_id, "title": name, "harness": harness,
+                "model": model, "effort": effort, "any_harness": any_harness,
+                "goes_on_after_limit": after_limit, "quiet": quiet });
+            ("project.settings", params, None)
+        }
+        Project::Archive { project_id } => {
+            by_a_person()?;
+            let params = json!({ "project_id": project_id });
+            ("project.archive", params, Some(new_key()))
         }
         Project::Remove { project_id } => {
             ("project.remove", json!({ "project_id": project_id }), None)

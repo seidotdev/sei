@@ -88,6 +88,7 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
     .map(String::from)
     .into();
     args.extend(spec.model.iter().map(|model| format!("--model={model}")));
+    args.extend((spec.effort.iter()).map(|effort| format!("--effort={effort}")));
     if !spec.delegates {
         args.push(format!("--add-dir={}", spec.cwd.display()));
     }
@@ -274,7 +275,7 @@ impl Transport for Pipe {
             }
             if kind == "control_response" && answer["request_id"] == ADDRESS {
                 if let Some(told) = self.address.take() {
-                    let _ = told.send(answer["response"]["effective"].clone());
+                    let _ = told.send(answer["response"].clone());
                 }
                 continue;
             }
@@ -401,6 +402,22 @@ impl Session {
         // Without an answer nobody knows, whatever is usual.
         let settings = tokio::time::timeout(ADDRESS_WAIT, address).await;
         let settings = settings.ok().and_then(Result::ok);
+        // It takes another one without a word when it does not know the one it was told.
+        if let Some(asked) = &spec.effort {
+            let used = settings.as_ref().map(|s| &s["applied"]["effort"]);
+            match used.and_then(Value::as_str) {
+                Some(used) if used == asked => {}
+                Some(used) => {
+                    let why = format!("Claude Code would use `{used}` with this model");
+                    return Err(super::no_effort(asked, why));
+                }
+                None => {
+                    let why = "Claude Code does not say which one it uses with this model";
+                    return Err(super::no_effort(asked, why));
+                }
+            }
+        }
+        let settings = settings.map(|mut settings| settings["effective"].take());
         let first = matches!(about.api_provider.as_deref(), None | Some("firstParty"));
         let own = settings.as_ref().filter(|_| first);
         let own = own.and_then(|settings| address_of(&settings["env"], &spec.env));

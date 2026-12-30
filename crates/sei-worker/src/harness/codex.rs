@@ -283,6 +283,44 @@ async fn about(connection: &Connection, thread: &Value, cwd: &std::path::Path) -
     }
 }
 
+/// Codex takes any word for the effort and says it back, so its own list of models has to have it.
+async fn takes_effort(
+    connection: &Connection,
+    thread: &Value,
+    spec: &TurnSpec,
+) -> Result<(), (NotSent, io::Error)> {
+    let Some(asked) = &spec.effort else {
+        return Ok(());
+    };
+    let model = thread["model"].as_str().unwrap_or_default();
+    let mut cursor = Value::Null;
+    loop {
+        let page = json!({ "cursor": cursor, "includeHidden": true });
+        let page = connection.raw_request("model/list", Some(page)).await;
+        let page = page.map_err(unavailable)?;
+        let mut listed = page["data"].as_array().into_iter().flatten();
+        if let Some(found) = listed.find(|one| one["model"] == model) {
+            let takes = found["supportedReasoningEfforts"].as_array().into_iter();
+            let takes: Vec<_> = takes
+                .flatten()
+                .filter_map(|one| one["reasoningEffort"].as_str())
+                .collect();
+            return match takes.contains(&asked.as_str()) {
+                true => Ok(()),
+                false => Err(super::no_effort(
+                    asked,
+                    format!("`{model}` takes only {}", takes.join(", ")),
+                )),
+            };
+        }
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            let why = format!("Codex does not say what `{model}` takes");
+            return Err(super::no_effort(asked, why));
+        }
+    }
+}
+
 fn params<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, (NotSent, io::Error)> {
     serde_json::from_value(v).map_err(unavailable)
 }
@@ -462,6 +500,9 @@ impl Session {
         if let Some(model) = &spec.model {
             settings["model"] = json!(model);
         }
+        if let Some(effort) = &spec.effort {
+            settings["config"]["model_reasoning_effort"] = json!(effort);
+        }
         // A thread keeps the provider it was started with, unless told.
         if spec.model_proxy().is_some() {
             settings["modelProvider"] = json!(PROVIDER);
@@ -475,6 +516,7 @@ impl Session {
                 is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
             }
             asks_user(&thread, asks)?;
+            takes_effort(&connection, &thread, spec).await?;
             let opened = about(&connection, &thread, &spec.cwd).await;
             return Ok((
                 Self {
@@ -527,6 +569,7 @@ impl Session {
             is_held(&given.lock().unwrap().said, spec, asks, sandbox)?;
         }
         asks_user(&history, asks)?;
+        takes_effort(&connection, &history, spec).await?;
         let opened = about(&connection, &history, &spec.cwd).await;
         Ok((
             Self {

@@ -21,16 +21,25 @@ fn projects(params: &Value, name: &str) -> Result<Vec<ProjectId>, SeiError> {
 }
 
 fn chosen(params: &Value) -> Result<Option<Choice>, SeiError> {
-    let model = model(params)?;
+    let (model, effort) = (model(params)?, effort(params)?);
     match params["harness"].as_str() {
         Some(harness) => {
             let provider = runs_on(harness)?.to_owned();
             if model.is_some() && provider.starts_with(AGENT) {
                 return Err(invalid("the agent chooses its model itself"));
             }
-            Ok(Some(Choice { provider, model }))
+            if effort.is_some() && provider.starts_with(AGENT) {
+                return Err(invalid("the agent decides itself how much it thinks"));
+            }
+            Ok(Some(Choice {
+                provider,
+                model,
+                effort,
+            }))
         }
-        None if model.is_some() => Err(invalid("a model needs the harness it is for")),
+        None if model.is_some() || effort.is_some() => {
+            Err(invalid("a model or an effort needs the harness it is for"))
+        }
         None => Ok(None),
     }
 }
@@ -76,7 +85,15 @@ pub(super) async fn create(
     key: Option<String>,
 ) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("bot.create needs an idempotency key"))?;
-    let known = ["slug", "specialty", "title", "harness", "model", "projects"];
+    let known = [
+        "slug",
+        "specialty",
+        "title",
+        "harness",
+        "model",
+        "effort",
+        "projects",
+    ];
     knows(params, &known)?;
     if let Some(name) = known[..2].iter().find(|name| !params[**name].is_string()) {
         return Err(invalid(format!("{name} is required")));
@@ -276,7 +293,11 @@ pub(super) fn role(bot: &BotView) -> String {
             "You coordinate the work in all projects of this Space.".into()
         }
         (BotRole::ProjectCoordinator, _) => {
-            "You coordinate the work in your one project, and in no other.".into()
+            "You coordinate the work in your one project, and in no other. When the user says what \
+             the project is to reach, suggest the first pieces of work in the same turn, each with \
+             what it delivers and what it needs, and say why it comes now. You have not seen the \
+             code: where that matters, suggest first a Task that only looks at it."
+                .into()
         }
     };
     format!("{name}{role}")
@@ -467,6 +488,12 @@ async fn choice(shared: &Shared, id: WorkItemId) -> Result<Choice, SeiError> {
     if let Some(named) = task.as_ref().and_then(|task| task.worker.clone()) {
         return Ok(named.choice);
     }
+    // The Bot's own settings are for what it says itself.
+    if let Some(project) = task.as_ref().and_then(|task| task.project_id)
+        && let Some(usual) = shared.store.project_settings(project).await?.works_on
+    {
+        return Ok(usual);
+    }
     let bot = task.and_then(|task| task.bot_id);
     let bot = bot.ok_or_else(|| invalid("no Bot is in charge of this Task"))?;
     let bot = one(shared, &bot.to_string()).await?;
@@ -484,7 +511,7 @@ pub(super) async fn try_start(shared: &Arc<Shared>, id: WorkItemId) -> Result<Va
         return Ok(json!(race));
     }
     let asked = json!({ "work_item_id": id, "harness": choice.provider, "model": choice.model,
-        "sandbox": true, "background": true });
+        "effort": choice.effort, "sandbox": true, "background": true });
     // Approved twice, or after a crash in between, it is still the same run.
     let key = Some(format!("bot/{id}"));
     let (result, launch) = tasks::accept_run(shared, &asked, key, true).await?;

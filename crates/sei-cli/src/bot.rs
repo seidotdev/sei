@@ -48,6 +48,9 @@ pub enum Bot {
         harness: Option<String>,
         #[arg(long, requires = "harness")]
         model: Option<String>,
+        /// How much its model is to think, as in `sei exec`.
+        #[arg(long, requires = "harness")]
+        effort: Option<String>,
     },
     /// Every Bot, with where it may work.
     List {
@@ -118,6 +121,9 @@ pub enum Bot {
         harness: Option<String>,
         #[arg(long, requires = "harness")]
         model: Option<String>,
+        /// How much its model is to think, as in `sei exec`.
+        #[arg(long, requires = "harness")]
+        effort: Option<String>,
         /// Projects it may work in from now on.
         #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
         bind: Vec<String>,
@@ -301,6 +307,29 @@ pub async fn find(home: &Path, bot: &str) -> Result<Value, (u8, String)> {
     }
 }
 
+/// `sei project add --goal`: the project's coordinator hears at once what is to be reached.
+pub async fn kickoff(home: &Path, path: &Path, goal: String, mut choice: Value) -> Done {
+    by_a_person().map_err(fail)?;
+    if choice["harness"].is_null() {
+        let sei = find(home, "@sei").await?["choice"].take();
+        if sei.is_null() {
+            let why = "nothing was added, because nobody said what the coordinator runs on; name it with `--harness`";
+            return Err((2, why.into()));
+        }
+        choice =
+            json!({ "harness": sei["provider"], "model": sei["model"], "effort": sei["effort"] });
+    }
+    let path = std::path::absolute(path).map_err(|e| (2, e.to_string()))?;
+    let params = json!({ "path": path });
+    let made = call(home, "project.register", params, Some(new_key())).await;
+    let made = made.map_err(fail)?;
+    println!("added {}", text(&made, "project_id"));
+    let lead = find(home, text(&made, "coordinator_slug")).await?;
+    choice["change"] = json!("choose");
+    change(home, text(&lead, "id"), choice).await?;
+    send(home, &lead, goal, &[], false, Value::Null).await
+}
+
 /// `sei exec --ephemeral`: the Bot named, the project's own, or the one of the Space.
 pub async fn ask(
     home: &Path,
@@ -346,10 +375,12 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             title,
             harness,
             model,
+            effort,
         } => {
             by_a_person().map_err(fail)?;
             let params = json!({ "slug": slug.trim_start_matches('@'), "specialty": specialty,
-                "projects": projects, "title": title, "harness": harness, "model": model });
+                "projects": projects, "title": title, "harness": harness, "model": model,
+                "effort": effort });
             let bot = call(home, "bot.create", params, Some(new_key())).await;
             show(&bot.map_err(fail)?);
         }
@@ -474,6 +505,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             specialty,
             harness,
             model,
+            effort,
             bind,
             unbind,
             read_diary,
@@ -503,7 +535,8 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 change(home, &bot, params).await?;
             }
             if harness.is_some() {
-                let params = json!({ "change": "choose", "harness": harness, "model": model });
+                let params = json!({ "change": "choose", "harness": harness, "model": model,
+                    "effort": effort });
                 change(home, &bot, params).await?;
             }
             show(&find(home, &bot).await?);

@@ -406,6 +406,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         "checkpoint.create"
         | "checkpoint.rollback"
         | "project.apply"
+        | "project.archive"
         | "project.approve_config"
         | "project.inspect"
         | "project.outbound"
@@ -413,6 +414,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "project.remove"
         | "project.restore"
         | "project.results"
+        | "project.settings"
         | "workspace.approve_hooks"
         | "workspace.archive"
         | "workspace.create"
@@ -2445,6 +2447,8 @@ async fn run_turn(
                 && runtime.env == place.requested
                 && shared.proxy.serves(&runtime.leases, &wanted)
                 && runtime.harness == place.choice.provider
+                && runtime.context["place"]["choice"]["effort"].as_str()
+                    == place.choice.effort.as_deref()
                 && runtime.print == print
                 && session.resume_thread_id.is_some()
                 && runtime.thread == session.resume_thread_id;
@@ -2544,6 +2548,7 @@ async fn run_turn(
             "resume_thread_id": session.resume_thread_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
+            "effort": place.choice.effort,
             "engine": engine, "launch": launch,
             "instructions": place.instructions,
             "delegates": place.bare(), "reads": place.reads.is_some(), "lent": servers,
@@ -2843,6 +2848,7 @@ async fn repair(
         session_id: session.session_id,
         provider: place.choice.provider.clone(),
         model: place.choice.model.clone(),
+        effort: place.choice.effort.clone(),
         switch: false,
         prompt: Some(prompt.to_owned()),
         author: sei_types::schema::ActorKind::System,
@@ -3378,6 +3384,21 @@ async fn handle(
             shared.store.remove_project(&StoreCaller::Host, id).await?;
             Ok(json!({ "project_id": id, "removed": true }))
         }
+        "project.archive" => {
+            let id = project_id(params)?;
+            // What runs ends first. A project that is archived already stays as it is.
+            let all = shared.store.projects().await?;
+            let archived =
+                (all.iter()).any(|(p, state)| p.project_id == id && state.archived_at.is_some());
+            if !archived {
+                let stop = json!({ "project_id": id });
+                // The key of the request is taken by the request itself.
+                let key = ulid::Ulid::generate().to_string();
+                estop::trigger(shared, &stop, Some(key)).await?;
+            }
+            (shared.store.archive_project(&StoreCaller::Host, id)).await?;
+            Ok(json!({ "project_id": id, "archived": true }))
+        }
         "project.restore" => {
             let project = shared
                 .store
@@ -3424,6 +3445,7 @@ async fn handle(
             };
             Ok(json!({ "project_id": id, "outbound": grants }))
         }
+        "project.settings" => settings(shared, params).await,
         "project.results" => {
             let id = project_id(params)?;
             let to = (params["share"].as_bool(), params["read"].as_bool());
@@ -3474,8 +3496,11 @@ async fn handle(
                 all.push((project, more));
             }
             let all = all.into_iter();
-            let shown = all.map(|(p, name)| {
-                json!({ "project_id": p.project_id, "name": name, "path": p.root_path })
+            let shown = all.map(|(p, state)| {
+                let mut shown = json!(state);
+                shown["project_id"] = json!(p.project_id);
+                shown["path"] = json!(p.root_path);
+                shown
             });
             Ok(shown.collect())
         }
@@ -3860,6 +3885,69 @@ pub(crate) fn program_name(harness: &str) -> Option<&'static str> {
     })
 }
 
+/// Show how a project works, after changing what the request names.
+async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
+    let known = [
+        "project_id",
+        "title",
+        "harness",
+        "model",
+        "effort",
+        "any_harness",
+        "goes_on_after_limit",
+        "quiet",
+    ];
+    knows(params, &known)?;
+    let id = project_id(params)?;
+    let before = shared.store.project_settings(id).await?;
+    let mut to = before.clone();
+    let wrong = |what: &str| error(ErrorCode::InvalidParams, what);
+    if let Some(title) = params["title"].as_str() {
+        let (_, redactor) = approved_env(shared, None, &Value::Null).await?;
+        to.title = clean_prompt(title, &redactor);
+    }
+    if params["any_harness"] == true {
+        to.works_on = None;
+    }
+    let (model, effort) = (model(params)?, effort(params)?);
+    match params["harness"].as_str() {
+        Some(harness) => {
+            if program_name(harness).is_none() && !harness.starts_with(harnesses::PLUGIN) {
+                return Err(wrong("work runs on codex, claude, pi or opencode"));
+            }
+            to.works_on = Some(Choice {
+                provider: harness.to_owned(),
+                model,
+                effort,
+            });
+        }
+        None if model.is_some() || effort.is_some() => {
+            return Err(wrong("a model or an effort needs the harness it is for"));
+        }
+        None => {}
+    }
+    for (name, to) in [
+        ("goes_on_after_limit", &mut to.goes_on_after_limit),
+        ("quiet", &mut to.quiet),
+    ] {
+        if !params[name].is_null() {
+            let said = params[name].as_bool();
+            *to = said.ok_or_else(|| wrong("it is either on or off"))?;
+        }
+    }
+    if to != before {
+        let done = shared
+            .store
+            .set_project_settings(&StoreCaller::Host, id, &to);
+        done.await?;
+        shared.alarm.notify_one();
+    }
+    let lead = shared.store.project(id).await?.coordinator_id;
+    let lead = bots::one(shared, &lead.to_string()).await?;
+    Ok(json!({ "project_id": id, "settings": to,
+        "coordinator": { "slug": lead.slug, "choice": lead.choice } }))
+}
+
 /// Accept one turn on a new Session of the project's coordinator.
 async fn accept_exec(
     shared: &Shared,
@@ -3891,10 +3979,7 @@ async fn accept_exec(
         return Err(error(ErrorCode::InvalidParams, "prompt is required"));
     }
     let title: String = stored.chars().take(60).collect();
-    let choice = Choice {
-        provider: params["harness"].as_str().unwrap_or("codex").to_owned(),
-        model: model(params)?,
-    };
+    let choice = picks(shared, project, params).await?;
     let sandboxed = existing.as_ref().is_some_and(sandboxed);
     let (program, instructions) =
         prepare(shared, project, &choice.provider, sandboxed, params).await?;
@@ -3916,6 +4001,7 @@ async fn accept_exec(
                 title,
                 provider: choice.provider.clone(),
                 model: choice.model.clone(),
+                effort: choice.effort.clone(),
                 prompt: stored,
                 verify: gate.as_ref().map(crate::verify::Gate::request),
             },
@@ -4017,6 +4103,7 @@ async fn accept_resume(
                 session_id,
                 provider: place.choice.provider.clone(),
                 model: place.choice.model.clone(),
+                effort: place.choice.effort.clone(),
                 switch,
                 prompt: stored,
                 author: sei_types::schema::ActorKind::User,
@@ -4052,29 +4139,69 @@ async fn accept_resume(
 }
 
 fn model(params: &Value) -> Result<Option<String>, SeiError> {
-    let named = params["model"].as_str().map(str::trim);
+    known_to_harness(params, "model")
+}
+
+/// How much the model is to think. Whether it can is known only once the harness runs.
+fn effort(params: &Value) -> Result<Option<String>, SeiError> {
+    known_to_harness(params, "effort")
+}
+
+fn known_to_harness(params: &Value, what: &str) -> Result<Option<String>, SeiError> {
+    let named = params[what].as_str().map(str::trim);
     match named {
         // It becomes an argument of the harness's own command.
-        Some(model) if model.is_empty() || model.starts_with('-') => Err(error(
+        Some(named) if named.is_empty() || named.starts_with('-') => Err(error(
             ErrorCode::InvalidParams,
-            "model must be a name the harness knows",
+            &format!("{what} must be a name the harness knows"),
         )),
         named => Ok(named.map(str::to_owned)),
     }
 }
 
+/// What a new Session of the project runs on: what the request names, and else what is usual there.
+/// Another harness or model than the usual one gets nothing of what was chosen for that.
+async fn picks(shared: &Shared, project: ProjectId, params: &Value) -> Result<Choice, SeiError> {
+    let usual = shared.store.project_settings(project).await?.works_on;
+    let usual = usual.unwrap_or_else(|| Choice {
+        provider: "codex".into(),
+        model: None,
+        effort: None,
+    });
+    let (model, effort) = (model(params)?, effort(params)?);
+    let named = params["harness"].as_str().map(str::to_owned);
+    Ok(match (named, model) {
+        (None, None) => Choice {
+            effort: effort.or(usual.effort),
+            ..usual
+        },
+        (named, model) => Choice {
+            provider: named.unwrap_or(usual.provider),
+            model,
+            effort,
+        },
+    })
+}
+
 /// What a request wants the Session to run on, if it says so. A model alone is for the harness
-/// the Session is on; a harness alone chooses its own model.
+/// the Session is on, an effort alone for its model too; a harness alone chooses its own model.
 fn asked(
     params: &Value,
     summary: &sei_types::store::SessionSummary,
 ) -> Result<Option<Choice>, SeiError> {
-    let (harness, model) = (params["harness"].as_str(), model(params)?);
+    let (harness, model, effort) = (params["harness"].as_str(), model(params)?, effort(params)?);
     if harness.is_none() && model.is_none() {
-        return Ok(None);
+        return Ok(effort.map(|effort| Choice {
+            effort: Some(effort),
+            ..summary.next.clone()
+        }));
     }
     let provider = harness.unwrap_or(&summary.next.provider).to_owned();
-    Ok(Some(Choice { provider, model }))
+    Ok(Some(Choice {
+        provider,
+        model,
+        effort,
+    }))
 }
 
 /// End the turn that a Session has, and whatever it left running.
@@ -4160,7 +4287,8 @@ async fn switch(shared: &View, params: &Value, key: Option<String>) -> Result<Va
     let invalid = |message| error(ErrorCode::InvalidParams, message);
     let key = key.ok_or_else(|| invalid("agent.switch_provider needs an idempotency key"))?;
     let summary = resolve(&shared.store, params["target"].as_str().unwrap_or_default()).await?;
-    let choice = asked(params, &summary)?.ok_or_else(|| invalid("name a harness or a model"))?;
+    let choice =
+        asked(params, &summary)?.ok_or_else(|| invalid("name a harness, a model or an effort"))?;
     let session = summary.session_id;
     continuation(shared, summary, Some(choice.clone()), params).await?;
     // Asked again, what runs now may be what this started.

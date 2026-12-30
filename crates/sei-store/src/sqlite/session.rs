@@ -166,6 +166,9 @@ fn delegate(
     if let Some(model) = &req.model {
         request["model"] = json!(model);
     }
+    if let Some(effort) = &req.effort {
+        request["effort"] = json!(effort);
+    }
     let digest = canonical_content_sha256(&request)?;
     if let Some(original) = replayed(tx, &caller_key, &req.idempotency_key, METHOD, &digest)? {
         return Ok(original);
@@ -173,6 +176,7 @@ fn delegate(
     let choice = Choice {
         provider: req.provider.clone(),
         model: req.model.clone(),
+        effort: req.effort.clone(),
     };
     let mut delegated = create(tx, req.workspace_id, &req.title, &choice, None, None)?;
     let physical = delegated.physical_session_id;
@@ -219,6 +223,7 @@ pub(super) fn create(
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
+    estop::refuse_in(tx, &project)?;
     let host = hosts::place(tx, Some(&workspace.to_string()), &choice.provider)?;
     let session: AgentId = new_id("agt_");
     let physical: PhysicalSessionId = new_id("psn_");
@@ -281,6 +286,9 @@ fn resume(
     if let Some(model) = &req.model {
         request["model"] = json!(model);
     }
+    if let Some(effort) = &req.effort {
+        request["effort"] = json!(effort);
+    }
     if req.switch {
         request["switch"] = json!(true);
     }
@@ -298,6 +306,7 @@ fn resume(
     let choice = Choice {
         provider: req.provider.clone(),
         model: req.model.clone(),
+        effort: req.effort.clone(),
     };
     super::followup::takes_input(tx, &req.session_id.to_string())?;
     let before = handoff::choice(tx, &req.session_id.to_string())?;
@@ -626,6 +635,7 @@ fn list(db: &rusqlite::Connection, which: &str, value: &str) -> Result<Vec<Sessi
             next: next.unwrap_or_else(|| Choice {
                 provider: provider.clone(),
                 model: None,
+                effort: None,
             }),
             provider,
             project_id: project.and_then(|v| v.parse().ok()),

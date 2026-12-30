@@ -2013,6 +2013,7 @@ mod tests {
             title: "t".into(),
             provider: "codex".into(),
             model: None,
+            effort: None,
             prompt: "fix the build".into(),
             verify: None,
         };

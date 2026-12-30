@@ -298,8 +298,8 @@ async fn part(
         bot.projects.contains(&id) && held
     });
     let projects: String = (projects.iter())
-        .map(|(project, title)| {
-            let one = json!({ "id": project.project_id, "name": checks::plain(title, 200) });
+        .map(|(project, state)| {
+            let one = json!({ "id": project.project_id, "name": checks::plain(&state.name, 200) });
             checks::closed(&one) + "\n"
         })
         .collect();

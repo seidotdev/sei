@@ -64,7 +64,10 @@ def goes_by():
     managed = more.pop("managed", {})
     for key in {**more, **managed}:
         settings[key] = {**more.get(key, {}), **settings.get(key, {}), **managed.get(key, {})}
-    return {"effective": settings}
+    # An effort it does not know makes way for the usual one, without a word.
+    effort = next((a[9:] for a in sys.argv if a.startswith("--effort=")), "medium")
+    known = effort in ("low", "medium", "high")
+    return {"effective": settings, "applied": {"effort": effort if known else "medium"}}
 
 # Sei tries it out. Like the real one it does then what the model says.
 on_trial = fake_trial.HERE in (led()[0] or "")

@@ -87,9 +87,10 @@ fn show(stop: &Value) {
     if stop.is_null() {
         return println!("somebody released the stop meanwhile");
     }
-    let (what, goal) = match stop["goal_id"].as_str() {
-        Some(id) => (format!("Goal {id}"), format!(" goal {id}")),
-        None => ("the Space".into(), String::new()),
+    let (what, goal) = match (stop["goal_id"].as_str(), stop["project_id"].as_str()) {
+        (Some(id), _) => (format!("Goal {id}"), format!(" goal {id}")),
+        (_, Some(id)) => (format!("project {id}"), String::new()),
+        _ => ("the Space".into(), String::new()),
     };
     let at = text(stop, "at");
     println!("{what} is stopped since {at}");
@@ -126,5 +127,30 @@ fn show(stop: &Value) {
             text(&grant, "allows")
         );
     }
-    println!("release it with `sei estop{goal} --release --at {at}`");
+    match stop["project_id"].as_str() {
+        Some(id) => println!("let it go on with `sei project resume {id}`"),
+        None => println!("release it with `sei estop{goal} --release --at {at}`"),
+    }
+}
+
+/// `sei project pause`: the same stop, of one project.
+pub async fn pause(home: &Path, project: &str) -> Result<(), crate::LinkError> {
+    let params = json!({ "project_id": project });
+    show(&call(home, "estop.trigger", params, Some(new_key())).await?["stop"]);
+    Ok(())
+}
+
+pub async fn resume(home: &Path, project: &str) -> Result<(), crate::LinkError> {
+    by_a_person()?;
+    let status = call(home, "estop.status", json!({}), None).await?;
+    let mut stops = status["stops"].as_array().into_iter().flatten();
+    let Some(stop) = stops.find(|stop| stop["project_id"] == project) else {
+        println!("project {project} is not paused");
+        return Ok(());
+    };
+    show(stop);
+    let params = json!({ "project_id": project, "at": stop["at"] });
+    call(home, "estop.release", params, Some(new_key())).await?;
+    println!("it goes on. What was stopped starts again only when you or its Bot runs it");
+    Ok(())
 }

@@ -198,6 +198,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
         choice: Some(Choice {
             provider: "codex".into(),
             model: None,
+            effort: None,
         }),
         fresh_context: None,
         reviewed: false,

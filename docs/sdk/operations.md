@@ -54,7 +54,9 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `project.list` | query | `workspace.read` |  | The projects, each with `project_id`, `name` and `path` |
 | `project.register` | command | `workspace.manage` * | `path` | Add the folder `path` on the machine of the Space. Gives the `project_id` |
 | `project.remove` | command | `workspace.manage` * | `project_id` | Take a project off the list. Its files and history stay |
-| `project.restore` | command | `workspace.manage` * | `project_id` | Put it back |
+| `project.restore` | command | `workspace.manage` * | `project_id` | Put it back. What was archived comes back paused |
+| `project.archive` | command | `workspace.manage` * | `project_id` | Stop its work and put it away. Its schedules rest, and the permissions given for it end |
+| `project.settings` | command | `workspace.manage` * | `project_id`, `title?`, `harness?`, `model?`, `effort?`, `any_harness?`, `goes_on_after_limit?`, `quiet?` | What new work of the project runs on, whether it goes on by itself after a usage limit, and whether you hear of ordinary progress. Without anything to change it only tells |
 | `project.inspect` | query | `workspace.manage` * | `project_id` | The project's own configuration, its `config_sha256` and whether you approved it |
 | `project.approve_config` | command | `workspace.manage` * | `project_id`, `config_sha256` | Approve exactly that configuration |
 | `project.harness_env` | command | `system.control` * | `project_id`, `allow?` | The names of the variables that coding CLIs may receive. `allow` replaces the list |
@@ -67,7 +69,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
 | `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `context_reset_seq` is where its conversation last started over, 0 if never. `choice` is what it runs on, `dispatch` where it may start Tasks by itself, `plugin_retry` where it may have paused work of plugins tried again, `delegation` where its Sessions may have others look into something |
-| `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `projects?` | Make a specialist. `projects` are IDs |
+| `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `effort?`, `projects?` | Make a specialist. `projects` are IDs |
 | `bot.change` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
 | `bot.reset_context` | command | `automation.manage` * | `bot`, `reason`, `previous_seq` | Start its conversation over. `previous_seq` is the `context_reset_seq` you saw. `CONFLICT` while a turn is open or if it was started over meanwhile |
 | `bot.files` | query | `automation.manage` * | `bot?`, `path?`, `version?`, `history?`, `saved?`, `folder?` | The files of a Bot, or without one those that Bots share, and what of them goes before each turn. With `path` what one says, now or in an earlier `version`, or its `history`, or with `saved` what the folder has. With `folder` only where that folder is, and what of it was not taken over |
@@ -78,7 +80,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 
 | `bot.change` with `change` | More arguments | What it does |
 |---|---|---|
-| `choose` | `harness`, `model?` | Run it on this coding CLI |
+| `choose` | `harness`, `model?`, `effort?` | Run it on this coding CLI |
 | `projects` | `bind?`, `unbind?` | The projects that it works for |
 | `allow_dispatch` | `project_id`, `max_open`, `days`, `on?` | Let it start Tasks there by itself, at most so many at a time and for so long. `on` is a list such as `["codex", "claude:opus"]`; without it, this holds for what the Bot runs on now |
 | `allow_plugin_retry` | `project_id`, `days` | Let it have each paused work of a plugin there tried again once, for so long |
@@ -119,9 +121,9 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.copy` | command | `automation.manage` * | `work_item_id`, `title?`, `draft?` | New work with the same text |
 | `session.continue` | command | `automation.manage` * | `target`, `content`, `title?`, `goal_id?`, `done_when?`, `verify?`, `repair_attempts?`, `new_session?`, `dry_run?` | Make a Task that goes on from one that is done. `target` is that Task or its Session. `goes_on` in the answer has the `session_id` it goes on in, or says `because` of what it gets a new one. With `dry_run` nothing is made. Start it with `work_item.run_again`, with `on` set to `goes_on.from` if `goes_on.undelivered` is true |
 | `work_item.resume` | command | `automation.manage` * | `work_item_id` | Let something go on that Sei held back by itself: a check that became [quieter](../guide/triggers.md#how-a-check-does-over-time), a suggestion that was set aside, or a schedule that stopped |
-| `work_item.run_again` | command | `automation.manage` * | `work_item_id`, `harness?`, `model?`, `workspace_id?`, `on?`, `sandbox?`, `pass_env?`, `fresh_context?`, `reviewed?`, `background?` | Start it, for the first time or again. One that was done is open again. `on` names another Task whose files it goes on with. `fresh_context` says why the conversation starts anew |
+| `work_item.run_again` | command | `automation.manage` * | `work_item_id`, `harness?`, `model?`, `effort?`, `workspace_id?`, `on?`, `sandbox?`, `pass_env?`, `fresh_context?`, `reviewed?`, `background?` | Start it, for the first time or again. One that was done is open again. `on` names another Task whose files it goes on with. `fresh_context` says why the conversation starts anew |
 | `run.retry` | command | `automation.manage` * | `run_id`, `pass_env?`, `background?` | Try a run that failed once more, exactly as it was |
-| `work_item.schedule` | command | `automation.manage` * | `work_item_id`, and one of `cron`, `every`, `at`, `on` or `off` | Run it by itself. `zone?` goes with `cron` and `at`; `events` and `matches` go with `on`, a channel. `harness?`, `model?`, `workspace_id?` and `pass_env?` are for its runs |
+| `work_item.schedule` | command | `automation.manage` * | `work_item_id`, and one of `cron`, `every`, `at`, `on` or `off` | Run it by itself. `zone?` goes with `cron` and `at`; `events` and `matches` go with `on`, a channel. `harness?`, `model?`, `effort?`, `workspace_id?` and `pass_env?` are for its runs |
 | `work_item.approve` | command | `automation.manage` * | `work_item_id`, `version?` | Approve a draft or a suggestion, which then starts. `version` is the start of the card's `version`; what somebody outside can still add to needs it |
 | `work_item.allow` | command | `automation.manage` * | `work_item_id`, `days?` | Let a check suggest work by itself for so many days |
 | `work_item.complete` | command | `automation.manage` * | `work_item_id` | Accept what it delivered |
@@ -169,8 +171,8 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `session.list` | query | `workspace.read` | `copied?` | The Sessions, newest first. `copied` also lists those of an opened copy |
 | `agent.get` | query | `workspace.read` | `target` | One Session, with its `turn`, its `context` and its `inputs` |
 | `session.recent` | query | `automation.manage` * | `cwd` | The last Session in a folder. Only for a program on the machine of the Space |
-| `session.exec` | command | `automation.manage` * | `project_id` or `workspace_id`, `prompt`, `harness?`, `model?`, `attach?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Start a Session |
-| `session.resume` | command | `automation.manage` * | `target`, `prompt`, `harness?`, `model?`, `attach?`, `rebuild?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Go on with a Session that is not at work. `rebuild` starts the conversation of the CLI anew from the history |
+| `session.exec` | command | `automation.manage` * | `project_id` or `workspace_id`, `prompt`, `harness?`, `model?`, `effort?`, `attach?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Start a Session |
+| `session.resume` | command | `automation.manage` * | `target`, `prompt`, `harness?`, `model?`, `effort?`, `attach?`, `rebuild?`, `verify?`, `repair_attempts?`, `pass_env?`, `background?` | Go on with a Session that is not at work. `rebuild` starts the conversation of the CLI anew from the history |
 | `agent.send` | command | `workspace.write` * | `target`, `content`, `about?`, `attach?`, `shown?`, `urgency?`, `turn?`, `pass_env?` | Put a message in the queue. `about` goes with a message to a specialist: `{"project": …}`, `{"goal": …}` or `"nothing"`. `shown` goes with a message to a Bot: the list that the user was looking at, in its order, each entry with its `id` and the `version` that they saw, so that "the second one" means that list. `urgency` is `queued`, or `steer` for guidance to the `turn` under way. `attach` lists `{"upload": …}`, or `{"event": …, "n": …}` for a file that went with an earlier message |
 | `agent.queue_list` | query | `workspace.read` | `target`, `queue_item_id?`, `wait?` | What waits, and what became of a message. With `wait`, the answer comes when that message is over |
 | `agent.queue_move` | command | `workspace.write` * | `queue_item_id`, `first` or `before` | Move a message to the front, or before another one |
@@ -179,7 +181,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `agent.steer` | command | `workspace.write` * | `queue_item_id`, `turn?` | Make a waiting message guidance for the turn under way |
 | `session.stop` | command | `workspace.write` | `session_id`, `expected_turn_id?` | Stop the turn and what it left in the background. Takes a full ID. With `expected_turn_id`, a turn that is over is refused with `CONFLICT` and `current_turn_id` in the details, and nothing is stopped or paused. A stop button sends the turn it was shown for. An older Space ignores `expected_turn_id` and stops whatever runs, so send it only when `server_capabilities` in the answer to `session.hello` lists `session.stop.expected_turn_id` |
 | `agent.ask` | observe | `workspace.write` * | `target`, `mode`, `question`, `about?`, `earlier?`, `harness?`, `model?` | Ask in private. `about` is as in `agent.send`. `mode` is `ephemeral` for a Bot, or `btw` beside any Session. Nothing is kept. `earlier` lists pairs of a question and its answer |
-| `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?`, `now?` | Go on with another coding CLI from the next turn on. With `now`, stop the turn that runs, and have its Task go on at once. For a Bot, use `bot.change` with `choose` |
+| `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?`, `effort?`, `now?` | Go on with another coding CLI from the next turn on. With `now`, stop the turn that runs, and have its Task go on at once. For a Bot, use `bot.change` with `choose` |
 | `agent.fork` | command | `workspace.write` | `target`, `at_seq`, `code?` | A new Session with the history up to there, and with the files as they were if `code` |
 | `agent.rewind` | command | `workspace.write` | `target`, `at_seq?`, `preview?`, `mode?`, `undo?`, `path_version?`, `last_seq?` | Take a conversation back. `mode` is `chat`, `code` or `both`. Ask with `preview` first, and send its `path_version` and `last_seq` with the real one |
 | `agent.takeover` | command | `workspace.write` | `target` | Take a Task away from its Bot |
@@ -206,9 +208,9 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `feed.guesses` | query | `automation.manage` * |  | How often an optional guess would have been right |
 | `attention.get` | query | `workspace.read` * |  | Whether you are away, and what happened meanwhile |
 | `attention.set_mode` | command | `access.manage` * | `mode`, `budget_microusd?`, `max_workers?` | `active`, or `afk` with what may be used while you are away |
-| `estop.trigger` | command | `workspace.write` * | `goal_id?`, `wait?` | Stop everything, or one Goal. With `"wait": false` it answers as soon as the stop is in force |
+| `estop.trigger` | command | `workspace.write` * | `goal_id?`, `project_id?`, `wait?` | Stop everything, one Goal, or pause one project. With `"wait": false` it answers as soon as the stop is in force |
 | `estop.status` | query | `workspace.read` * |  | The stops in force, and [the state of each turn](quickstart.md#terminals-and-files) |
-| `estop.release` | command | `access.manage` * | `at`, `goal_id?`, `restore?` | End the stop that you looked at, which `at` names. `restore` lists the permissions that come back |
+| `estop.release` | command | `access.manage` * | `at`, `goal_id?`, `project_id?`, `restore?` | End the stop that you looked at, which `at` names. `restore` lists the permissions that come back |
 
 ### Answer a card
 

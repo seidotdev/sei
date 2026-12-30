@@ -161,6 +161,7 @@ pub(super) fn require_current_task(
         let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items w JOIN runs r ON r.task_id=w.id
             JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no
             WHERE NOT EXISTS (SELECT 1 FROM work_items goal WHERE goal.id=w.goal_id AND goal.estop_at IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM projects z WHERE z.id=w.project_id AND z.paused_at IS NOT NULL)
               AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.work_item_id=w.goal_id AND g.status='pending' AND g.payload_json->>'$.duty_id' IS NULL)
               AND w.held_by_member_id IS NULL AND w.blocked_by IS NULL AND w.plan_status='ready'
               AND w.id=?1 AND w.active_agent_id=?2 AND w.bound_agent_id=?2 AND w.lifecycle='open' AND r.agent_id=?2

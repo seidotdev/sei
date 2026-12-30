@@ -304,6 +304,7 @@ async fn choice(
         return Ok(Choice {
             provider: bots::contained(harness)?.into(),
             model: model(params)?,
+            effort: None,
         });
     }
     if let Some(bot) = bot {

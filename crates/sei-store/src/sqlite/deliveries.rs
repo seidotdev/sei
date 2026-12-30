@@ -94,11 +94,13 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
     if let Some(why) = refused {
         return Err(StoreError::CannotRun(why));
     }
-    let goal: Option<String> =
-        db.query_row("SELECT goal_id FROM work_items WHERE id=?", [&id], |r| {
-            r.get(0)
-        })?;
+    let (goal, project): (Option<String>, String) = db.query_row(
+        "SELECT goal_id,project_id FROM work_items WHERE id=?",
+        [&id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     estop::refuse_new(db, goal.as_deref())?;
+    estop::refuse_in(db, &project)?;
     type Last = (
         String,
         String,

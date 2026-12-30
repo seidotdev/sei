@@ -407,6 +407,9 @@ pub(super) fn may_retry(
     if estop::refuse_new(db, None).is_err() {
         return Ok(Err("the user stopped everything"));
     }
+    if estop::refuse_in(db, project).is_err() {
+        return Ok(Err("the user paused this project"));
+    }
     let model = choice(db, bot)?.map(|choice| runs_on(&choice));
     let grant = db
         .prepare_cached(&format!(
@@ -818,6 +821,7 @@ fn direct(
              -- Several at once cost more than what somebody allowed for one.
              AND w.plan_artifact_json IS NULL
              AND NOT EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
+             AND NOT EXISTS(SELECT 1 FROM projects z WHERE z.id=w.project_id AND z.paused_at IS NOT NULL)
              AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
              AND NOT EXISTS(SELECT 1 FROM work_item_edges e WHERE e.task_id=w.id)
              -- Somebody said no to the same before.

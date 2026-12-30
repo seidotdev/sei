@@ -102,6 +102,7 @@ pub(super) fn choice(db: &rusqlite::Connection, agent: &str) -> Result<Choice> {
         Ok(Choice {
             provider: provider.ok_or(StoreError::Conflict)?,
             model: None,
+            effort: None,
         })
     })
 }

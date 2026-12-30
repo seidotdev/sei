@@ -47,6 +47,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         returning_to: None,
         rollover: None,
         model: None,
+        effort: None,
         env: clean_env(host, &given, "run-1"),
         policy,
         limits: TurnLimits::default(),

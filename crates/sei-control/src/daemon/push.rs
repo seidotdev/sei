@@ -444,6 +444,7 @@ async fn tell(
     let told = one.told.clone().unwrap_or_default();
     let mut pace = (phone.pace.take()).unwrap_or_else(|| Pace::from(&told));
     let (cards, mode, stopped) = seen(&view).await?;
+    pace.quiet = view.store.quiet_projects().await?;
     let due = pace.due(tokio::time::Instant::now(), mode, false, stopped, &cards);
     let mut result = Ok(());
     for (nth, notice) in due.iter().enumerate() {

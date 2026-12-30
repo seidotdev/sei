@@ -483,7 +483,7 @@ pub(super) async fn accept_retry(
             names => names,
         };
         let asked = json!({ "harness": choice["provider"], "model": choice["model"],
-            "pass_env": names, "background": params["background"],
+            "effort": choice["effort"], "pass_env": names, "background": params["background"],
             "interactive": params["interactive"] });
         return accept(shared, &asked, key, task, Some(run.run_id), None, false).await;
     }
@@ -565,10 +565,7 @@ async fn accept(
         None if task.way == Some(Way::Reads) => {
             let choice = match (&task.worker, params["harness"].as_str()) {
                 (Some(named), None) => named.choice.clone(),
-                (_, harness) => Choice {
-                    provider: harness.unwrap_or("codex").to_owned(),
-                    model: model(params)?,
-                },
+                _ => picks(shared, project, params).await?,
             };
             crate::ways::reader(&choice.provider)?;
             let commit = begins(shared, project, task_id).await?;
@@ -577,14 +574,10 @@ async fn accept(
             (ready, Some(choice))
         }
         None => {
-            let choice = Choice {
-                provider: params["harness"].as_str().unwrap_or("codex").to_owned(),
-                model: model(params)?,
-            };
             // Nobody else does it in the place of who was named.
             let choice = match &task.worker {
                 Some(named) if params["harness"].is_null() => named.choice.clone(),
-                _ => choice,
+                _ => picks(shared, project, params).await?,
             };
             let choice = seat.as_ref().map_or(choice, |seat| seat.choice.clone());
             let begins = match task.way {
@@ -672,11 +665,16 @@ async fn accept(
         ),
     };
     let reviewed = params["reviewed"] == true;
+    let mut asked = json!({ "harness": params["harness"], "model": params["model"],
+        "workspace_id": params["workspace_id"], "on": params["on"], "pass_env": place.requested, "run_id": retry,
+        "fresh_context": fresh_context, "reviewed": reviewed });
+    // Added only when asked for, so older receipts keep their digest.
+    if !params["effort"].is_null() {
+        asked["effort"] = params["effort"].clone();
+    }
     let request = RunRequest {
         idempotency_key: key,
-        request: json!({ "harness": params["harness"], "model": params["model"],
-            "workspace_id": params["workspace_id"], "on": params["on"], "pass_env": place.requested, "run_id": retry,
-            "fresh_context": fresh_context, "reviewed": reviewed }),
+        request: asked,
         task_id,
         revision: task.revision,
         workspace_id: workspace,
@@ -1206,7 +1204,8 @@ pub(super) async fn schedule(
         None => None,
         Some(when) => {
             let run = json!({ "workspace_id": params["workspace_id"], "harness": params["harness"],
-                "model": params["model"], "pass_env": params["pass_env"], "background": true });
+                "model": params["model"], "effort": params["effort"], "pass_env": params["pass_env"],
+                "background": true });
             let project = task
                 .project_id
                 .ok_or_else(|| invalid("a Goal does not run itself"))?;

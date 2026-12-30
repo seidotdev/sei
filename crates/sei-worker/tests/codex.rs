@@ -54,6 +54,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
         returning_to: None,
         rollover: None,
         model: None,
+        effort: None,
         program: fake(),
         cwd: dir.to_path_buf(),
         prompt: "create hello.txt".into(),
@@ -738,5 +739,34 @@ async fn a_prompt_the_host_refuses_is_not_sent_and_the_host_learns_who_pays() {
             _ => None,
         });
         assert_eq!(paid, Some(plan), "{provider}");
+    }
+}
+
+/// Codex itself takes any word and says it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effort_that_the_model_does_not_take_is_sent_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |model: Option<&str>, effort: &str, thread: Option<&str>| {
+        let _ = std::fs::remove_file(log(dir.path()) + ".sent");
+        let (mut spec, outs) = logged(dir.path(), "edit");
+        spec.model = model.map(Into::into);
+        spec.effort = Some(effort.into());
+        spec.resume_thread_id = thread.map(Into::into);
+        async move { (run_turn(&mut None, spec, pending()).await, outs) }
+    };
+    for thread in [None, Some("t1")] {
+        let outcome = ask(None, "high", thread).await.0.unwrap();
+        assert_eq!(outcome.end, TurnEnd::Completed);
+        assert!(sent(dir.path()).contains(&"effort:high".into()));
+        for (model, effort, why) in [
+            (None, "xhigh", "`gpt-fake` takes only low, high"),
+            (Some("gpt-old"), "high", "`gpt-old` takes only low"),
+            (Some("gpt-odd"), "low", "does not say what `gpt-odd` takes"),
+        ] {
+            let said = format!("{:?}", ask(model, effort, thread).await.0);
+            assert!(said.contains(why), "{said}");
+            let sent = sent(dir.path());
+            assert!(!sent.iter().any(|s| s.starts_with("prompt:")), "{sent:?}");
+        }
     }
 }

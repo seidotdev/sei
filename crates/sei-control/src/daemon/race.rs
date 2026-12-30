@@ -48,6 +48,7 @@ pub(crate) fn harness(named: &str) -> Result<Choice, SeiError> {
     Ok(Choice {
         provider: provider.into(),
         model: model(&json!({ "model": name }))?,
+        effort: None,
     })
 }
 
@@ -156,7 +157,7 @@ pub(super) async fn begin(
     drop(redactor);
     for (task, choice) in tasks.iter().zip(&start.candidates) {
         let asked = json!({ "work_item_id": task, "harness": choice.provider, "model": choice.model,
-            "pass_env": params["pass_env"], "background": true });
+            "effort": choice.effort, "pass_env": params["pass_env"], "background": true });
         match tasks::accept_run(shared, &asked, Some(format!("{key}/{task}")), false).await {
             Ok((_, launch)) => bots::go(shared, launch),
             Err(e) => shared.store.not_started(*task, &e.message).await?,

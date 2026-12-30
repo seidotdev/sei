@@ -142,6 +142,7 @@ pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static st
                 "g.estop_at IS NOT NULL OR w.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
                 "an emergency stop is in force",
             ),
+            estop::PAUSED,
             (bots::PAUSED.0, bots::PAUSED.1),
             (bots::UNBOUND.0, bots::UNBOUND.1),
             (bots::ROLELESS.0, bots::ROLELESS.1),

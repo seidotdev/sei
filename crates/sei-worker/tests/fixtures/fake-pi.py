@@ -287,7 +287,10 @@ for line in sys.stdin:
     elif kind == "get_state":
         if broken() == "bad-json":
             print("pi: warning, not a record", flush=True)
-        respond(command, {"sessionId": session, "isStreaming": False, "model": {"contextWindow": 128000}})
+        # The nearest one that the model has.
+        thinks = option("--thinking") if "--thinking" in sys.argv else "medium"
+        thinks = {"xhigh": "high"}.get(thinks, thinks)
+        respond(command, {"sessionId": session, "isStreaming": False, "thinkingLevel": thinks, "model": {"contextWindow": 128000}})
     elif kind == "get_entries":
         entries, last = [], None
         for turn in kept()["turns"]:

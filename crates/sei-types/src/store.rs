@@ -717,6 +717,16 @@ pub struct RegisteredProject {
 }
 
 /// Space initialization and project registration.
+/// A project as a list shows it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ProjectState {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+}
+
 pub trait ProjectStore {
     /// Create `@sei` and the local host on first use. Later calls return the same records.
     async fn init_space(&self) -> StoreResult<SpaceInit>;
@@ -734,15 +744,34 @@ pub trait ProjectStore {
         caller: &StoreCaller,
         id: crate::id::ProjectId,
     ) -> StoreResult<()>;
-    /// Undo a removal under the original project and coordinator IDs.
+    /// What a person decided about how this project works.
+    async fn project_settings(&self, id: crate::id::ProjectId) -> StoreResult<ProjectSettings>;
+    /// Put these in their place, all at once.
+    async fn set_project_settings(
+        &self,
+        caller: &StoreCaller,
+        id: crate::id::ProjectId,
+        to: &ProjectSettings,
+    ) -> StoreResult<()>;
+    /// The projects of which a person does not want to be told what is merely done.
+    async fn quiet_projects(&self) -> StoreResult<Vec<String>>;
+    /// Archive a project that is paused, with its coordinator. What was allowed for it is
+    /// withdrawn, and does not come back with it.
+    async fn archive_project(
+        &self,
+        caller: &StoreCaller,
+        id: crate::id::ProjectId,
+    ) -> StoreResult<()>;
+    /// Undo a removal or an archiving under the original project and coordinator IDs. A project
+    /// that was paused stays so.
     async fn restore_project(
         &self,
         caller: &StoreCaller,
         id: crate::id::ProjectId,
     ) -> StoreResult<RegisteredProject>;
     async fn project(&self, id: crate::id::ProjectId) -> StoreResult<RegisteredProject>;
-    /// Every project there is, each with its title.
-    async fn projects(&self) -> StoreResult<Vec<(RegisteredProject, String)>>;
+    /// Every project there is.
+    async fn projects(&self) -> StoreResult<Vec<(RegisteredProject, ProjectState)>>;
     /// Names of the launching-environment variables an Owner lets this project's harnesses
     /// see. Stored in the Space, never read from the repository.
     async fn harness_env(&self, id: crate::id::ProjectId) -> StoreResult<Vec<String>>;
@@ -820,6 +849,25 @@ pub struct Choice {
     /// `None` leaves it to the harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How much the model is to think, in the harness's own word for it. `None` leaves it to the
+    /// harness. One that it does not take stops the turn before anything is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// What a person decided about how a project works. It counts for what begins after that: what was
+/// chosen for one piece of work, and what runs, stay as they are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    pub title: String,
+    /// What new Sessions run on where nobody named something else. What the coordinator itself runs
+    /// on is chosen for the Bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub works_on: Option<Choice>,
+    /// Whether runs that a usage limit stopped go on by themselves once it is over.
+    pub goes_on_after_limit: bool,
+    /// Whether what is merely done is not worth a notice. What waits for an answer always is.
+    pub quiet: bool,
 }
 
 /// A turn delegated to a fresh Session under the project's coordinator.
@@ -832,6 +880,8 @@ pub struct SessionDelegation {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The user's whole input, already redacted. Committed once as the turn's `message.user`.
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -850,6 +900,8 @@ pub struct SessionResumption {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Redacted. `None` resumes without sending anything.
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2573,6 +2625,9 @@ pub struct Most {
 
 /// The `tool` of an [`Asked`] that is a question to the user, answered in words.
 pub const QUESTION: &str = "question";
+/// What takes the place of the tool in [`Asked`] when a person is asked whether to go on after a
+/// usage limit.
+pub const AFTER_LIMIT: &str = "after_limit";
 
 /// One request of a harness that nobody could answer while its turn ran.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -5546,12 +5601,13 @@ pub struct Proposal {
     pub how: How,
 }
 
-/// How far an emergency stop reaches.
+/// How far an emergency stop reaches. A project that is paused is stopped in the same way.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case", tag = "scope", content = "goal_id")]
+#[serde(rename_all = "snake_case", tag = "scope")]
 pub enum StopScope {
     Space,
-    Goal(crate::id::WorkItemId),
+    Goal { goal_id: crate::id::WorkItemId },
+    Project { project_id: crate::id::ProjectId },
 }
 
 /// A turn that was at work when an emergency stop was set.

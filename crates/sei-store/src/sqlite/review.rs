@@ -308,6 +308,7 @@ fn subject(db: &Connection, id: &str) -> Result<ReviewSubject> {
             Ok(Choice {
                 provider: r.get(0)?,
                 model: r.get(1)?,
+                effort: None,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;

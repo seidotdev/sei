@@ -27,6 +27,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
             returning_to: None,
             rollover: None,
             model: None,
+            effort: None,
             env: Vec::new(),
             policy: Default::default(),
             limits: TurnLimits::default(),

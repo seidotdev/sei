@@ -61,6 +61,7 @@ pub async fn answer(
                 harness @ ("codex" | "claude") => Some(Choice {
                     provider: harness.into(),
                     model: Some(text("model").to_owned()).filter(|model| !model.is_empty()),
+                    effort: None,
                 }),
                 _ => return Err(invalid("a Bot runs on codex or claude")),
             };

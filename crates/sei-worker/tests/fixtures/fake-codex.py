@@ -468,6 +468,12 @@ for line in sys.stdin:
         send({"id": ident, "result": {"status": "ready" if said.startswith("{") else said}})
     elif method == "config/read":
         send({"id": ident, "result": {"config": {"developer_instructions": os.environ.get("FAKE_OWN")}, "origins": {}}})
+    elif method == "model/list":
+        page = message["params"]["cursor"]
+        efforts = {"gpt-fake": ["low", "high"], "gpt-old": ["low"]}
+        name = "gpt-old" if page is None else "gpt-fake"
+        send({"id": ident, "result": {"nextCursor": "2" if page is None else None, "data": [{"model": name,
+              "supportedReasoningEfforts": [{"reasoningEffort": e} for e in efforts[name]]}]}})
     elif method == "account/read":
         account = {"type": "chatgpt", "email": state("account") or "one@example.test", "planType": "plus"}
         send({"id": ident, "result": {"account": account, "requiresOpenaiAuth": True}})
@@ -517,6 +523,8 @@ for line in sys.stdin:
         if message["params"].get("model"):
             os.environ["FAKE_MODEL"] = message["params"]["model"]
             sent("model:" + message["params"]["model"])
+        if (given.get("config") or {}).get("model_reasoning_effort"):
+            sent("effort:" + given["config"]["model_reasoning_effort"])
         if message["params"].get("developerInstructions"):
             sent("instructions:" + message["params"]["developerInstructions"])
         send({"id": ident, "result": dict(about, **held(message["params"]), thread={"id": thread}, model=message["params"].get("model") or "gpt-fake")})
@@ -530,6 +538,8 @@ for line in sys.stdin:
             send({"id": ident, "error": {"code": -32600, "message": "no rollout found for thread"}})
         else:
             sent("resume:" + thread)
+            if (message["params"].get("config") or {}).get("model_reasoning_effort"):
+                sent("effort:" + message["params"]["config"]["model_reasoning_effort"])
             resumed = True
             # Rolled back or replaced: the same ID, without the turn Sei knows.
             changed = os.environ.get("FAKE_TURNS_LOG", "") and os.path.exists(os.environ["FAKE_TURNS_LOG"] + ".changed")

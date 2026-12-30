@@ -703,6 +703,7 @@ fn go_on(tx: &Transaction<'_>, flow: &Flow, again: &Again) -> Result<()> {
         let choice = Choice {
             provider: harness.clone(),
             model: None,
+            effort: None,
         };
         if super::handoff::choice(tx, session)?.provider != *harness {
             session::moved(tx, session, &choice)?;

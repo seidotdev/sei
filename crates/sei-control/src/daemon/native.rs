@@ -180,6 +180,7 @@ pub(super) async fn import(
         choice: Choice {
             provider: from.name().to_owned(),
             model: None,
+            effort: None,
         },
         source: json!({ "harness": from.name(), "session": read.session, "loss": read.loss }),
         native_id: read.session,

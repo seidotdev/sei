@@ -12,7 +12,8 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, GateStatus, GrantTarget, Permission},
     store::{
-        Asked, ContextReset, GateAnswer, GateAnswered, GateView, QUESTION, StoreCaller, StoreResult,
+        AFTER_LIMIT, Asked, ContextReset, GateAnswer, GateAnswered, GateView, QUESTION,
+        StoreCaller, StoreResult,
     },
 };
 use serde_json::{Value, json};
@@ -31,9 +32,14 @@ pub(super) fn open(
 ) -> Result<GateId> {
     let id: GateId = new_id("gat_");
     let payload = json!({ "run_id": run, "turn": turn, "requests": asked });
-    let (kind, title, yes) = match asked.first().is_some_and(|a| a.tool == QUESTION) {
-        true => ("question", "A run asks you something", "Answer"),
-        false => (
+    let (kind, title, yes) = match asked.first().map(|a| a.tool.as_str()) {
+        Some(QUESTION) => ("question", "A run asks you something", "Answer"),
+        Some(AFTER_LIMIT) => (
+            "approval",
+            "The usage limit is over. Is this run to go on?",
+            "Go on",
+        ),
+        _ => (
             "approval",
             "A run wants to do what nobody could approve",
             "Approve once",

@@ -1,4 +1,4 @@
-//! The emergency stop: one mark, on the Space or on a Goal, that every start asks for in its own
+//! The emergency stop: one mark, on the Space, a project or a Goal, that every start asks for in its own
 //! transaction. What it found at work is read from the history, so a restart knows as much.
 use super::{
     Result, StoreError, StorePool, effects,
@@ -7,7 +7,7 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, WorkItemId},
+    id::{AgentId, ProjectId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
         StopScope, StopStore, StopView, StoppedTurn, StoreCaller, StoreResult, SuspendedGrant,
@@ -23,17 +23,42 @@ pub(super) const SPACE: &str = "EXISTS(SELECT 1 FROM space_state WHERE estop_at 
 /// The agent `a` works on a Task whose Goal is stopped.
 const OF_GOAL: &str = "EXISTS(SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
     WHERE a.id IN (w.active_agent_id,w.bound_agent_id) AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL))";
+/// The project of the Task or Goal `w` is paused.
+pub(super) const PAUSED: (&str, &str) = (
+    "EXISTS(SELECT 1 FROM projects z WHERE z.id=w.project_id AND z.paused_at IS NOT NULL)",
+    "the project is paused; `sei project resume` lets it go on",
+);
+/// The same for the agent `a`.
+const PAUSED_OF: &str =
+    "EXISTS(SELECT 1 FROM projects z WHERE z.id=a.project_id AND z.paused_at IS NOT NULL)";
 
 /// Refused if a stop keeps this agent from taking a turn. The coordinators may still answer when
 /// the Space is stopped: they only look things up, and a person needs somebody to ask.
 pub(super) fn refuse(db: &Connection, agent: &str) -> Result<()> {
     let stopped = db
         .prepare_cached(&format!(
-            "SELECT {SPACE} AND coalesce(a.bot_role,'specialist')='specialist' OR {OF_GOAL} FROM agents a WHERE a.id=?"
+            "SELECT {SPACE} AND coalesce(a.bot_role,'specialist')='specialist' OR {OF_GOAL},
+               a.kind='session' AND {PAUSED_OF} FROM agents a WHERE a.id=?"
         ))?
-        .query_row([agent], |r| r.get(0))
+        .query_row([agent], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    allow(stopped.unwrap_or(false))
+    let (stopped, paused) = stopped.unwrap_or_default();
+    allow(stopped)?;
+    if paused {
+        return Err(StoreError::CannotRun(PAUSED.1));
+    }
+    Ok(())
+}
+
+/// Refused while the project is paused.
+pub(super) fn refuse_in(db: &Connection, project: &str) -> Result<()> {
+    let paused = db
+        .prepare_cached("SELECT 1 FROM projects WHERE id=? AND paused_at IS NOT NULL")?
+        .exists([project])?;
+    match paused {
+        true => Err(StoreError::CannotRun(PAUSED.1)),
+        false => Ok(()),
+    }
 }
 
 /// The same for a Session that is only about to be made.
@@ -51,7 +76,7 @@ pub(super) fn refuse_new(db: &Connection, goal: Option<&str>) -> Result<()> {
 pub(super) const OF_WORK: &str = "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL";
 
 pub(super) fn of_work(db: &Connection, id: &str) -> Result<bool> {
-    Ok(super::runs::against(db, id, &[(OF_WORK, WHY)])?.is_some())
+    Ok(super::runs::against(db, id, &[(OF_WORK, WHY), PAUSED])?.is_some())
 }
 
 fn allow(stopped: bool) -> Result<()> {
@@ -66,9 +91,10 @@ pub(super) fn holds(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row(
         &format!(
             "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
-               WHERE w.id=e.work_item_id AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL))
-               OR EXISTS(SELECT 1 FROM agents a WHERE a.id=e.agent_id AND {OF_GOAL})
-             FROM effect_receipts e WHERE e.operation_id=?"
+               WHERE w.id=e.work_item_id AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR {}))
+               OR EXISTS(SELECT 1 FROM agents a WHERE a.id=e.agent_id AND ({OF_GOAL} OR {PAUSED_OF}))
+             FROM effect_receipts e WHERE e.operation_id=?",
+            PAUSED.0
         ),
         [id],
         |r| r.get(0),
@@ -78,23 +104,37 @@ pub(super) fn holds(db: &Connection, id: &str) -> Result<bool> {
 fn marked(db: &Connection, scope: StopScope) -> Result<Option<String>> {
     Ok(match scope {
         StopScope::Space => db.query_row("SELECT estop_at FROM space_state", [], |r| r.get(0))?,
-        StopScope::Goal(id) => db
+        StopScope::Goal { goal_id } => db
             .query_row(
                 "SELECT estop_at FROM work_items WHERE id=? AND kind='goal'",
-                [id.to_string()],
+                [goal_id.to_string()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or(StoreError::CannotRun("there is no such Goal"))?,
+        StopScope::Project { project_id } => db
+            .query_row(
+                "SELECT paused_at FROM projects WHERE id=? AND archived_at IS NULL AND deleted_at IS NULL",
+                [project_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::CannotRun(
+                "there is no such project, or it is archived; `sei project restore` brings it back",
+            ))?,
     })
 }
 
 fn mark(tx: &Transaction<'_>, scope: StopScope, to: &str) -> Result<()> {
     match scope {
         StopScope::Space => tx.execute(&format!("UPDATE space_state SET estop_at={to}"), [])?,
-        StopScope::Goal(id) => tx.execute(
+        StopScope::Goal { goal_id } => tx.execute(
             &format!("UPDATE work_items SET estop_at={to},updated_at={NOW} WHERE id=?"),
-            [id.to_string()],
+            [goal_id.to_string()],
+        )?,
+        StopScope::Project { project_id } => tx.execute(
+            &format!("UPDATE projects SET paused_at={to},updated_at={NOW} WHERE id=?"),
+            [project_id.to_string()],
         )?,
     };
     Ok(())
@@ -114,7 +154,11 @@ fn stop(tx: &Transaction<'_>, by: &StoreCaller, key: &str, scope: StopScope) -> 
         return view(tx, scope, at);
     }
     // One that is in force already keeps its time.
-    mark(tx, scope, &format!("coalesce(estop_at,{NOW})"))?;
+    let now = match scope {
+        StopScope::Project { .. } => "paused_at",
+        _ => "estop_at",
+    };
+    mark(tx, scope, &format!("coalesce({now},{NOW})"))?;
     let at = marked(tx, scope)?.ok_or(StoreError::Reconcile)?;
     if scope == StopScope::Space {
         tx.execute(
@@ -148,7 +192,7 @@ fn release(
     }
     if scope != StopScope::Space && !ids.is_empty() {
         return Err(StoreError::CannotRun(
-            "stopping a Goal suspends no permission",
+            "stopping a Goal or a project suspends no permission",
         ));
     }
     mark(tx, scope, "NULL")?;
@@ -185,11 +229,12 @@ fn asked_by(tx: &Transaction<'_>, by: &StoreCaller, key: &str) -> Result<String>
 }
 
 fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
-    let goal = match scope {
-        StopScope::Space => None,
-        StopScope::Goal(id) => Some(id.to_string()),
+    let (goal, project) = match scope {
+        StopScope::Space => (None, None),
+        StopScope::Goal { goal_id } => (Some(goal_id.to_string()), None),
+        StopScope::Project { project_id } => (None, Some(project_id.to_string())),
     };
-    let of = (&at, &goal);
+    let of = (&at, &goal, &project);
     let turns = db
         .prepare(
             &format!("SELECT a.id,p.id,a.title,p.status,(SELECT {OBSERVED}->>'$.outcome' FROM timeline_events e
@@ -202,6 +247,7 @@ fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
                  AND {OBSERVED}->>'$.capture.source'='host' AND {OBSERVED}->>'$.outcome' IS NOT NULL
                  AND julianday(e.occurred_at)>=julianday(?1)))
                AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.goal_id=?2 AND a.id IN (w.active_agent_id,w.bound_agent_id)))
+               AND (?3 IS NULL OR (a.project_id=?3 AND a.kind='session'))
              ORDER BY p.created_at,p.id"),
         )?
         .query_map(of, |r| {
@@ -228,6 +274,8 @@ fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
         .prepare(&format!(
             "SELECT {} FROM effect_receipts e WHERE (state IN ('pending','sending','unknown') OR julianday(updated_at)>=julianday(?1))
                AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.goal_id=?2 AND (w.id=e.work_item_id OR w.bound_agent_id=e.agent_id)))
+               AND (?3 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.project_id=?3 AND w.id=e.work_item_id)
+                 OR EXISTS(SELECT 1 FROM agents a WHERE a.project_id=?3 AND a.id=e.agent_id))
              ORDER BY rowid",
             effects::OF
         ))?
@@ -235,7 +283,7 @@ fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
         .collect::<rusqlite::Result<_>>()?;
     type Grant = (String, String, Option<String>, String, String, String);
     let grants: Vec<Grant> = match scope {
-        StopScope::Goal(_) => Vec::new(),
+        StopScope::Goal { .. } | StopScope::Project { .. } => Vec::new(),
         StopScope::Space => db
             .prepare(
                 "SELECT id,bot_id,project_id,grant_kind,scope,expires_at FROM standing_grants
@@ -273,13 +321,20 @@ fn stops(db: &Connection) -> Result<Vec<StopView>> {
     if let Some(at) = marked(db, StopScope::Space)? {
         all.push(view(db, StopScope::Space, at)?);
     }
-    let goals: Vec<(String, String)> = db
-        .prepare("SELECT id,estop_at FROM work_items WHERE kind='goal' AND estop_at IS NOT NULL ORDER BY estop_at,id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (id, at) in goals {
-        let id: WorkItemId = id.parse().map_err(|_| StoreError::Reconcile)?;
-        all.push(view(db, StopScope::Goal(id), at)?);
+    let marks = |sql: &str| -> Result<Vec<(String, String)>> {
+        let mut query = db.prepare(sql)?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let paused = "SELECT id,paused_at FROM projects WHERE paused_at IS NOT NULL AND archived_at IS NULL AND deleted_at IS NULL ORDER BY paused_at,id";
+    for (id, at) in marks(paused)? {
+        let project_id: ProjectId = id.parse().map_err(|_| StoreError::Reconcile)?;
+        all.push(view(db, StopScope::Project { project_id }, at)?);
+    }
+    let goals = "SELECT id,estop_at FROM work_items WHERE kind='goal' AND estop_at IS NOT NULL ORDER BY estop_at,id";
+    for (id, at) in marks(goals)? {
+        let goal_id: WorkItemId = id.parse().map_err(|_| StoreError::Reconcile)?;
+        all.push(view(db, StopScope::Goal { goal_id }, at)?);
     }
     Ok(all)
 }
