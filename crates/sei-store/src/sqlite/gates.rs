@@ -289,7 +289,7 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         // It takes what `bot.reset_context` takes.
         if let StoreCaller::Device { id, member_id } = caller {
             let auth = authorization::device_authority(tx, *id, member_id)?;
-            auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
+            auth.require(Permission::AutomationManage, GrantTarget::Space(auth.space))?;
         }
         let request = ContextReset {
             idempotency_key: id.clone(),

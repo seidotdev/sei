@@ -1983,7 +1983,7 @@ fn a_bot_started_over_is_told_what_is_open_and_not_what_was_said() {
 
 #[test]
 fn a_bot_that_fails_each_time_is_started_over_from_one_card() {
-    use Permission::{GateApprove, WorkspaceManage, WorkspaceWrite};
+    use Permission::{AutomationManage, GateApprove, WorkspaceManage, WorkspaceWrite};
     use sei_types::schema::{DeviceGrant, GrantTarget, Permission};
     let s = space();
     let bot = s.create(&draft("tests", &[s.a])).unwrap().id;
@@ -2068,11 +2068,11 @@ fn a_bot_that_fails_each_time_is_started_over_from_one_card() {
             member_id: "owner".into(),
         }
     };
-    let few = device('V', &[GateApprove, WorkspaceWrite]);
+    let few = device('V', &[GateApprove, WorkspaceWrite, WorkspaceManage]);
     let refused = answer(&few, &asked, true).unwrap_err();
     assert_eq!(refused.code, ErrorCode::ScopeForbidden);
     assert_eq!(s.view(bot).context_reset_seq, 0);
-    let manager = device('W', &[GateApprove, WorkspaceWrite, WorkspaceManage]);
+    let manager = device('W', &[GateApprove, WorkspaceWrite, AutomationManage]);
     answer(&manager, &asked, true).unwrap();
     let reset = s.view(bot).context_reset_seq;
     assert!(reset > 0);
