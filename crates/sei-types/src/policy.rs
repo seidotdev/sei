@@ -57,6 +57,10 @@ pub const AGENT: &str = "agent/";
 /// Sei itself says that a file is one.
 pub const IN_PANEL: &str = "application/vnd.sei.panel+json";
 
+/// What a list on the screen of whoever wrote a message showed, in its order. Only Sei itself says
+/// that a file is one, and the Bot gets words made of it instead.
+pub const SHOWN: &str = "application/vnd.sei.shown+json";
+
 /// Where a credential is kept. It is never the credential itself: anything else is refused, and
 /// the refusal does not repeat it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

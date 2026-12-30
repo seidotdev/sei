@@ -79,6 +79,7 @@ mod race;
 mod relay;
 mod requests;
 mod review;
+mod shown;
 mod tasks;
 mod terminal;
 mod tools;
@@ -388,8 +389,8 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         // More than to fill it in: it lets all of that go to somebody else.
         "panel.allow" => (GateApprove, About::Session("target")),
         // What became of the work, for whoever may see all of it.
-        "work_item.board" | "work_item.goals" | "race.get" | "review.get" | "result.list"
-        | "gate.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
+        "work_item.board" | "work_item.goals" | "session.outcomes" | "race.get" | "review.get"
+        | "result.list" | "gate.list" | "checkpoint.diff" => (WorkspaceRead, About::Space),
         "project.list" => (WorkspaceRead, About::Each),
         "checkpoint.list" | "workspace.list_files" | "workspace.open_file" => {
             (WorkspaceRead, About::Workspace)
@@ -564,6 +565,7 @@ fn harmless(method: &str) -> bool {
             | "checkpoint.diff"
             | "outbound.list"
             | "work_item.goals"
+            | "session.outcomes"
             | "work_item.submitted"
             | "session.recent"
             | "panel.list"
@@ -2316,6 +2318,11 @@ async fn run_turn(
         Ok(attached) => attached,
         Err(e) => return not_sent(&e.message),
     };
+    match shown::along(shared, &mut attached).await {
+        Ok(Some(list)) => told = format!("{list}\n\n{told}"),
+        Ok(None) => {}
+        Err(e) => return not_sent(&e.message),
+    }
     if place.choice.provider.starts_with(sei_types::policy::AGENT)
         && let Err(e) = panels::along(shared, session.session_id, &mut attached).await
     {
@@ -3313,6 +3320,12 @@ async fn handle(
         "work_item.submitted" => tasks::submitted(shared, params).await,
         "work_item.board" => tasks::board(shared, params).await,
         "work_item.goals" => tasks::goals(shared).await,
+        "session.outcomes" => {
+            use sei_types::store::OutcomeStore;
+            let target = params["target"].as_str().unwrap_or_default();
+            let session = listener(&shared.store, target).await?.session_id;
+            Ok(json!({ "outcomes": shared.store.outcomes(session).await? }))
+        }
         "work_item.deliver" => deliveries::deliver(shared, &shared.store, params, key).await,
         "work_item.failures" => tasks::failures(shared, params).await,
         "work_item.note_failure" => tasks::note_failure(shared, params).await,
@@ -3494,6 +3507,7 @@ async fn handle(
                 ));
             };
             (shared.store.judge_result(&StoreCaller::Host, result, holds)).await?;
+            shared.alarm.notify_one();
             Ok(json!({ "result": result, "holds": holds }))
         }
         "outbound.list" => {

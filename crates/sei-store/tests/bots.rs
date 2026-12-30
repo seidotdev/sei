@@ -9906,7 +9906,7 @@ mod durable_waits {
         assert!(s.wakes().unwrap().is_empty());
     }
 
-    fn channel(s: &Space, bot: AgentId, project: ProjectId) -> String {
+    pub fn channel(s: &Space, bot: AgentId, project: ProjectId) -> String {
         block_on(s.pool.connect_channel(&ChannelDraft {
             kind: "github".into(),
             credential: "repo".into(),
@@ -10917,6 +10917,14 @@ fn an_erased_message_takes_its_words_out_of_all_that_repeats_them() {
     };
     s.set("says", repeats, WorkItemChange::Edit(text)).unwrap();
     s.runs(repeats, "three", Outcome::Succeeded);
+}
+
+fn part_of(goal: WorkItemId) -> WorkItemChange {
+    let mut change = works_from(&[], &[]);
+    if let WorkItemChange::Update { goal_id, .. } = &mut change {
+        *goal_id = Some(goal);
+    }
+    change
 }
 
 fn works_from(uses: &[&str], not_uses: &[&str]) -> WorkItemChange {
@@ -12097,5 +12105,363 @@ mod upkeep {
             )
             .unwrap();
         assert_eq!(left, 0);
+    }
+}
+
+/// How work ended, told once in the conversation in which it was asked for.
+mod told {
+    use super::*;
+    use sei_types::store::{
+        DutyWait, LookLater, Looking, Outcome as CameOf, OutcomeStore, Still, WaitFor,
+    };
+
+    impl Space {
+        /// What Sei itself said there, once all that is due was said.
+        fn told_there(&self, bot: AgentId) -> Vec<String> {
+            self.db()
+                .execute("UPDATE told_results SET due_at='2020-01-01T00:00:00.000Z' WHERE told_at IS NULL", [])
+                .unwrap();
+            block_on(self.pool.say_outcomes()).unwrap();
+            let db = self.db();
+            let mut all = db
+                .prepare("SELECT payload_json->>'$.text' FROM timeline_events WHERE agent_id=? AND kind='message.system' ORDER BY seq")
+                .unwrap();
+            let all = all.query_map([bot.to_string()], |r| r.get(0)).unwrap();
+            let all = all.map(Result::unwrap);
+            // What an erasure leaves behind is no word about work.
+            all.filter(|text: &String| !text.starts_with("event_erased"))
+                .collect()
+        }
+
+        /// One run, which says this and is accepted. Returns the report.
+        fn delivers(&self, task: WorkItemId, says: &str, for_lead: bool) -> String {
+            let key = format!("run {task}");
+            let run = self
+                .start(task, &key, self.sandbox(), None, for_lead)
+                .unwrap();
+            self.says(&run.session, says);
+            self.ran(run, Outcome::Succeeded);
+            self.set(&format!("accept {task}"), task, WorkItemChange::Complete)
+                .unwrap();
+            let all = block_on(self.pool.results(self.a)).unwrap().into_iter();
+            let mut all = all.filter(|one| one.task == task.to_string());
+            all.next().unwrap().result
+        }
+
+        fn came_of(&self, bot: AgentId) -> Vec<CameOf> {
+            block_on(self.pool.outcomes(bot)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_conversation_hears_once_how_what_it_asked_for_ended() {
+        let s = space();
+        s.shares(Some(true), Some(true));
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let (turn, asked) = s.asks(bot, "do these");
+        let tasks: Vec<_> = ["secret plan", "the other"]
+            .iter()
+            .map(|title| s.propose(&turn, title, s.a, title).unwrap())
+            .collect();
+        s.end(&turn, Outcome::Succeeded);
+        tasks.iter().for_each(|task| s.approve(*task).unwrap());
+        let alone = s.add(&task(&s, "asked for by nobody"));
+        let states =
+            || -> Vec<String> { s.came_of(bot).into_iter().map(|one| one.state).collect() };
+        assert_eq!(states(), ["open", "open"]);
+
+        let first = s.delivers(tasks[0], "It works.", false);
+        assert_eq!(
+            block_on(s.pool.say_outcomes()).unwrap().unwrap().as_secs(),
+            29
+        );
+        let second = s.delivers(tasks[1], "This too.", false);
+        s.delivers(alone, "Nobody asked.", false);
+        let said = s.told_there(bot);
+        assert_eq!(said.len(), 1, "{said:?}");
+        for part in [
+            &tasks[0].to_string(),
+            &tasks[1].to_string(),
+            &first,
+            &second,
+        ] {
+            assert!(said[0].contains(part.as_str()), "{part}: {said:?}");
+        }
+        // It names them, and repeats nothing that could be erased later.
+        assert!(
+            !said[0].contains("secret")
+                && !said[0].contains("It works")
+                && !said[0].contains(&alone.to_string())
+        );
+        assert_eq!(s.told_there(bot), said);
+        let shown = s.came_of(bot).remove(0);
+        assert_eq!(
+            (shown.event_id.as_str(), shown.erased),
+            (asked.to_string().as_str(), false)
+        );
+        assert_eq!((shown.state.as_str(), shown.wrong_since), ("done", None));
+        assert!(shown.told_in.is_some());
+        let result = shown.result.unwrap();
+        assert_eq!(
+            (
+                result.result,
+                result.state.as_str(),
+                result.summary.as_str()
+            ),
+            (first.clone(), "submitted", "It works.")
+        );
+
+        // One that was made from the first, asked for later.
+        let (turn, _) = s.asks(bot, "go on with it");
+        let later = s.propose(&turn, "later", s.a, "later").unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        s.approve(later).unwrap();
+        s.set("use", later, works_from(&[&first], &[])).unwrap();
+        s.delivers(later, "Built on it.", false);
+        assert_eq!(s.told_there(bot).len(), 2);
+
+        // It was wrong. That is said once, whoever says so again, and nothing starts because of it.
+        s.judges(&first, true);
+        assert_eq!(s.told_there(bot).len(), 2);
+        s.judges(&first, false);
+        s.judges(&first, false);
+        let said = s.told_there(bot);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(
+            said[2].contains(&format!("{} ({first} was rejected)", tasks[0])),
+            "{said:?}"
+        );
+        assert!(
+            said[2].contains(&format!("{later} (it was made from {first}")),
+            "{said:?}"
+        );
+        assert!(!said[2].contains(&second), "{said:?}");
+        s.judges(&first, false);
+        assert_eq!(s.told_there(bot), said);
+        let shown = s.came_of(bot).remove(0);
+        assert_eq!(
+            (shown.state.as_str(), shown.wrong_since),
+            ("done", Some(first))
+        );
+        assert_eq!(shown.result.unwrap().state, "rejected");
+
+        // Rejected by mistake, and put right before anybody was told.
+        s.judges(&second, false);
+        s.judges(&second, true);
+        assert_eq!(s.told_there(bot), said);
+
+        // Nothing is said where the question was erased.
+        let (turn, _) = s.asks(bot, "four");
+        let four = s.propose(&turn, "four", s.a, "four").unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        s.approve(four).unwrap();
+        s.erases(
+            bot,
+            PurgeTarget::Event {
+                agent: bot,
+                event: turn.prompt_event_id.unwrap(),
+            },
+        );
+        s.delivers(four, "Fine.", false);
+        assert_eq!(s.told_there(bot), said);
+        assert!(s.came_of(bot).last().unwrap().erased);
+    }
+
+    #[test]
+    fn sei_says_nothing_that_the_bot_says() {
+        let s = space();
+        let bot = s.coordinator();
+        let goal = s.goal("all of it");
+        let asks = |title: &str| {
+            let (turn, _) = s.asks(bot, title);
+            let task = s.propose(&turn, title, s.a, title).unwrap();
+            s.end(&turn, Outcome::Succeeded);
+            s.approve(task).unwrap();
+            // What is a part of nothing comes back to its Bot only when it fails.
+            s.set(title, task, part_of(goal)).unwrap();
+            task
+        };
+        let tells = || {
+            let (turn, read) = s.woken_again(bot);
+            block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+            s.says(&turn, "That is done.");
+            s.end(&turn, Outcome::Succeeded);
+        };
+        let task = asks("one");
+        let one = s.delivers(task, "Fine.", true);
+        assert!(s.told_there(bot).is_empty(), "the Bot is about to");
+        tells();
+        assert!(s.told_there(bot).is_empty());
+        let told = s.came_of(bot).remove(0).told_in.unwrap();
+        let text: String = (s.db())
+            .query_row(
+                "SELECT payload_json->>'$.text' FROM timeline_events WHERE id=?",
+                [&told],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, "That is done.");
+        s.judges(&one, false);
+        assert!(s.told_there(bot)[0].contains(&one));
+
+        // Rejected before anybody heard of it, it is not told as done.
+        let gone = asks("two");
+        let two = s.delivers(gone, "Fine.", false);
+        s.judges(&two, false);
+        assert_eq!(s.told_there(bot).len(), 1);
+        // Whoever erased what was said is not reminded of it.
+        let task = asks("three");
+        let three = s.delivers(task, "Fine.", true);
+        tells();
+        let told = s.came_of(bot).pop().unwrap().told_in.unwrap();
+        s.erases(
+            bot,
+            PurgeTarget::Event {
+                agent: bot,
+                event: told.parse().unwrap(),
+            },
+        );
+        s.judges(&three, false);
+        assert_eq!(s.told_there(bot).len(), 1);
+    }
+
+    #[test]
+    fn one_event_is_told_once_however_often_it_was_asked_for() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let channel = durable_waits::channel(&s, bot, s.a);
+        let asks = |key: &str, event: &str, until: &str| -> Looking {
+            let (turn, _) = s.asks(bot, key);
+            let later = LookLater {
+                work: None,
+                project: Some(s.a),
+                about: key.into(),
+                wait: DutyWait {
+                    condition: WaitFor::Event {
+                        channel: channel.clone(),
+                        thread: "acme/api#42".into(),
+                        event: event.into(),
+                        result: None,
+                        since: "2020-01-01T00:00:00Z".into(),
+                    },
+                    until: until.into(),
+                },
+                asked: true,
+            };
+            let made = block_on(s.pool.look_later(turn.physical_session_id, key, &later)).unwrap();
+            s.end(&turn, Outcome::Succeeded);
+            made
+        };
+        let first = asks("merged?", "pull_request.closed", "2099-01-01T00:00:00Z").duty_id;
+        let again = asks(
+            "is it merged?",
+            "pull_request.closed",
+            "2098-01-01T00:00:00Z",
+        )
+        .duty_id;
+        let checks = asks(
+            "and the checks?",
+            "check_suite.completed",
+            "2099-01-01T00:00:00Z",
+        )
+        .duty_id;
+        for (delivery, kind) in [
+            ("d1", "pull_request.closed"),
+            ("d2", "check_suite.completed"),
+        ] {
+            let mut event = happens(delivery, delivery, kind);
+            event.happened = Some("2026-12-22T09:00:00Z".into());
+            block_on(s.pool.event(&s.as_now(channel.parse().unwrap()), &event)).unwrap();
+        }
+        // The others come only once the Bot is at the first.
+        let at = |duty: &str, at: &str| {
+            let sql = "UPDATE coordination_duties SET next_delivery_at=? WHERE id=?";
+            s.db().execute(sql, (at, duty)).unwrap();
+        };
+        for duty in [&again, &checks] {
+            at(duty, "2099-01-01T00:00:00.000Z");
+        }
+        s.wakes().unwrap();
+        let waits = block_on(s.pool.queue(bot)).unwrap();
+        let turn = block_on(s.pool.dispatch(waits[0].queue_item_id))
+            .unwrap()
+            .unwrap()
+            .0;
+        let read: Vec<String> = s
+            .reads_now(turn.physical_session_id)
+            .into_iter()
+            .map(|one| one.duty_id)
+            .collect();
+        assert_eq!(read, [first.as_str()]);
+        block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+        s.says(&turn, "42 is merged.");
+        s.end(&turn, Outcome::Succeeded);
+        for duty in [&again, &checks] {
+            at(duty, "2020-01-01T00:00:00.000Z");
+        }
+        // The same merge is not told twice. That the checks are over is something else.
+        assert_eq!(s.wakes().unwrap().len(), 1);
+        assert_eq!(s.duty(&again), s.duty(&first));
+        assert_eq!(s.duty(&checks).0, "awaiting_fulfillment");
+        let (turn, read) = s.woken_again(bot);
+        assert_eq!(read, [checks.as_str()]);
+        block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+        s.says(&turn, "The checks are over.");
+        s.end(&turn, Outcome::Succeeded);
+        // Whoever asks after they were told gets an answer.
+        let late = asks(
+            "once more: merged?",
+            "pull_request.closed",
+            "2097-01-01T00:00:00Z",
+        )
+        .duty_id;
+        let (_, read) = s.woken_again(bot);
+        assert_eq!(read, [late.as_str()]);
+    }
+
+    #[test]
+    fn what_somebody_saw_is_compared_with_what_is_there_now() {
+        let s = space();
+        let (_, finds) = s.at_work(&task(&s, "finds"));
+        let result = s.finds(&finds.session, &noted("first")).unwrap().result;
+        let art = result.split('@').next().unwrap().to_owned();
+        let item = s.add(&WorkItemDraft {
+            draft: true,
+            ..task(&s, "seen")
+        });
+        s.runs(s.add(&task(&s, "asks")), "r", Outcome::Failed);
+        let card = s
+            .cards()
+            .into_iter()
+            .find(|card| card.kind == "failed")
+            .unwrap();
+        let still = |id: &str, version: &str| {
+            block_on(s.pool.still(vec![(id.into(), version.into())])).unwrap()[0]
+        };
+        let (id, revision) = (item.to_string(), view_of(&s, item).revision.to_string());
+        assert_eq!(still(&id, &revision), Still::Same);
+        assert_eq!(still(&art, "1"), Still::Same);
+        assert_eq!(still(&card.card_id, &card.version), Still::Same);
+        assert_eq!(still(&card.card_id, "0123456789"), Still::Changed);
+        let title = Wording {
+            title: Some("other".into()),
+            ..Wording::default()
+        };
+        s.set("t", item, WorkItemChange::Edit(title)).unwrap();
+        assert_eq!(still(&id, &revision), Still::Changed);
+        let newer = NewFinding {
+            replaces: Some(result),
+            ..noted("second")
+        };
+        s.finds(&finds.session, &newer).unwrap();
+        assert_eq!(
+            (still(&art, "1"), still(&art, "2")),
+            (Still::Changed, Still::Same)
+        );
+        s.judges(&format!("{art}@2"), false);
+        assert_eq!(still(&art, "2"), Still::Changed);
+        for id in ["wrk_01ARZ3NDEKTSV4RRFFQ69G5FAV", "art_none", "gat_none"] {
+            assert_eq!(still(id, "1"), Still::Gone, "{id}");
+        }
     }
 }

@@ -62,7 +62,17 @@ A Task remembers what it was made for. `sei tasks origin <task-id>` shows it: th
 - **Said later.** When you tell the Bot more about a Task, it can add those words to it. They count from the next run on, and nothing starts because of them.
 - **Not known.** Of work from before Sei kept this, it says that nobody knows. It does not guess.
 
+**What came of it** is shown where you asked. `sei logs @<bot>` lists under each of your messages the Tasks and Goals that go back to it, each with its state now and its newest report, also when the Bot answered long ago. This is read each time and never written into the conversation, so an old message always shows how things are today.
+
+When such work is done, the Bot that asked for it says so. If no Bot will, for example since another one leads the Task by now, Sei adds a line of its own at the end of the conversation in which you asked. Work that ends within half a minute shares a line. No model reads it. You hear of each Task there once. Should you later reject its report, or a result that it was made from, one more line says that it does not hold any more. Nothing is started again or taken back because of that.
+
+If you ask a Bot twice to be told of the same thing, you are told once.
+
 If you [erase](./security.md#purging) the message, its words go from the Tasks that repeat them and from what their agents were given. Such a Task waits until you change its text, so that nobody works on without what you had asked for. A Task that only goes back to the message goes on.
+
+### Point at something in a list
+
+When you write "do the second one", you mean the list that you were looking at. A client can send that list along with a message to a Bot, each entry with its ID and the version that you saw: `sei session send @<bot> --shown <id>@<version>,<id>@<version> "Do the second one"`. The Bot is told that order and which of the entries changed since or are gone, and is to ask you rather than take what is in the second place now. An answer to a card needs the card's version in any case.
 
 ### Views Inside Tasks
 

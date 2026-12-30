@@ -252,7 +252,7 @@ pub(super) async fn go_on(
     let what = json!({ "tools": offer, "alone": true });
     let input = QueueInput {
         attach: vec![Attach::Upload {
-            upload: attachments::done(shared, by, &what).await?,
+            upload: attachments::done(shared, by, ("panel.json", IN_PANEL), &what).await?,
         }],
         idempotency_key: key.clone(),
         session_id: session,

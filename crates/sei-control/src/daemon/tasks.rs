@@ -1028,6 +1028,8 @@ async fn due(
         return Ok((Some(SETTLE), None));
     }
     let tidy = memory::look(shared).await?;
+    let more = sei_types::store::OutcomeStore::say_outcomes(&shared.store).await?;
+    let tidy = tidy.into_iter().chain(more).min();
     let next = shared.store.next_wake().await?;
     let next = next.map(|ms| Duration::from_millis(ms.max(0) as u64));
     Ok((next, tidy))

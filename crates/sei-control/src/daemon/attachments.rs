@@ -155,18 +155,13 @@ pub(super) async fn keep(shared: &View, name: &str, whole: Vec<u8>) -> Result<Va
 pub(super) async fn done(
     shared: &Shared,
     device: Option<DeviceId>,
+    (name, kind): (&str, &str),
     what: &Value,
 ) -> Result<sei_types::id::UploadId, SeiError> {
     let data = what.to_string().into_bytes();
     let bytes = data.len() as i64;
     let blob = data_encoding::HEXLOWER.encode(&shared.store.put(&data).await?);
-    let kept = shared.store.keep_upload(
-        device,
-        "panel.json",
-        sei_types::policy::IN_PANEL,
-        bytes,
-        &blob,
-    );
+    let kept = shared.store.keep_upload(device, name, kind, bytes, &blob);
     kept.await
 }
 
@@ -239,7 +234,7 @@ pub(super) async fn of(
         let blob: [u8; 32] = blob.and_then(|b| b.try_into().ok()).ok_or_else(gone)?;
         let data = shared.store.get(&blob).await?.ok_or_else(gone)?;
         let data = match file.media_type.as_str() {
-            "text/plain" | sei_types::policy::IN_PANEL => {
+            "text/plain" | sei_types::policy::IN_PANEL | sei_types::policy::SHOWN => {
                 String::from_utf8_lossy(&data).into_owned()
             }
             _ => BASE64.encode(&data),

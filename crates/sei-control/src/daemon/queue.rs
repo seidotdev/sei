@@ -178,12 +178,15 @@ pub(super) async fn send_with(
         in_panel.get_or_insert_with(|| json!({}))["tools"] = tools;
     }
     let mut attach = attachments::asked(params)?;
-    if let Some(what) = in_panel {
+    let panel = in_panel.map(|what| (("panel.json", sei_types::policy::IN_PANEL), what));
+    let shown = shown::asked(&params["shown"], a_bot && !steer)?;
+    let shown = shown.map(|what| ((shown::NAME, sei_types::policy::SHOWN), what));
+    for (kind, what) in panel.into_iter().chain(shown) {
         let device = match shared.caller {
             Caller::Local(_) => None,
             Caller::Device(id) => Some(id),
         };
-        let upload = attachments::done(shared, device, &what).await?;
+        let upload = attachments::done(shared, device, kind, &what).await?;
         attach.push(sei_types::store::Attach::Upload { upload });
     }
     let input = QueueInput {

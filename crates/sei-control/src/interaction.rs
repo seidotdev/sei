@@ -290,6 +290,7 @@ const QUERIES: &[&str] = &[
     "result.list",
     "review.get",
     "session.list",
+    "session.outcomes",
     "session.ping",
     "session.recent",
     "space.address",

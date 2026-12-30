@@ -576,6 +576,11 @@ fn is_of(target: &PurgeTarget, scope: &PurgeScope) -> bool {
 
 /// Have the host say something in the history of a Session, which is nothing of a turn.
 pub(super) fn leave_trace(tx: &Transaction<'_>, writer: &AgentId, note: &str) -> Result<()> {
+    leave(tx, writer, note).map(drop)
+}
+
+/// The same, and the ID of what it said, if the Session is still there.
+pub(super) fn leave(tx: &Transaction<'_>, writer: &AgentId, note: &str) -> Result<Option<String>> {
     let kept: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND deleted_at IS NULL)",
         [writer.to_string()],
@@ -585,10 +590,12 @@ pub(super) fn leave_trace(tx: &Transaction<'_>, writer: &AgentId, note: &str) ->
         let what = serde_json::json!({ "kind": "message.system", "payload_json": {
             "text": note, "content_blocks": [], "privileged": true,
         }});
-        let event = branch::fact(project::new_id("evt_"), ActorKind::System, what)?;
+        let id: sei_types::id::EventId = project::new_id("evt_");
+        let event = branch::fact(id, ActorKind::System, what)?;
         session::append(tx, session::head(tx, *writer)?, vec![event])?;
+        return Ok(Some(id.to_string()));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> Result<()> {

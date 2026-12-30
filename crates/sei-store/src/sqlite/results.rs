@@ -9,8 +9,8 @@ use sei_types::{
     id::{PhysicalSessionId, ProjectId},
     sanitize::canonical_content_sha256,
     store::{
-        Cited, FeedCard, NewFinding, OwnedResult, ResultPage, ResultStore, Shared, SharedResult,
-        Sharing, StoreCaller, StoreResult,
+        Cited, FeedCard, HandedIn, NewFinding, OwnedResult, ResultPage, ResultStore, Shared,
+        SharedResult, Sharing, StoreCaller, StoreResult,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -643,11 +643,23 @@ fn judge(tx: &Transaction<'_>, caller: &StoreCaller, result: &str, holds: bool) 
                 continue;
             }
             (entry.state, entry.doubt) = ("rejected".into(), None);
+            super::told::wrong(tx, &entry.reference())?;
         } else if entry.reference() == result {
             (entry.state, entry.doubt) = ("verified".into(), None);
+            super::told::right(tx, result)?;
         }
     }
     save(tx, &task, &entries)
+}
+
+/// One version as it is kept, for whoever may see the Task it is of.
+pub(super) fn handed(kept: &str) -> Result<HandedIn> {
+    let entry: Entry = serde_json::from_str(kept)?;
+    Ok(HandedIn {
+        result: entry.reference(),
+        state: entry.shown().to_owned(),
+        summary: entry.summary,
+    })
 }
 
 /// This version, with the Task it is of, if it still counts. What came of a stranger's message is

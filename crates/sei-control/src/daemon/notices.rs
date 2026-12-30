@@ -48,7 +48,7 @@ pub(super) struct Pace {
 }
 
 fn one(card: &FeedCard) -> Value {
-    json!({ "kind": "card", "card_id": card.card_id, "card_kind": card.kind, "title": card.title,
+    json!({ "kind": "card", "card_id": card.card_id, "version": card.version, "card_kind": card.kind, "title": card.title,
         "urgent": card.urgent(), "blocks": card.blocks })
 }
 

@@ -161,6 +161,109 @@ fn work_is_based_on_the_version_that_was_named_until_a_doubt_about_it_is_settled
 }
 
 #[test]
+fn what_came_of_a_message_stands_where_it_was_said_and_a_place_in_a_list_is_the_one_they_saw() {
+    let (dir, project, _log, _up) = ready();
+    let dir = dir.path();
+    let good = |args: &[&str]| -> String {
+        let out = sei(dir, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let new = ["bot", "create", "lead", "--specialty", "Leads."];
+    let on = ["--projects", &project, "--harness", "codex"];
+    good(&[&new[..], &on].concat());
+    let bot = |name: &str| -> Value {
+        let bot: Value = serde_json::from_str(&good(&["bot", "status", "lead", "--json"])).unwrap();
+        bot[name].clone()
+    };
+    let asks = |title: &str, known: &str| {
+        let task = json!({ "project": project, "title": title, "objective": "Do it. fake:edit" });
+        let task = task.to_string().replace("fake:", "fake\\u003a");
+        let ask = format!("Please, {title}. fake:diary sei_propose_task {task}");
+        good(&["bot", "send", "lead", &ask]);
+        let all = bot("proposals").as_array().unwrap().clone();
+        let mut all = all.iter().map(|id| id.as_str().unwrap().to_owned());
+        all.rfind(|id| id != known).unwrap()
+    };
+    let one = asks("the first", "");
+    let two = asks("the second", &one);
+    let logs = || good(&["logs", "@lead"]);
+    // Each under its own message.
+    let shown = logs();
+    let at = |what: &str| {
+        shown
+            .find(what)
+            .unwrap_or_else(|| panic!("{what}: {shown}"))
+    };
+    let suggested = |id: &str| at(&format!("[suggested: {id}"));
+    assert!(suggested(&one) < at("Please, the second"), "{shown}");
+    assert!(suggested(&two) > at("Please, the second"), "{shown}");
+
+    // They saw the newest first, and one of the two changed before the message came.
+    good(&["tasks", "edit", &one, "--title", "the very first"]);
+    let list = format!("{two}@1,{one}@1,wrk_01MB3V3NPR228PSTSGNRXY24BC@1");
+    good(&[
+        "session",
+        "send",
+        "@lead",
+        "Do the second one",
+        "--shown",
+        &list,
+    ]);
+    let place = dir.join("space/bots").join(bot("id").as_str().unwrap());
+    let start = std::time::Instant::now();
+    let read = loop {
+        let read = fs::read_to_string(place.join("turns.log.sent")).unwrap();
+        if read.contains("Do the second one") {
+            break read;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{read}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for part in [
+        format!("1. {two}: as they saw it"),
+        format!("2. {one}: changed since"),
+        "3. wrk_01MB3V3NPR228PSTSGNRXY24BC: not there any more".into(),
+    ] {
+        assert!(read.contains(&part), "{part}: {read}");
+    }
+    let out = sei(
+        dir,
+        "hang",
+        &["session", "send", "@lead", "x", "--shown", "no version"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+
+    // The user ran this one themselves, so its Bot is not told, and Sei says it.
+    good(&["tasks", "approve", &two]);
+    assert_eq!(run(dir, &two, &[]).0, 0);
+    good(&["tasks", "complete", &two]);
+    let shown = logs();
+    assert!(shown.contains(&format!("[done: {two}")), "{shown}");
+    let start = std::time::Instant::now();
+    let line = loop {
+        let shown = logs();
+        if let Some(line) = shown
+            .lines()
+            .find(|line| line.contains("Done, of what you"))
+        {
+            break line.to_owned();
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{shown}");
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(
+        line.contains(&two) && !line.contains("the second"),
+        "{line}"
+    );
+    assert!(
+        !fs::read_to_string(place.join("turns.log.sent"))
+            .unwrap()
+            .contains("Done, of what you")
+    );
+}
+
+#[test]
 fn work_that_only_reads_sees_the_code_of_one_commit_and_can_do_nothing_else() {
     let (dir, project, _log, _up) = ready();
     let dir = dir.path();

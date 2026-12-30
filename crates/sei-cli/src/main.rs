@@ -485,6 +485,15 @@ enum Session {
         /// A text or an image that goes with it. `evt_…#1` is the second one of an earlier message.
         #[arg(long, value_name = "FILE", conflicts_with = "btw")]
         attach: Vec<String>,
+        /// What you were looking at, in its order, so that a Bot knows which one is "the second": each
+        /// as `<id>@<version>`, with the version of the card, the Task or the result that you saw.
+        #[arg(
+            long,
+            value_name = "ID@VERSION",
+            value_delimiter = ',',
+            conflicts_with = "btw"
+        )]
+        shown: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1608,6 +1617,20 @@ async fn follow(
     request::follow(&mut connection, target, live, positions, &cwd).await
 }
 
+/// The entries of a list as somebody saw them.
+fn seen_as(shown: &[String]) -> Result<serde_json::Value, (u8, String)> {
+    if shown.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    let all = shown.iter().map(|one| {
+        let (id, version) = one
+            .rsplit_once('@')
+            .ok_or_else(|| (2, format!("{}: name it as <id>@<version>", line(one))))?;
+        Ok(json!({ "id": id, "version": version }))
+    });
+    all.collect::<Result<Vec<_>, _>>().map(|all| json!(all))
+}
+
 async fn link(
     home: &Path,
     one: String,
@@ -1647,6 +1670,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             turn,
             pass_env,
             attach,
+            shown,
             json,
         } => {
             if btw {
@@ -1654,7 +1678,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             }
             let params = json!({ "target": target, "content": content, "pass_env": pass_env,
                 "urgency": urgency, "turn": turn, "cwd": here().ok(),
-                "attach": attach::hand_over(home, &attach).await? });
+                "attach": attach::hand_over(home, &attach).await?, "shown": seen_as(&shown)? });
             let sent = (call(home, "agent.send", params, Some(new_key())).await).map_err(fail)?;
             if json {
                 println!("{sent}");

@@ -2865,6 +2865,54 @@ pub trait FeedStore {
     ) -> StoreResult<crate::id::GateId>;
 }
 
+/// Work that goes back to a message, as it is now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Outcome {
+    /// The message.
+    pub event_id: String,
+    /// The message was erased since.
+    pub erased: bool,
+    pub work_item_id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    /// `suggested`, `open`, `running`, `failed`, `done` or `cancelled`.
+    pub state: String,
+    /// Its newest report.
+    pub result: Option<HandedIn>,
+    /// The message that told this conversation of it.
+    pub told_in: Option<String>,
+    /// The rejected version that makes wrong what was told.
+    pub wrong_since: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HandedIn {
+    /// With its version.
+    pub result: String,
+    /// `submitted`, `verified`, `doubted`, `rejected`, `erased` or `unknown`.
+    pub state: String,
+    pub summary: String,
+}
+
+/// What became of something since somebody saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Still {
+    Same,
+    Changed,
+    Gone,
+}
+
+/// How work ended, told where it was asked for.
+#[allow(async_fn_in_trait)]
+pub trait OutcomeStore {
+    /// Say what is due in the conversations that no Bot tells it in. Returns when more is.
+    async fn say_outcomes(&self) -> StoreResult<Option<std::time::Duration>>;
+    /// All work that goes back to a message in this conversation.
+    async fn outcomes(&self, session: AgentId) -> StoreResult<Vec<Outcome>>;
+    /// For each ID with the version in which somebody saw it.
+    async fn still(&self, shown: Vec<(String, String)>) -> StoreResult<Vec<Still>>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateAnswered {
     pub gate_id: crate::id::GateId,

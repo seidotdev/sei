@@ -258,6 +258,16 @@ pub async fn follow(
         positions,
         ..Printer::default()
     };
+    if !positions {
+        // Shown where it was asked for. Whoever may not see all work, or asks an older Sei, reads the
+        // rest without it.
+        let of = connection.call("session.outcomes", json!({ "target": target }));
+        match of.await {
+            Ok(all) => printer.outcomes = all["outcomes"].as_array().cloned().unwrap_or_default(),
+            Err(LinkError::Refused(_)) => {}
+            Err(e) => return Err(crate::fail(e)),
+        }
+    }
     let mut cursor: Option<String> = None;
     for _ in 0..8 {
         printer.gap = false;
@@ -306,6 +316,8 @@ pub struct Printer {
     /// Live text is missing.
     pub gap: bool,
     positions: bool,
+    /// Work that goes back to the messages.
+    outcomes: Vec<Value>,
 }
 
 impl Printer {
@@ -401,6 +413,19 @@ impl Printer {
                 let files = &event["payload_json"]["content_blocks"];
                 if let Some(files) = crate::attach::names(files) {
                     let _ = writeln!(out, "> with {files}");
+                }
+                for one in self.outcomes.iter().filter(|one| one["event_id"] == id) {
+                    let text = |name: &str| crate::line(one[name].as_str().unwrap_or_default());
+                    let result = &one["result"];
+                    let result = match result["result"].as_str() {
+                        Some(name) => {
+                            let state = result["state"].as_str().unwrap_or_default();
+                            format!("  {} {}", crate::line(name), crate::line(state))
+                        }
+                        None => String::new(),
+                    };
+                    let (state, work, title) = (text("state"), text("work_item_id"), text("title"));
+                    let _ = writeln!(out, "  [{state}: {work}  {title}{result}]");
                 }
             }
             // The host's own word, which no model said.

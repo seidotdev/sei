@@ -39,6 +39,18 @@ const BROKE: &str = "EXISTS(SELECT 1 FROM budget_ledgers b JOIN work_items w ON 
 const OBJECT: &str = "CASE d.watch_json->>'$.condition.kind' WHEN 'event' THEN d.watch_json->>'$.condition.channel'||' '||(d.watch_json->>'$.condition.thread')
     WHEN 'workflow' THEN d.watch_json->>'$.condition.flow' ELSE '' END";
 
+/// The message that told of the very thing that `d` waited for: the same event, or the same work or
+/// workflow at the same time. One end of one thing is one fact, whoever waited for it.
+pub(super) const TOLD: &str = "(SELECT o.fulfillment_ref FROM coordination_duties o JOIN timeline_events e ON e.id=o.fulfillment_ref AND e.codec<>254
+    WHERE o.duty_kind='follow_up' AND o.id<>d.id AND o.status='fulfilled' AND o.fulfillment_kind='summary' AND o.matched_at=d.matched_at
+      AND (o.lead_agent_id=d.lead_agent_id OR o.work_item_id=d.work_item_id)
+      AND o.watch_json->>'$.condition.kind'=d.watch_json->>'$.condition.kind' AND o.watch_json->'$.came' IS d.watch_json->'$.came'
+      AND CASE d.watch_json->>'$.condition.kind' WHEN 'event' THEN o.watch_json->>'$.condition.channel'=d.watch_json->>'$.condition.channel'
+          AND o.watch_json->>'$.condition.thread'=d.watch_json->>'$.condition.thread' AND o.watch_json->>'$.condition.event'=d.watch_json->>'$.condition.event'
+        WHEN 'completed' THEN o.work_item_id=d.work_item_id
+        ELSE json_remove(o.watch_json->'$.condition','$.since')=json_remove(d.watch_json->'$.condition','$.since') END
+    ORDER BY o.updated_at LIMIT 1)";
+
 fn instant(value: &mut String) -> Result<()> {
     let at: jiff::Timestamp = value.parse().map_err(|_| StoreError::InvalidEvent)?;
     *value = format!("{at:.3}");
@@ -709,7 +721,25 @@ fn insert(
     Ok(id)
 }
 
+/// The user heard of it after they had asked for this too, so it is not said a second time.
+fn heard(tx: &Transaction<'_>) -> Result<()> {
+    let heard: Vec<(String, String)> = tx
+        .prepare_cached(&format!(
+            "SELECT id,by FROM (SELECT d.id AS id,d.created_at AS asked,{TOLD} AS by FROM coordination_duties d
+               WHERE d.duty_kind='follow_up' AND d.origin_kind IN ('owner','device') AND d.matched_at IS NOT NULL AND d.suspended_reason IS NULL
+                 AND d.watch_json->>'$.told' IS NULL AND (d.status='watching_batch' OR (d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL)))
+             WHERE by IS NOT NULL AND asked<=(SELECT occurred_at FROM timeline_events WHERE id=by)"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (duty, by) in heard {
+        follow(tx, &duty, "summary", &by)?;
+    }
+    Ok(())
+}
+
 pub(super) fn due(tx: &Transaction<'_>) -> Result<()> {
+    heard(tx)?;
     tx.execute("UPDATE coordination_duties AS d SET suspended_reason='authority',admitted_ref=NULL,generation=generation+1
         WHERE duty_kind='follow_up' AND status='awaiting_fulfillment' AND suspended_reason IS NULL
           AND NOT EXISTS(SELECT 1 FROM allowed_waits a WHERE a.id=d.id)",[])?;

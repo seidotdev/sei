@@ -787,6 +787,7 @@ pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
     duties::closed(tx, id)?;
     if how.starts_with("lifecycle='completed'") {
         patrols::fared(tx, id, patrols::Fate::Good)?;
+        super::told::done(tx, id)?;
     }
     // What it was a part of may be done with it.
     let parent: Option<String> =

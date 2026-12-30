@@ -230,6 +230,7 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         let store = acting(view, &card, false).await?.store;
         let holds = choice == "holds";
         store.judge_result(&StoreCaller::Host, id, holds).await?;
+        view.alarm.notify_one();
         return Ok(json!({ "result": id, "holds": holds }));
     }
     if card.kind == "rules" {

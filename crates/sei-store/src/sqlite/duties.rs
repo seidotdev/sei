@@ -686,11 +686,12 @@ fn told_of(tx: &Transaction<'_>, which: &str, of: (&str, &str)) -> Result<Vec<Wo
     let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
         .prepare_cached(&format!(
             "SELECT w.id,{},CASE WHEN d.duty_kind='follow_up' THEN json_object('reason',d.wake_reason,'watch',json(d.watch_json),'matched_at',d.matched_at,
-                 'asked',json(iif(d.origin_kind IN ('owner','device'),'true','false')),'last_heard',(SELECT max(c.response_json->>'$.at')
+                 'asked',json(iif(d.origin_kind IN ('owner','device'),'true','false')),'told_already',json(iif({} IS NULL,'false','true')),'last_heard',(SELECT max(c.response_json->>'$.at')
                    FROM rpc_idempotency_receipts c WHERE c.kind='webhook_replay' AND c.caller_key=d.watch_json->>'$.condition.channel' AND json_type(c.response_json)='object')) ELSE d.wake_reason END,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
                iif(d.duty_kind='patrol',w.objective_md,NULL),d.id,d.read_at IS NOT NULL
              FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {which} ORDER BY d.read_at IS NOT NULL,d.woken_at,d.id",
-            bots::TITLE_FOR_BOT
+            bots::TITLE_FOR_BOT,
+            wait::TOLD
         ))?
         .query_map(of, |r| {
             let parts: Option<String> = r.get(3)?;
@@ -913,6 +914,9 @@ fn follow(tx: &Transaction<'_>, duty: &str, kind: &str, by: &str) -> Result<()> 
         &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind=?,fulfillment_ref=?,deadline_at=NULL,left_ms=NULL,updated_at={NOW} WHERE id=?"),
         (kind, by, duty),
     )?;
+    if kind == "summary" && by.starts_with("evt_") {
+        super::told::by_bot(tx, duty, by)?;
+    }
     wait::kept(tx, duty, "completed")?;
     patrols::over(tx, duty)
 }
