@@ -2,7 +2,7 @@
 //! end could be missed. The line itself is in Git and moves outside of any transaction.
 use super::{
     Result, StoreError, StorePool, estop, evidence, feed, graph, inputs, project::NOW, results,
-    runs::against, session,
+    runs::against, session, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
@@ -79,6 +79,7 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
                 "the Task's project was removed",
             ),
             ("w.lifecycle='archived'", "the Task was given up"),
+            (ways::IS, ways::NOTHING_TO_DELIVER),
             (
                 "w.lifecycle<>'completed'",
                 "the Task is not completed; accept what it did first, with `sei tasks complete`",

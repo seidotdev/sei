@@ -64,6 +64,21 @@ pub enum Tasks {
         /// `sei tasks end`.
         #[arg(long)]
         ongoing: bool,
+        /// Change nothing: `reads` only looks at the code of one commit, without a shell, a network
+        /// or your credentials. `tries` may build and test in a sandbox that is never delivered.
+        #[arg(long, value_parser = ["reads", "tries"])]
+        way: Option<String>,
+        /// Who is to do it, and nobody else: a harness, such as `claude:opus`, or a Bot whose
+        /// specialty it is to follow, such as `@reviewer`.
+        #[arg(long, value_name = "WHO")]
+        with: Option<String>,
+        /// Let all Tasks with this name, which ask exactly the same, work without seeing what the
+        /// others found until each of them is done.
+        #[arg(long, value_name = "NAME", requires = "way")]
+        apart: Option<String>,
+        /// A Task whose result helps but is not waited for. Repeat for each.
+        #[arg(long, value_name = "TASK")]
+        refers_to: Vec<String>,
         #[command(flatten)]
         verify: Verify,
         title: String,
@@ -482,6 +497,36 @@ pub async fn gates(home: &Path, action: Gates) -> Result<(), (u8, String)> {
     sent.map_err(fail)
 }
 
+/// How a Task is carried out if it is not ordinary work, and what it has nothing from.
+pub fn how(of: &Value, say: impl Fn(String)) {
+    match of["way"].as_str() {
+        Some("reads") => say("only reads the code, so there is nothing to deliver".into()),
+        Some("tries") => say("tries it out in a sandbox, so there is nothing to deliver".into()),
+        _ => {}
+    }
+    let who = &of["worker"];
+    if let Some(harness) = who["provider"].as_str() {
+        let model = who["model"].as_str().map(|model| format!(":{model}"));
+        let bot = who["bot"].as_str().map(|bot| format!(" as {bot}"));
+        let (model, bot) = (model.unwrap_or_default(), bot.unwrap_or_default());
+        say(line(&format!("only {harness}{model}{bot} may do it")));
+    }
+    if of["apart"] == true {
+        say("does not see what others find who are asked the same, until each is done".into());
+    }
+    for need in of["needs"].as_array().into_iter().flatten() {
+        let id = need["work_item_id"].as_str().or(need["task"].as_str());
+        let needed = match need["needed"] == true {
+            true => "needs",
+            false => "refers to",
+        };
+        let state = need["state"].as_str().filter(|state| *state != "done");
+        let state = state.map(|state| format!(", nothing there yet: {}", state.replace('_', " ")));
+        let id = id.unwrap_or_default();
+        say(line(&format!("{needed} {id}{}", state.unwrap_or_default())));
+    }
+}
+
 pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
     match action {
         Tasks::Create {
@@ -502,6 +547,10 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             review,
             notify,
             ongoing,
+            way,
+            with,
+            apart,
+            refers_to,
             verify,
             title,
         } => {
@@ -509,6 +558,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 "goal_id": goal, "title": title, "objective": objective, "read": read, "done_when": done_when,
                 "depends_on": depends_on, "uses": uses, "draft": draft, "from_task_id": from_task,
                 "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "review": review, "notify": notify, "ongoing": ongoing,
+                "way": way, "with": with, "apart": apart, "refers": refers_to,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
             sent.map_err(fail)
@@ -537,6 +587,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 if let Some(why) = item["held_back"].as_str() {
                     println!("    {why}");
                 }
+                how(item, |told| println!("    {told}"));
                 scheduled(&item["schedule"], |told| println!("    {told}"));
                 looked(&item["check"], |told| println!("    {told}"));
                 if let Some(times) = item["noticed"]["times"].as_u64().filter(|n| *n > 1) {

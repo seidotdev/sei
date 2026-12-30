@@ -1,5 +1,5 @@
 //! What one Task finds out and another one looks for, through the real CLI, daemon and Worker.
-use super::tasks::{create, ready, run};
+use super::tasks::{create, ready, run, tasks};
 use super::*;
 use serde_json::{Value, json};
 
@@ -158,4 +158,88 @@ fn work_is_based_on_the_version_that_was_named_until_a_doubt_about_it_is_settled
     let (code, _, said) = run(dir, &built, &[]);
     assert!(code != 0 && said.contains("rejected a result"), "{said}");
     good(&["tasks", "update", &built, "--not-use", &result]);
+}
+
+#[test]
+fn work_that_only_reads_sees_the_code_of_one_commit_and_can_do_nothing_else() {
+    let (dir, project, _log, _up) = ready();
+    let dir = dir.path();
+    let repo = dir.join("demo");
+    fs::write(repo.join("lock.rs"), "// first\nfn wide_lock() {}\n").unwrap();
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "lock",
+        ],
+    ] {
+        let mut git = Command::new("git");
+        assert!(
+            git.arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    // Not in any commit, so nobody is told of it.
+    fs::write(repo.join("lock.rs"), "fn wide_lock_unsaved() {}\n").unwrap();
+    let looks = |title: &str, given: Value| -> Value {
+        let objective = format!("fake:diary sei_code {given}");
+        let new = [
+            "--objective",
+            &objective,
+            "--way",
+            "reads",
+            "--with",
+            "codex:one",
+            title,
+        ];
+        let task = create(dir, &project, &new);
+        for (more, why) in [
+            (&["--harness", "claude"][..], "somebody else was named"),
+            (&["--pass-env", "SYNTH_SECRET"], "gets no variables"),
+        ] {
+            let args = [&["run", &task][..], more].concat();
+            let (code, _, said) = tasks(dir, &args);
+            assert!(code != 0 && said.contains(why), "{more:?}: {said}");
+        }
+        let (code, _, said) = tasks(dir, &["run", &task]);
+        assert_eq!(code, 0, "{said}");
+        // Nothing changed, so there is nothing to accept or to hand over.
+        let (_, all, _) = tasks(dir, &["board", "--json"]);
+        let mut all = all.as_array().unwrap().iter();
+        let done = all.find(|one| one["id"] == json!(task)).unwrap();
+        assert!(
+            done["lifecycle"] == "completed" && done["way"] == "reads",
+            "{done}"
+        );
+        let place = dir.join("space/reading").join(&task);
+        serde_json::from_slice(&fs::read(place.join("turns.log.diary")).unwrap()).unwrap()
+    };
+    let told = |got: Value| -> Value {
+        assert_eq!(got["success"], true, "{got}");
+        serde_json::from_str(got["contentItems"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let file = told(looks("shows", json!({ "path": "lock.rs", "from": 2 })));
+    assert_eq!(file["text"], "fn wide_lock() {}\n");
+    let found = told(looks("finds", json!({ "find": "wide_[a-z]+" })));
+    assert_eq!(found["found"], "lock.rs:2:fn wide_lock() {}\n");
+    assert_eq!(found["commit"], file["commit"]);
+    let top = told(looks("lists", json!({})));
+    assert_eq!(top["has"], "file lock.rs\n");
+    // Not what is outside the repository either, nor an option in place of a pattern.
+    let out = looks("leaves", json!({ "path": "../space/config.toml" }));
+    assert_eq!(out["success"], false, "{out}");
+    let option = told(looks(
+        "options",
+        json!({ "find": "--open-files-in-pager=touch x" }),
+    ));
+    assert_eq!(option["found"], "");
 }

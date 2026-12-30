@@ -276,6 +276,7 @@ fn begin(
             check: None,
             ongoing: false,
             copied_from: None,
+            how: Default::default(),
         };
         let candidate = runs::create(tx, &StoreCaller::Host, &draft)?;
         // Whoever is in charge of the race is in charge of it, and it is as little to be trusted.

@@ -45,6 +45,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
     let spec = TurnSpec {
         attached: Vec::new(),
         delegates: false,
+        reads: false,
         aside: false,
         engine: Engine::Codex,
         launch: None,

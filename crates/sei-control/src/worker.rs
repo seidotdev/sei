@@ -1247,6 +1247,8 @@ pub(crate) struct TurnHost<'a> {
     pub aside: Option<sei_types::id::AgentId>,
     /// Asks the tools that the user connected to the project. Whoever has none waits for nothing.
     pub desk: Option<crate::daemon::Desk>,
+    /// Set for work that only reads: the repository, and the commit of it that counts.
+    pub code: Option<(std::path::PathBuf, String)>,
     /// What finds the results that others share.
     pub derived: Option<&'a crate::derived::Derived>,
     /// Takes the panels of an agent that runs somewhere else.
@@ -1293,6 +1295,7 @@ impl<'a> TurnHost<'a> {
             zone,
             daily: None,
             bot: None,
+            code: None,
             clean: None,
             aside: None,
             desk: None,
@@ -1485,6 +1488,12 @@ impl<'a> TurnHost<'a> {
                             None => None,
                         };
                         crate::results::find(self.store, derived, turn, project, asked).await
+                    }
+                    Some(sei_worker::harness::CODE) => {
+                        let (Some((root, commit)), Some(clean)) = (&self.code, &self.clean) else {
+                            return Err(invalid("no such tool"));
+                        };
+                        crate::ways::code(root, commit, clean, asked).await
                     }
                     tool => match &self.bot {
                         Some(redactor) => {

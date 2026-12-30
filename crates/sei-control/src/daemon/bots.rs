@@ -313,6 +313,7 @@ pub(super) async fn ready(
             instructions,
             told,
             allow: Vec::new(),
+            reads: None,
         },
         redactor,
         workspace: None,
@@ -405,9 +406,12 @@ pub(super) fn go(shared: &Arc<Shared>, launch: Option<Launch>) {
     }
 }
 
-/// What the Bot in charge of a Task runs on.
+/// Who was named to do a Task, or else what the Bot in charge of it runs on.
 async fn choice(shared: &Shared, id: WorkItemId) -> Result<Choice, SeiError> {
     let task = shared.store.work_items(Some(id)).await?.pop();
+    if let Some(named) = task.as_ref().and_then(|task| task.worker.clone()) {
+        return Ok(named.choice);
+    }
     let bot = task.and_then(|task| task.bot_id);
     let bot = bot.ok_or_else(|| invalid("no Bot is in charge of this Task"))?;
     let bot = one(shared, &bot.to_string()).await?;

@@ -34,6 +34,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
     let spec = TurnSpec {
         attached: Vec::new(),
         delegates: false,
+        reads: false,
         aside: false,
         engine: Engine::OpenCode,
         launch: None,

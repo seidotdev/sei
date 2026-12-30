@@ -7,7 +7,7 @@ mod claude;
 mod codex;
 mod diary;
 pub use agui::{ASKS, PANEL, fits_answer};
-pub use diary::SHARED;
+pub use diary::{CODE, SHARED};
 pub mod installer;
 mod lines;
 mod pi;
@@ -314,8 +314,10 @@ pub struct TurnSpec {
     pub program: PathBuf,
     /// The workspace the turn works in; the harness may write only inside it.
     pub cwd: PathBuf,
-    /// A Bot's turn: it gets Sei's tools only, no files and no shell.
+    /// It gets Sei's tools only, no files and no shell: a Bot's turn, or one that only reads.
     pub delegates: bool,
+    /// It works on a Task and reads the project's code through Sei. It is no Bot's then.
+    pub reads: bool,
     /// A question that leaves no trace: not even Sei's tools, and the vendor keeps no thread.
     pub aside: bool,
     pub prompt: String,
@@ -357,7 +359,7 @@ impl TurnSpec {
     fn tools(&self) -> Vec<diary::Tool> {
         match self.aside {
             true => Vec::new(),
-            false => diary::tools(self.delegates),
+            false => diary::tools(self.delegates && !self.reads, self.reads),
         }
     }
 
@@ -560,7 +562,8 @@ impl Runtime {
             });
         }
         if spec.delegates && !matches!(spec.engine, Engine::Codex | Engine::Claude) {
-            let why = "a Bot runs on codex or claude, whose own tools can be turned off";
+            let why =
+                "without tools of its own it runs on codex or claude, where they can be turned off";
             return Err(unavailable(io::Error::other(why)));
         }
         if cfg!(windows) && !matches!(spec.engine, Engine::Codex) {

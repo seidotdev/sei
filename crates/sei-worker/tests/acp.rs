@@ -14,6 +14,7 @@ async fn an_engine_without_a_sandbox_is_refused_before_anything_starts() {
         let spec = TurnSpec {
             attached: Vec::new(),
             delegates: false,
+            reads: false,
             aside: false,
             engine: Engine::OpenCode,
             launch: None,

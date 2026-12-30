@@ -63,7 +63,9 @@ def held(params):
 mode = os.environ.get("FAKE_CODEX", "edit")
 cwd = os.getcwd()
 # A Bot is given none of a project's variables.
-a_bot = os.path.basename(os.path.dirname(cwd)) == "bots"
+a_bot = os.path.basename(os.path.dirname(cwd)) in ("bots", "reading")
+# Neither is work that only reads, which has one more tool and hands nothing to anybody.
+reads = os.path.basename(os.path.dirname(cwd)) == "reading"
 # A question that leaves no trace.
 aside = a_bot and os.path.basename(cwd) == "aside"
 # Sei tries it out. Like the real one it does then what the model says.
@@ -471,7 +473,7 @@ for line in sys.stdin:
         reviewer = state("reviewer") or message["params"].get("approvalsReviewer")
         policy = state("policy") or message["params"].get("approvalPolicy")
         given = message["params"]
-        its_tools = {"sei_board", "sei_propose_task"} & {t["name"] for t in given.get("dynamicTools", [])}
+        its_tools = {"sei_board", "sei_propose_task", "sei_project_tool", "sei_session_message"} & {t["name"] for t in given.get("dynamicTools", [])}
         others = (given.get("config") or {}).get("web_search") != "disabled" or given.get("environments") != []
         its_own.update((t["name"], None) for t in given.get("dynamicTools", []))
         features = (given.get("config") or {}).get("features") or {}
@@ -487,7 +489,9 @@ for line in sys.stdin:
                 f.write("[projects.%s]\ntrust_level = \"trusted\"\n" % json.dumps(cwd))
         if on_trial:
             pass
-        elif len(its_tools) != (2 if a_bot and not aside else 0) or a_bot and others:
+        elif reads and (its_tools or others or "sei_code" not in its_own):
+            sys.exit("a thread that only reads was offered the wrong tools")
+        elif not reads and len(its_tools & {"sei_board", "sei_propose_task"}) != (2 if a_bot and not aside else 0) or a_bot and others:
             sys.exit("a thread was offered the wrong tools")
         if not on_trial and aside != bool(given.get("ephemeral")) or aside and given["dynamicTools"]:
             sys.exit("a private question was not kept private")

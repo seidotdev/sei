@@ -84,6 +84,7 @@ mod plugins;
 mod pool;
 mod upcast;
 mod usage;
+mod ways;
 mod writer;
 
 pub use migrate::DATABASE_VERSION;

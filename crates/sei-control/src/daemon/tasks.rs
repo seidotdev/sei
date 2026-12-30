@@ -9,7 +9,7 @@ use sei_types::{
     schema::WorkItemKind,
     store::{
         AtLimit, DelegatedSession, DueStep, GateAnswer, NextStep, QUESTION, RunRequest, RunState,
-        When, WorkItemChange, WorkItemDraft, WorkItemView,
+        Way, When, WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
 use std::time::SystemTime;
@@ -104,6 +104,7 @@ async fn make(
         check,
         ongoing: params["ongoing"] == true,
         copied_from: item(params, "copied_from")?,
+        how: crate::ways::asked(&shared.store, params, project).await?,
     };
     let id = match from {
         Some(program) => shared.store.submit_work_item(program, &draft).await?,
@@ -447,6 +448,15 @@ async fn accept(
             "a candidate of a race works in a checkout of its own, from where the race began",
         ));
     }
+    if task.way.is_some() {
+        crate::ways::alone(params)?;
+        if !(params["on"].is_null() && params["workspace_id"].is_null()) {
+            return Err(invalid(
+                "a Task that only looks into something has a place of its own, from the commit that \
+                 the project is at",
+            ));
+        }
+    }
     let (ready, choice) = match task.session_id {
         Some(session) => {
             let summary = resolve(&shared.store, &session.to_string()).await?;
@@ -462,12 +472,35 @@ async fn accept(
             let ready = continuation(shared, summary, choice.clone(), params).await?;
             (ready, choice)
         }
+        None if task.way == Some(Way::Reads) => {
+            let choice = match (&task.worker, params["harness"].as_str()) {
+                (Some(named), None) => named.choice.clone(),
+                (_, harness) => Choice {
+                    provider: harness.unwrap_or("codex").to_owned(),
+                    model: model(params)?,
+                },
+            };
+            crate::ways::reader(&choice.provider)?;
+            let commit = begins(shared, project, task_id).await?;
+            let workspace = folder(shared, project, &task).await?;
+            let ready = reads(shared, project, &workspace, choice.clone(), commit).await?;
+            (ready, Some(choice))
+        }
         None => {
             let choice = Choice {
                 provider: params["harness"].as_str().unwrap_or("codex").to_owned(),
                 model: model(params)?,
             };
+            // Nobody else does it in the place of who was named.
+            let choice = match &task.worker {
+                Some(named) if params["harness"].is_null() => named.choice.clone(),
+                _ => choice,
+            };
             let choice = seat.as_ref().map_or(choice, |seat| seat.choice.clone());
+            let begins = match task.way {
+                Some(_) => Some(begins(shared, project, task_id).await?),
+                None => None,
+            };
             let (requested, redactor) = approved_env(shared, project, params).await?;
             let existing = match wanted.or(task.workspace_id) {
                 Some(id) => Some(shared.store.workspace(id).await?),
@@ -483,6 +516,7 @@ async fn accept(
                 None => None,
             };
             let early = early.or(seat.as_ref().map(|s| (s.start.clone(), s.sandbox)));
+            let early = early.or(begins.clone().map(|commit| (commit, true)));
             let sandbox =
                 params["sandbox"] == true || early.as_ref().is_some_and(|(_, sandbox)| *sandbox);
             let sandboxed = existing.as_ref().map_or(sandbox, sandboxed);
@@ -516,6 +550,7 @@ async fn accept(
                 instructions,
                 told: None,
                 allow: Vec::new(),
+                reads: None,
             };
             let workspace = Some(workspace.workspace_id);
             let ready = Ready {
@@ -577,6 +612,38 @@ async fn accept(
         joined: None,
     });
     Ok((result, launch))
+}
+
+/// The commit that the next run of a Task begins at which only looks into something.
+async fn begins(shared: &Shared, project: ProjectId, id: WorkItemId) -> Result<String, SeiError> {
+    let root = std::path::PathBuf::from(shared.store.project(project).await?.root_path);
+    let head = race::disk(move || {
+        sei_worker::delivery::commit_at(&root, "HEAD")?
+            .ok_or_else(|| std::io::Error::other("the project has no commit to look at yet"))
+    });
+    shared.store.begins_at(id, &head.await?).await
+}
+
+/// The empty folder that a Task works in which has no files.
+async fn folder(
+    shared: &Shared,
+    project: ProjectId,
+    task: &WorkItemView,
+) -> Result<sei_types::store::WorkspaceView, SeiError> {
+    let at = shared.path.join("reading").join(&task.id);
+    let asked = sei_types::store::WorkspaceCreate {
+        idempotency_key: format!("reads/{}", task.id),
+        project_id: project,
+        title: task.title.clone(),
+        kind: CheckoutKind::Directory,
+        root_path: at.to_string_lossy().into_owned(),
+        branch: None,
+        base_ref: None,
+        managed: false,
+        repos: None,
+    };
+    use sei_store::WorkspaceStore;
+    (shared.store.create_workspace(&StoreCaller::Host, &asked)).await
 }
 
 /// What a later step, or a later daemon, needs to go on with a run. Names of variables, never

@@ -113,9 +113,10 @@ fn uses(db: &Connection, turn: &str) -> Result<Option<ProjectId>> {
             "SELECT a.project_id FROM agents a JOIN physical_sessions s ON s.id=a.active_physical_session_id
              WHERE s.id=? AND s.status='delivering' AND a.kind='session' AND a.status='running' AND a.deleted_at IS NULL
                AND a.project_id IS NOT NULL AND NOT {}
-               AND NOT EXISTS(SELECT 1 FROM work_items w WHERE w.bound_agent_id=a.id AND {})",
+               AND NOT EXISTS(SELECT 1 FROM work_items w WHERE w.bound_agent_id=a.id AND ({} OR {}))",
             results::HEARD,
-            results::OUTSIDE
+            results::OUTSIDE,
+            super::ways::IS
         ))?
         .query_row([turn], |r| r.get(0))
         .optional()?;

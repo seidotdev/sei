@@ -1918,6 +1918,72 @@ pub struct WorkItemDraft {
     /// The Task that its text is from. It has nothing else of that one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copied_from: Option<crate::id::WorkItemId>,
+    #[serde(skip_serializing_if = "How::is_plain")]
+    pub how: How,
+}
+
+/// What a Task is for, if it is not ordinary work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    /// It looks at the code of one commit, and has no shell, no network and no other tools.
+    Reads,
+    /// It builds and tests in a sandbox of its own, whose files are never delivered.
+    Tries,
+}
+
+/// Who is to do a Task, and nobody in their place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    #[serde(flatten)]
+    pub choice: Choice,
+    /// The Bot whose rules it goes by, such as `@reviewer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+}
+
+/// How a Task is carried out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct How {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub way: Option<Way>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Named>,
+    /// What the Bot that was named goes by, added to the objective.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
+    /// All with this name are asked the same, and work without seeing what the others found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apart: Option<String>,
+    /// It waits for these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<crate::id::WorkItemId>,
+    /// It gets what these handed in, if there is something by then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refers: Vec<crate::id::WorkItemId>,
+}
+
+impl How {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Another Task that one waits for, or would like to know from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Need {
+    pub work_item_id: String,
+    pub project_id: Option<String>,
+    /// Nothing if somebody outside wrote it.
+    pub title: Option<String>,
+    /// The Task cannot do without it.
+    pub needed: bool,
+    /// `done`, or why there is nothing: `proposed`, `not_started`, `at_work`, `not_accepted`,
+    /// `failed`, `given_up` or `rejected`.
+    pub state: String,
+    /// What it handed in last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 /// What a person changes about what a Task or a Goal says. An empty text takes it away.
@@ -2831,6 +2897,13 @@ pub struct WorkItemView {
     pub origins: Vec<Origin>,
     /// The results that its next run works from.
     pub inputs: Vec<WorkInput>,
+    /// Nothing for ordinary work.
+    pub way: Option<Way>,
+    /// Who was named to do it.
+    pub worker: Option<Named>,
+    /// It works without seeing what others found who are asked the same.
+    pub apart: bool,
+    pub needs: Vec<Need>,
 }
 
 /// One result that a Task works from, in the version that somebody chose.
@@ -3301,6 +3374,11 @@ pub trait FailureStore {
 
 /// Tasks, and the runs that carry them out one at a time in the Task's own Session.
 pub trait TaskStore {
+    /// The commit that the next run of a Task that is no ordinary work begins at: `head`, unless
+    /// that was settled before.
+    async fn begins_at(&self, task: crate::id::WorkItemId, head: &str) -> StoreResult<String>;
+    /// What the Task of this Session is for, if it is no ordinary work, and at which commit.
+    async fn way(&self, session: AgentId) -> StoreResult<Option<(Way, Option<String>)>>;
     async fn create_work_item(
         &self,
         caller: &StoreCaller,
@@ -5022,6 +5100,8 @@ pub struct Proposal {
     /// The shared results that the Task works from, each in exactly this version.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<String>,
+    #[serde(skip_serializing_if = "How::is_plain")]
+    pub how: How,
 }
 
 /// How far an emergency stop reaches.

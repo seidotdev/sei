@@ -61,6 +61,9 @@ struct Activity {
     /// See [`harness::TurnSpec::delegates`].
     #[serde(default)]
     delegates: bool,
+    /// See [`harness::TurnSpec::reads`].
+    #[serde(default)]
+    reads: bool,
     /// See [`harness::TurnSpec::aside`].
     #[serde(default)]
     aside: bool,
@@ -582,6 +585,7 @@ async fn work(
         ),
         cwd: activity.cwd,
         delegates,
+        reads: activity.reads,
         aside: activity.aside,
         prompt: activity.prompt,
         attached: activity.attached,

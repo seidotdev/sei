@@ -18,8 +18,12 @@ pub struct Tool {
 /// answers take their time, so they come by themselves.
 pub const SHARED: &str = "sei_project_tool";
 
-/// `delegates` adds what a Bot works with, which has no files and no shell.
-pub fn tools(delegates: bool) -> Vec<Tool> {
+/// How work that only reads gets at the project's code.
+pub const CODE: &str = "sei_code";
+
+/// `delegates` adds what a Bot works with, which has no files and no shell. Work that only `reads`
+/// has none either, and reaches nobody.
+pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
     let schema = |properties: Value, required: &[&str]| {
         json!({ "type": "object", "properties": properties, "required": required,
             "additionalProperties": false })
@@ -99,6 +103,25 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 &["title", "summary"],
             ),
         });
+    }
+    if reads {
+        tools.push(Tool {
+            name: CODE,
+            description: "Read the project's code as it is in the one commit that this Task is about. \
+                With `find`, lists the lines that have it, in all files or below `path`. With `path` \
+                alone, shows that file, or what is in that folder; without either, the top folder. \
+                Nothing can be changed or run.",
+            schema: schema(
+                json!({
+                    "path": text("A file or folder, such as `src/main.rs`"),
+                    "find": text("What to look for, as an extended regular expression"),
+                    "from": number("The first line of the file to show, 1 for its start"),
+                }),
+                &[],
+            ),
+        });
+    }
+    if !delegates && !reads {
         tools.push(Tool {
             name: "sei_session_message",
             description: "Say something to the agent of another Session that the user linked to \
@@ -212,6 +235,21 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                         "rules": { "type": "array", "items": { "type": "string" }, "maxItems": 5,
                             "description": "Your files, such as `style.md`, that the agent has to keep to as \
                                 well. It knows nothing of your own rules otherwise. The user sees them" },
+                        "way": { "type": "string", "enum": ["reads", "tries"],
+                            "description": "Only if nothing is to be changed: `reads` looks at the code of one \
+                                commit and runs nothing, `tries` may build and test in a sandbox that is \
+                                thrown away. Neither delivers code; what it finds is its result" },
+                        "with": text("Only if the user named who is to do it: a harness, such as `codex` or \
+                            `claude:opus`, or a Bot whose rules count, such as `@reviewer`. Nobody else \
+                            does it then"),
+                        "apart": text("Only with `way`, if several are to answer the same without knowing of \
+                            each other: the same name for each, with exactly the same text, end and inputs. \
+                            You get to see what they found once all are done"),
+                        "needs": { "type": "array", "items": { "type": "string" }, "maxItems": 10,
+                            "description": "The IDs of Tasks that must be accepted before this may start" },
+                        "refers": { "type": "array", "items": { "type": "string" }, "maxItems": 10,
+                            "description": "The IDs of Tasks whose results help but are not waited for. The agent \
+                                is told which of them have none" },
                         "check": text("Only if sei_board named several checks in `waiting`: the \
                             ID of the one that this came of"),
                         "object": text("Only for what a check found, together with `version` and \
@@ -393,7 +431,11 @@ fn own_name(name: &str) -> &str {
 /// Whether a vendor's name for a tool means one of these.
 pub fn ours(name: &str) -> bool {
     let name = own_name(name);
-    (tools(true).iter().chain(&tools(false))).any(|tool| tool.name == name)
+    (tools(true, false)
+        .iter()
+        .chain(&tools(false, true))
+        .chain(&tools(false, false)))
+    .any(|tool| tool.name == name)
 }
 
 /// What to keep of an answer that is a copy of something which can be erased or taken back.

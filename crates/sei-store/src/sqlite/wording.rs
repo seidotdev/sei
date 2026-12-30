@@ -1,5 +1,5 @@
 //! A person changes what a Task or a Goal says. Every run keeps the text that it began with.
-use super::{Result, StoreError, duties, graph, patrols, project::NOW, race, runs::against};
+use super::{Result, StoreError, duties, graph, patrols, project::NOW, race, runs::against, ways};
 use rusqlite::Transaction;
 use sei_types::store::Wording;
 
@@ -14,12 +14,16 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
         (cancelling.as_str(), graph::CANCELLING),
         (race::IS.0, alike),
         (race::UNPICKED.0, alike),
+        ways::APART,
     ];
     if new.verify.is_some() {
         reasons.push((
             "w.kind='goal' OR w.execution_mode='wake_bot'",
             "only a Task that delivers something has a check of its own",
         ));
+    }
+    if new.verify.is_some() {
+        reasons.push(("w.way='reads'", ways::READS_ONLY));
     }
     if new.ongoing.is_some() {
         reasons.push((

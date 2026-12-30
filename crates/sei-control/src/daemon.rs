@@ -29,7 +29,7 @@ use std::{
 };
 use tokio::sync::{Notify, broadcast::error::RecvError};
 
-pub(crate) use race::candidates;
+pub(crate) use race::{candidates, harness};
 pub(crate) use review::named as reviewer;
 mod accounts;
 mod aside;
@@ -1876,6 +1876,16 @@ struct Place {
     /// Digests of what somebody approved for the next turn only.
     #[serde(default)]
     allow: Vec<String>,
+    /// Set for work that only reads the code of this commit.
+    #[serde(default)]
+    reads: Option<String>,
+}
+
+impl Place {
+    /// Its harness gets no tools but Sei's.
+    fn bare(&self) -> bool {
+        self.project.is_none() || self.reads.is_some()
+    }
 }
 
 /// Start the turn in its own task. It holds a keep-alive slot until it is settled, and it
@@ -2049,6 +2059,10 @@ async fn one_turn(
         host.bot = Some(approved_env(shared, None, &Value::Null).await?.1);
     } else {
         host.clean = Some(approved_env(shared, place.project, &Value::Null).await?.1);
+    }
+    if let (Some(project), Some(commit)) = (place.project, &place.reads) {
+        let root = shared.store.project(project).await?.root_path;
+        host.code = Some((root.into(), commit.clone()));
     }
     // The Session is running, so facts an older process leaves wait until it is settled.
     let mut left = Vec::new();
@@ -2302,10 +2316,16 @@ async fn run_turn(
         return not_sent(&e.message);
     }
     // A Bot runs on the harness's own login. A project's credentials are for work in it.
-    let grants = match place.project {
+    let mut grants = match place.project {
         Some(project) => shared.store.outbound(project).await?,
         None => Vec::new(),
     };
+    if sei_store::TaskStore::way(&shared.store, session.session_id)
+        .await?
+        .is_some()
+    {
+        grants.retain(|grant| grant.as_str().starts_with("llm:"));
+    }
     let mut wanted = shared.proxy.wanted(&place.choice.provider, &grants);
     // Before the end of the history is read: it may say there who pays.
     let account = match place.project.is_some() && !shared.proxy.lanes().is_empty() {
@@ -2351,7 +2371,7 @@ async fn run_turn(
         Some(there) => Hold::There(there.copy.remote.clone(), there.name.clone()),
         None => {
             let apart = sei_types::sandbox::place(Path::new(&cwd)).is_some();
-            Hold::of(place.project, apart)
+            Hold::of(place.project.filter(|_| !place.bare()), apart)
         }
     };
     // Whoever is signed in counts only where the harness has a login of its own.
@@ -2503,7 +2523,7 @@ async fn run_turn(
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "engine": engine, "launch": launch,
             "instructions": place.instructions,
-            "delegates": place.project.is_none(), "lent": servers,
+            "delegates": place.bare(), "reads": place.reads.is_some(), "lent": servers,
             "program": program, "allow": place.allow,
             "run_marker": session.physical_session_id, "limits": shared.turn_limits,
             "head": { "segment_id": head.head_segment_id, "path_version": head.path_version,
@@ -3966,6 +3986,7 @@ async fn accept_exec(
                 instructions,
                 told: None,
                 allow: Vec::new(),
+                reads: None,
             },
             joined: None,
         }),
@@ -4137,8 +4158,16 @@ async fn continuation(
     let project = summary.project_id.ok_or_else(|| gone("project"))?;
     let workspace = summary.workspace_id.ok_or_else(|| gone("workspace"))?;
     let workspace = shared.store.workspace(workspace).await?;
-    let (requested, redactor) = approved_env(shared, project, params).await?;
     let choice = choice.unwrap_or(summary.next);
+    let way = sei_store::TaskStore::way(&shared.store, summary.session_id).await?;
+    if way.is_some() {
+        crate::ways::alone(params)?;
+    }
+    if let Some((sei_types::store::Way::Reads, commit)) = way {
+        let commit = commit.ok_or_else(|| gone("commit"))?;
+        return reads(shared, project, &workspace, choice, commit).await;
+    }
+    let (requested, redactor) = approved_env(shared, project, params).await?;
     let sandboxed = sandboxed(&workspace);
     let (program, instructions) =
         prepare(shared, project, &choice.provider, sandboxed, params).await?;
@@ -4153,6 +4182,39 @@ async fn continuation(
             instructions,
             told: None,
             allow: Vec::new(),
+            reads: None,
+        },
+        redactor,
+        workspace: Some(workspace.workspace_id),
+    })
+}
+
+/// What a turn runs with that only reads the code of `commit`: an empty folder, and no other tools
+/// than Sei's.
+async fn reads(
+    shared: &Shared,
+    project: ProjectId,
+    workspace: &sei_types::store::WorkspaceView,
+    choice: Choice,
+    commit: String,
+) -> Result<Ready, SeiError> {
+    crate::ways::reader(&choice.provider)?;
+    let (_, redactor) = approved_env(shared, project, &Value::Null).await?;
+    let (program, _) = prepare(shared, None, &choice.provider, false, &Value::Null).await?;
+    let own = instructions(shared, Some(project)).await?;
+    sei_os::fs::home(Path::new(&workspace.root_path)).map_err(internal)?;
+    Ok(Ready {
+        place: Place {
+            project: Some(project),
+            checkout: None,
+            cwd: workspace.root_path.clone(),
+            requested: Vec::new(),
+            choice,
+            program,
+            instructions: Some(crate::ways::told(&commit, own)),
+            told: None,
+            allow: Vec::new(),
+            reads: Some(commit),
         },
         redactor,
         workspace: Some(workspace.workspace_id),

@@ -353,6 +353,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             _ => None,
         };
         let inputs = super::inputs::of(db, &row.id)?;
+        let how = super::ways::shown(db, &row.id)?;
         cards.push(versioned(FeedCard {
             card_id: row.id.clone(),
             kind: kind.into(),
@@ -364,7 +365,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             session_id: row.session,
             lead: row.lead,
             options,
-            details: json!({ "objective": row.objective, "done_when": row.done_when, "inputs": inputs,
+            details: json!({ "objective": row.objective, "done_when": row.done_when, "inputs": inputs, "how": how,
                 "reworded": reworded, "evidence": shown, "proof": proof, "unchecked": unchecked, "refused_before": refused, "follows": row.follows, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,

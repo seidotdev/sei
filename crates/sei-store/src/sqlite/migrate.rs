@@ -356,7 +356,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 40] = [
+const LATER: [&str; 41] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -397,6 +397,7 @@ const LATER: [&str; 40] = [
     include_str!(concat!(env!("OUT_DIR"), "/0039_work_origins.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0040_work_inputs.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0041_bot_files.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0042_ways.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -899,7 +900,13 @@ mod tests {
         assert_eq!(old.len(), 2);
 
         let pool = super::super::StorePool::open(&home).unwrap();
-        assert_eq!(rows(&home, &SET_UP), before);
+        let after = || {
+            let mut after = rows(&home, &SET_UP);
+            // What is new comes behind the columns that there were.
+            (after.iter_mut().zip(&before)).for_each(|(now, old)| now.truncate(old.len()));
+            after
+        };
+        assert_eq!(after(), before);
         let marked = |key: &String| format!("x25519:{key}");
         let expected: Vec<_> = (old.iter())
             .map(|(id, key, host)| (id.clone(), marked(key), host.as_ref().map(marked)))
@@ -937,7 +944,7 @@ mod tests {
             })
             .unwrap()
         );
-        assert_eq!(rows(&home, &SET_UP), before);
+        assert_eq!(after(), before);
 
         // The time of the answer and of the schedule comes.
         Connection::open(home.join("sei.db"))

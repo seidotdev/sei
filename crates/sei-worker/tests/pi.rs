@@ -26,6 +26,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
     let spec = TurnSpec {
         attached: Vec::new(),
         delegates: false,
+        reads: false,
         aside: false,
         engine: Engine::Pi,
         launch: None,

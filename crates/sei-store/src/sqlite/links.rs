@@ -3,7 +3,7 @@
 use super::{
     Result, StoreError, StorePool, authorization, estop, handoff,
     project::{NOW, new_id},
-    queue, session,
+    queue, session, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -108,6 +108,14 @@ fn send(
         return Ok(answers);
     }
     let target = to.to_string();
+    for one in [&from, &target] {
+        if ways::of_session(tx, one)?.is_some() {
+            return Err(StoreError::CannotRun(
+                "one of the two only looks into something by itself, so it hands in what it found and \
+                 talks to nobody",
+            ));
+        }
+    }
     if !linked(tx, &from, &target)? {
         return Err(StoreError::CannotRun(
             "the user has not linked that Session to this one",

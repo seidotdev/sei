@@ -851,3 +851,34 @@ fn a_race_that_a_bot_asked_for_waits_for_you_and_runs_in_sandboxes() {
         .collect();
     assert_eq!(made.len(), 2, "each had a sandbox of its own");
 }
+
+#[test]
+fn work_that_only_tries_has_a_sandbox_and_no_service_and_leaves_nothing_behind() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let script = json!([{ "sh": "echo tried >tried.txt && cat tried.txt" }]);
+    let objective = format!("fake:web {script}");
+    let new = [
+        "tasks",
+        "create",
+        "--project",
+        &project,
+        "--objective",
+        &objective,
+    ];
+    let made = done(home, &[&new[..], &["--way", "tries", "Try it"]].concat());
+    let task = made["work_item_id"].as_str().unwrap();
+    let given = refused(home, &["tasks", "run", task, "--pass-env", "FAKE_CODEX"]);
+    assert!(given.contains("gets no variables"), "{given}");
+    done(home, &["tasks", "run", task]);
+    let made = walk(&home.join("space"));
+    let one = |name: &str| made.iter().find(|file| file.ends_with(name)).unwrap();
+    assert!(one("tried.txt").to_string_lossy().contains("/sandboxes/"));
+    assert!(!home.join("demo/tried.txt").exists());
+    let said: Value = serde_json::from_slice(&fs::read(one("turns.log.web")).unwrap()).unwrap();
+    assert_eq!(said["answers"][0]["status"], 0, "{said}");
+    // The project may use a service, and this may not.
+    let all = said["environment"].to_string();
+    assert!(!all.contains("SEI_SVC_"), "{all}");
+    refused(home, &["tasks", "deliver", task]);
+}

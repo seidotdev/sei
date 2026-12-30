@@ -184,6 +184,28 @@ sei tasks pick <candidate-id> --seen <version>
 
 A Bot can suggest a race too. It has to name a budget, always waits for your approval, and every candidate then runs in a [sandbox](../cli/commands.md#sandboxes).
 
+### Look into something without changing it
+
+Not every Task has to change files. Two kinds never deliver anything; what they find is their result.
+
+```bash
+sei tasks create --project api --way reads --with claude:opus "Which lock is too wide?"
+sei tasks create --project api --way tries --objective "Measure a lock per project" "Try it"
+```
+
+- **`--way reads` only reads.** The agent sees the code of one commit, the one your project is at when the first run starts. It has no shell, no network, no files to write, and none of your credentials. It runs on Codex or Claude Code, whose own tools can be turned off.
+- **`--way tries` may build and test.** It always works in a [sandbox](../cli/commands.md#sandboxes) that starts from that commit, without your variables and without the services the project may use. If the sandbox cannot be made, it does not run at all.
+
+Changes that you have not committed are in neither of them.
+
+**Name who does it.** `--with` takes a harness and a model, or a Bot such as `@reviewer`, whose specialty the agent then follows. Nobody else takes its place: if that one cannot run, the Task waits for you.
+
+**Ask several without letting them copy each other.** Give Tasks with the same text the same name with `--apart`. None of them, and nobody else, sees what one found until each of them is done. Then Sei shows every answer as it was given, also those that disagree. How many say the same decides nothing.
+
+**Say what a Task needs, and what only helps it.** `--depends-on` waits until the other Task is accepted. `--refers-to` does not wait. The agent and the card name everything that was still missing, so that you can see what an answer was given without.
+
+A Bot can suggest all of this. If it names somebody, or suggests more than one Task at once, it waits for your approval.
+
 ### Let another model look at it
 
 A check only finds what it looks for. For work that matters more, let a model that had no part in it look too:

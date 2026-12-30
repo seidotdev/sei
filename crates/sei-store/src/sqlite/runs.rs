@@ -3,7 +3,7 @@ use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
     estop, failures, feed, graph, handoff, inputs, origins, patrols,
     project::{NOW, new_id},
-    race, review, schedule, seal, session, steps,
+    race, review, schedule, seal, session, steps, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -14,7 +14,7 @@ use sei_types::{
         AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueRun, DueStep, GateAnswer,
         GateAnswered, GateView, GoalView, HandOver, Most, MutualWait, NextStep, RunRequest,
         RunStarted, RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore,
-        TurnSettlement, WorkItemChange, WorkItemDraft, WorkItemView,
+        TurnSettlement, Way, WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -162,6 +162,10 @@ pub(super) fn create(
             &whole,
             &[
                 (&cancelling, graph::CANCELLING),
+                (
+                    ways::IS,
+                    "a Task that only looks into something is not split up; make another one",
+                ),
                 (race::IS.0, alone),
                 (race::UNPICKED.0, alone),
             ],
@@ -254,6 +258,7 @@ pub(super) fn create(
     for on in &new.depends_on {
         graph::depend(tx, &own, &on.to_string())?;
     }
+    ways::set(tx, &own, &new.how, &project, None)?;
     if new.ongoing || new.copied_from.is_some() {
         let mut kept = super::race::load(tx, &own)?;
         kept.ongoing = new.ongoing;
@@ -288,6 +293,8 @@ struct Runnable {
     definition: Value,
     /// What it works from, as it is told.
     material: Option<String>,
+    /// What other Tasks handed in for it, and what is missing.
+    handed: Option<String>,
 }
 
 impl Runnable {
@@ -297,6 +304,7 @@ impl Runnable {
             self.objective.clone(),
             (self.done_when.as_ref()).map(|done| format!("It is done when:\n{done}")),
             self.material.clone(),
+            self.handed.clone(),
             schedule::tell(&self.definition["events"]),
         ]
         .into_iter()
@@ -454,6 +462,7 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
                 owner: r.get(11)?,
                 definition: Value::Null,
                 material: None,
+                handed: None,
             };
             task.definition = json!({
                 "title": task.title, "objective": task.objective, "done_when": task.done_when,
@@ -468,7 +477,23 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
     if task.material.is_some() {
         task.definition["inputs"] = kept;
     }
+    let project = project_of(tx, &id)?;
+    let handed = ways::handed(tx, &id, &project)?;
+    task.handed = ways::tell(tx, &project, &handed)?;
+    if task.handed.is_some() {
+        task.definition["handed"] = handed;
+    }
+    if let Some(base) = ways::base(tx, &id)? {
+        task.definition["base"] = json!(base);
+    }
     Ok(task)
+}
+
+fn project_of(db: &Connection, id: &str) -> Result<String> {
+    let of = db.query_row("SELECT project_id FROM work_items WHERE id=?", [id], |r| {
+        r.get(0)
+    })?;
+    Ok(of)
 }
 
 /// A bound Session that can take another turn now. A new run opens one that was archived again.
@@ -542,6 +567,7 @@ fn retried(tx: &Transaction<'_>, id: &str, run: &str, task: &mut Runnable) -> Re
     task.objective = text("objective");
     task.done_when = text("done_when");
     task.material = inputs::tell(tx, id, &frozen["inputs"])?;
+    task.handed = ways::tell(tx, &project_of(tx, id)?, &frozen["handed"])?;
     if canonical_content_sha256(&json!(task.prompt()))? != input {
         return Err(StoreError::CannotRun(
             "what this run was given was purged; run the Task again instead",
@@ -580,6 +606,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         return Ok(original);
     }
     let mut task = runnable(tx, req.task_id)?;
+    ways::is_for(tx, &req.task_id.to_string(), req.choice.as_ref())?;
     if req.retry.is_none() {
         let over = "g.lifecycle='completing' AND w.trigger_config_json IS NOT NULL";
         let why = "this Task ran at set times, and its Goal has ended, so it gets no other run";
@@ -920,6 +947,10 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             copied_from: None,
             origins: Vec::new(),
             inputs: Vec::new(),
+            way: None,
+            worker: None,
+            apart: false,
+            needs: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -935,6 +966,8 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         (view.ongoing, view.copied_from) = (kept.ongoing, kept.copied_from);
         view.origins = origins::of(db, &view.id)?;
         view.inputs = inputs::of(db, &view.id)?;
+        (view.way, view.worker, view.apart) = ways::of(db, &view.id)?;
+        view.needs = ways::needs(db, &view.id)?;
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs
@@ -953,6 +986,14 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
 }
 
 impl TaskStore for StorePool {
+    async fn begins_at(&self, task: WorkItemId, head: &str) -> StoreResult<String> {
+        self.way_begins(task, head).await
+    }
+
+    async fn way(&self, session: AgentId) -> StoreResult<Option<(Way, Option<String>)>> {
+        self.way_of(session).await
+    }
+
     async fn create_work_item(
         &self,
         caller: &StoreCaller,

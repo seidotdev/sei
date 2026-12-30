@@ -5,7 +5,8 @@ use sei_store::{
     DeviceStore, DutyStore, EffectStore, FailureStore, FeedStore, FileStore, FlowStore, HostStore,
     LimitStore, LinkStore, MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore,
     PurgeStore, PushStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore,
-    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, ToolStore,
+    WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -18,6 +19,7 @@ use sei_types::{
     },
     limit::{Reached, Window},
     memory::{Memory, MemoryChange, NewNote, Note},
+    policy::OutboundGrant,
     schema::{
         ActorKind, BotRole, CheckoutKind, DiaryChannel, ProjectKind, QueueItemStatus, TrustRole,
         WorkItemKind,
@@ -26,14 +28,15 @@ use sei_types::{
         BotChange, BotDraft, BotView, CallAnswer, CallProof, Cause, ChannelDraft, ChannelEvent,
         Choice, ConflictSide, ContextReset, CutPoint, DelegatedSession, DeliveryIntent, DiaryQuery,
         DraftChange, DraftEdit, DraftView, DueFlow, EffectClaim, EffectIntent, EventFact,
-        FailureNote, FeedCard, Finding, GateAnswer, GateAnswered, Incoming, InputOrigin, Judged,
-        Lane, Maker, Most, NewCall, NewEvent, NewFinding, NextPart, NextStep, PanelButton,
-        PanelContent, PanelView, PartFact, PluginContent, ProjectRegistration, Proposal, Proposed,
-        PurgeRequest, PurgeTarget, PushRegistration, PushState, QueueInput, RaceStart, ResultPage,
-        Review, RoundEnd, Rule, RunRequest, RunStarted, Schedule, SessionDelegation,
-        SessionResumption, SessionRewind, Shared, SharedResult, SliceReader, Stepped, StopScope,
-        StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial, TurnSettlement, Verdict,
-        VerificationFact, When, Woken, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        FailureNote, FeedCard, Finding, GateAnswer, GateAnswered, How, Incoming, InputOrigin,
+        Judged, Lane, Maker, Most, Named, NewCall, NewEvent, NewFinding, NextPart, NextStep,
+        PanelButton, PanelContent, PanelView, PartFact, PluginContent, ProjectRegistration,
+        Proposal, Proposed, PurgeRequest, PurgeTarget, PushRegistration, PushState, QueueInput,
+        RaceStart, ResultPage, Review, RoundEnd, Rule, RunRequest, RunStarted, Schedule,
+        SessionDelegation, SessionResumption, SessionRewind, Shared, SharedResult, SliceReader,
+        Stepped, StopScope, StoppedTurn, StoreCaller, Subject, Takeover, Timing, Trial,
+        TurnSettlement, Verdict, VerificationFact, Way, When, Woken, Wording, WorkItemChange,
+        WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -192,6 +195,7 @@ impl Space {
                 race: Vec::new(),
                 budget: None,
                 quotes: Vec::new(),
+                how: Default::default(),
             },
         ))
     }
@@ -329,6 +333,7 @@ fn task(s: &Space, key: &str) -> WorkItemDraft {
         check: None,
         ongoing: false,
         copied_from: None,
+        how: Default::default(),
     }
 }
 
@@ -937,6 +942,7 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
         race: vec![codex(); 2],
         budget,
         quotes: Vec::new(),
+        how: Default::default(),
     };
     let ask =
         |key: &str, with: &Proposal| block_on(s.pool.propose(turn.physical_session_id, key, with));
@@ -1318,6 +1324,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
                 check: None,
                 ongoing: false,
                 copied_from: None,
+                how: Default::default(),
             },
         ))
         .unwrap()
@@ -2435,6 +2442,7 @@ fn what_may_start_by_itself_settles_a_duty_only_once_it_runs() {
             race: Vec::new(),
             budget: None,
             quotes: Vec::new(),
+            how: Default::default(),
         };
         let fix = block_on((s.pool).propose(turn.physical_session_id, version, &new)).unwrap();
         s.through(&turn, &[&duty[0]], &fix.to_string()).unwrap();
@@ -4052,6 +4060,7 @@ fn a_bot_woken_for_two_checks_says_which_one_its_suggestion_is_for() {
         race: Vec::new(),
         budget: None,
         quotes: Vec::new(),
+        how: Default::default(),
     };
     let fix = block_on(s.pool.propose(turn.physical_session_id, "1", &named)).unwrap();
     assert_eq!(s.looked(checks[1]).tasks, [fix.to_string()]);
@@ -10137,6 +10146,7 @@ impl Space {
             race: Vec::new(),
             budget: None,
             quotes: quotes.iter().map(ToString::to_string).collect(),
+            how: Default::default(),
         };
         block_on(self.pool.propose(turn.physical_session_id, title, &new))
     }
@@ -10475,6 +10485,7 @@ fn a_bot_takes_a_newer_version_only_where_it_may_start_work_by_itself() {
             race: Vec::new(),
             budget: None,
             quotes: Vec::new(),
+            how: Default::default(),
         };
         block_on(s.pool.propose(turn.physical_session_id, title, &new))
     };
@@ -10845,4 +10856,212 @@ fn only_the_owner_changes_how_a_bot_works_and_that_allows_it_nothing() {
     s.end(&turn, Outcome::Succeeded);
     s.erase(&turn);
     assert!(card().is_none());
+}
+
+fn way(s: &Space, key: &str, how: How) -> WorkItemDraft {
+    WorkItemDraft {
+        objective: Some("Which lock is too wide?".into()),
+        how,
+        ..task(s, key)
+    }
+}
+
+fn apart(name: &str) -> How {
+    How {
+        way: Some(Way::Reads),
+        apart: Some(name.into()),
+        ..How::default()
+    }
+}
+
+#[test]
+fn those_who_are_asked_the_same_see_nothing_of_each_other_until_each_is_done() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let add = |new: &WorkItemDraft| block_on(s.pool.create_work_item(&StoreCaller::Host, new));
+    let ordinary = How {
+        way: None,
+        ..apart("look")
+    };
+    assert!(why(add(&way(&s, "no", ordinary))).contains("only read or only try"));
+    let [one, two] = ["one", "two"].map(|key| s.add(&way(&s, key, apart("look"))));
+    let other = WorkItemDraft {
+        objective: Some("Is the store lock too wide?".into()),
+        ..way(&s, "other", apart("look"))
+    };
+    assert!(why(add(&other)).contains("word for word"));
+    let edit = |to: &str| {
+        WorkItemChange::Edit(Wording {
+            objective: Some(to.into()),
+            ..Default::default()
+        })
+    };
+    assert!(why(s.set("edit", one, edit("Look at the store."))).contains("exactly the same"));
+
+    let first = s.run(one, "r1").unwrap();
+    let second = s.run(two, "r2").unwrap();
+    let (_, beside) = s.at_work(&task(&s, "beside"));
+    let found = s
+        .finds(&first.session, &noted("the store lock"))
+        .unwrap()
+        .result;
+    s.says(&first.session, "It is the store lock.");
+    s.ran(first, Outcome::Succeeded);
+    // It only read, so nobody has to accept it first.
+    assert_eq!(s.is(one), "completed");
+    let report = s.report(one);
+    for turn in [&second.session, &beside.session] {
+        for result in [&found, &report] {
+            s.open(turn, result).unwrap_err();
+        }
+        let cites = NewFinding {
+            based_on: vec![found.clone()],
+            ..noted("the same")
+        };
+        s.finds(turn, &cites).unwrap_err();
+    }
+    let late = way(&s, "late", apart("look"));
+    assert!(why(add(&late)).contains("done already"));
+
+    s.says(&second.session, "It is the other lock.");
+    s.ran(second, Outcome::Succeeded);
+    assert!(s.open(&beside.session, &found).is_ok());
+    // Whoever weighs them is given what each of them said.
+    let weighs = How {
+        needs: vec![one],
+        refers: vec![two],
+        ..How::default()
+    };
+    let weighs = s.add(&way(&s, "weighs", weighs));
+    let told = s.run(weighs, "w1").unwrap().prompt;
+    assert!(told.contains("It is the store lock.") && told.contains("It is the other lock."));
+    assert!(told.contains("not how many"), "{told}");
+}
+
+#[test]
+fn a_run_is_told_what_it_goes_without_and_waits_only_for_what_it_needs() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let looks = |key: &str| {
+        s.add(&way(
+            &s,
+            key,
+            How {
+                apart: None,
+                ..apart("")
+            },
+        ))
+    };
+    let (needed, helps) = (looks("needed"), looks("helps"));
+    let how = How {
+        needs: vec![needed],
+        refers: vec![helps],
+        ..How::default()
+    };
+    let work = s.add(&way(&s, "work", how));
+    assert!(why(s.run(work, "early")).contains("depends on"));
+    let does = |task: WorkItemId, key: &str, says: &str| {
+        let run = s.run(task, key).unwrap();
+        s.says(&run.session, says);
+        s.ran(run, Outcome::Succeeded);
+    };
+    does(needed, "n1", "Lock per project.");
+    let run = s.run(work, "w1").unwrap();
+    let before = run.prompt.clone();
+    assert!(before.contains("Lock per project."), "{before}");
+    assert!(
+        before.contains(&format!("{helps} helps (not started)")),
+        "{before}"
+    );
+    let missing = |task| s.card(task).details["how"]["needs"][1]["state"].clone();
+    s.ran(run, Outcome::Failed);
+    does(helps, "h1", "Not worth it.");
+    // The card is about the run that there was.
+    assert_eq!(missing(work), "not_started");
+    let again = s.run(work, "w2").unwrap();
+    assert!(again.prompt.contains("Not worth it."), "{}", again.prompt);
+    s.ran(again, Outcome::Failed);
+    s.judges(&s.report(needed), false);
+    assert!(why(s.run(work, "w3")).contains("depends on"));
+}
+
+#[test]
+fn nobody_takes_the_place_of_who_was_named_and_who_only_looks_reaches_nobody() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let turn = s.turn(bot, "t", true);
+    let with = |by: &str| Choice {
+        provider: by.into(),
+        model: None,
+    };
+    let named = |bot: Option<&str>| How {
+        way: Some(Way::Reads),
+        worker: Some(Named {
+            choice: with("claude"),
+            bot: bot.map(Into::into),
+        }),
+        ..How::default()
+    };
+    let asks = |title: &str, how: How| {
+        let new = Proposal {
+            uses: vec![],
+            project_id: s.a,
+            title: title.into(),
+            objective: Some("Look.".into()),
+            done_when: None,
+            check: None,
+            subject: None,
+            race: Vec::new(),
+            budget: None,
+            quotes: Vec::new(),
+            how,
+        };
+        block_on(s.pool.propose(turn.physical_session_id, title, &new))
+    };
+    let foreign = s.add(&task(&s, "not its own"));
+    let peeks = How {
+        refers: vec![foreign],
+        ..named(None)
+    };
+    assert!(why(asks("peeks", peeks)).contains("no such Task"));
+    let task = asks("as the reviewer", named(Some("@reviewer"))).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    let made = block_on(s.pool.settle_proposals(turn.physical_session_id, vec![s.a])).unwrap();
+    assert_eq!((made.ready, made.waiting), (None, vec![task]));
+    s.approve(task).unwrap();
+    assert!(why(s.run(task, "codex")).contains("somebody else was named"));
+
+    let request = RunRequest {
+        idempotency_key: "claude".into(),
+        request: json!({}),
+        task_id: task,
+        revision: view_of(&s, task).revision,
+        workspace_id: Some(s.place()),
+        choice: Some(with("claude")),
+        fresh_context: None,
+        reviewed: false,
+        retry: None,
+        batch: None,
+        for_lead: false,
+        scheduled_at: None,
+        launch: json!({}),
+    };
+    let head = "1".repeat(40);
+    assert_eq!(block_on(s.pool.begins_at(task, &head)).unwrap(), head);
+    let run = block_on(s.pool.run_task(&StoreCaller::Host, &request)).unwrap();
+    let session = run.session.session_id;
+    let way = block_on(s.pool.way(session)).unwrap();
+    assert_eq!(way, Some((Way::Reads, Some(head))));
+    let allow = |to: &str| OutboundGrant::try_from(to.to_owned()).unwrap();
+    let grants = vec![allow("http:tracker:POST"), allow("llm:work:opus")];
+    block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, grants.clone())).unwrap();
+    let now = block_on(s.pool.outbound_now(Some(s.a), session)).unwrap();
+    assert_eq!(now, grants[1..]);
+    let turn = run.session.physical_session_id;
+    assert_eq!(block_on(s.pool.uses_tools(turn)).unwrap(), None);
+    let (_, beside) = s.at_work(&self::task(&s, "beside"));
+    let other = beside.session.session_id;
+    block_on(s.pool.link_sessions(session, other, true)).unwrap();
+    let says = block_on((s.pool).message_session(turn, "c1", other, "Hi"));
+    assert!(why(says).contains("talks to nobody"));
 }

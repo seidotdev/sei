@@ -6,6 +6,7 @@ use super::{
     race,
     results::{self, OPEN, READ},
     runs::against,
+    ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -132,6 +133,9 @@ pub(super) fn choose(tx: &Transaction<'_>, item: &str, asked: &[String], by: By)
             "there is no such result in the project, or it was rejected or erased",
         ))?;
         let bot = matches!(by, By::Bot(_));
+        if bot {
+            ways::may_give(tx, item, &from)?;
+        }
         tx.execute(
             "INSERT INTO work_inputs(work_item_id,artifact_id,version,digest,from_id,by_bot,fixed) VALUES(?1,?2,?3,?4,?5,?6,NOT ?6)
              ON CONFLICT DO UPDATE SET version=excluded.version,digest=excluded.digest,from_id=excluded.from_id,by_bot=excluded.by_bot,fixed=excluded.fixed",
@@ -346,7 +350,8 @@ pub(super) fn of(db: &Connection, item: &str) -> Result<Vec<WorkInput>> {
 pub(super) fn copies(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> Result<Vec<String>> {
     let mut query = tx.prepare(
         "SELECT DISTINCT k.response_json->>'$.session.prompt_event_id' FROM work_items s, json_each(s.artifacts_json) e
-         JOIN runs r ON EXISTS(SELECT 1 FROM json_each(r.definition_snapshot_json,'$.inputs') u
+         JOIN runs r ON EXISTS(SELECT 1 FROM (SELECT value FROM json_each(r.definition_snapshot_json,'$.inputs')
+             UNION ALL SELECT value FROM json_each(r.definition_snapshot_json,'$.handed')) u
            WHERE u.value->>'$.result'=e.value->>'$.artifact_id'||'@'||(e.value->>'$.version'))
          JOIN rpc_idempotency_receipts k ON k.kind='run_lifetime' AND k.response_json->>'$.run_id'=r.id
          WHERE s.bound_agent_id=?1 AND (?2 IS NULL OR e.value->>'$.turn'=?2)

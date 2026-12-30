@@ -2782,6 +2782,7 @@ mod handover {
                 check: None,
                 ongoing: false,
                 copied_from: None,
+                how: Default::default(),
             }
         }
 

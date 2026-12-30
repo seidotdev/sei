@@ -4,7 +4,7 @@ use super::{
     Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handoff,
     inputs, memory, origins, patrols,
     project::{NOW, new_id, root_segment},
-    race, session,
+    race, session, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -637,7 +637,17 @@ fn propose(
             "say what all candidates together may use, in `budget`",
         ));
     }
+    if !asked.how.is_plain() && !asked.race.is_empty() {
+        return Err(StoreError::CannotRun(
+            "a race is ordinary work for its candidates; name one of the two",
+        ));
+    }
     if let Some((duty, check)) = patrols::of_turn(tx, &bot, &turn, asked.check)? {
+        if !asked.how.is_plain() {
+            return Err(StoreError::CannotRun(
+                "what a check suggests is one piece of ordinary work",
+            ));
+        }
         if !asked.race.is_empty() || asked.budget.is_some() {
             return Err(StoreError::CannotRun(
                 "what a check suggests has the budget of its Goal, and is no race",
@@ -708,6 +718,7 @@ fn propose(
     origins::suggested(tx, &bot, &turn, &id.to_string(), &asked.quotes)?;
     let by = inputs::By::Bot(turn.parse().map_err(|_| StoreError::Reconcile)?);
     inputs::choose(tx, &id.to_string(), &asked.uses, by)?;
+    ways::set(tx, &id.to_string(), &asked.how, &turn, Some(&bot))?;
     if !asked.race.is_empty() {
         race::ask(tx, &id.to_string(), &asked.race)?;
     }
@@ -796,7 +807,10 @@ fn direct(
            AND w.proposed_in IS NOT NULL AND w.plan_status='ready' AND w.lifecycle NOT IN ('completed','archived'))
            < g.policy_json->>'$.max_open'",
     )?;
-    if !told && !granted {
+    // What it may start by itself is not to be done by whom it likes.
+    let (_, worker, _) = ways::of(tx, task)?;
+    let free = worker.is_none_or(|worker| told && worker.bot.is_none());
+    if !free || (!told && !granted) {
         return Ok(None);
     }
     match graph::approve(tx, task) {

@@ -25,6 +25,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
     let spec = TurnSpec {
         attached: Vec::new(),
         delegates: false,
+        reads: false,
         aside: false,
         engine: Engine::Claude,
         launch: None,

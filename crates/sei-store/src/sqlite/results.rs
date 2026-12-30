@@ -1,7 +1,9 @@
 //! What Tasks found and delivered, for other work in the same project. It is kept with the Task it
 //! came of. Another one sees it only while the user shares it and lets this project's agents read;
 //! the search index only suggests what may match, and every answer is made from the rows here.
-use super::{Result, StoreError, StorePool, bots, bots::IN_SCOPE, feed, inputs, project::NOW};
+use super::{
+    Result, StoreError, StorePool, bots, bots::IN_SCOPE, feed, inputs, project::NOW, ways,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{PhysicalSessionId, ProjectId},
@@ -183,9 +185,13 @@ struct Board {
 }
 
 impl Board {
-    fn load(db: &Connection, project: &str) -> Result<Self> {
+    /// Without those of the Tasks that are `hidden`.
+    fn load(db: &Connection, project: &str, hidden: &BTreeSet<String>) -> Result<Self> {
         let mut board = Self::default();
         for holder in holders(db, Some(project))? {
+            if hidden.contains(&holder.task) {
+                continue;
+            }
             let seen: BTreeSet<String> = (current(&holder.entries))
                 .map(|(_, e)| e.reference())
                 .collect();
@@ -473,7 +479,7 @@ fn share(tx: &Transaction<'_>, turn: PhysicalSessionId, new: &NewFinding) -> Res
         false => [Vec::new(), Vec::new()],
         true => {
             readable(tx, turn.parse().map_err(|_| StoreError::Reconcile)?, None)?;
-            let board = Board::load(tx, &project)?;
+            let board = Board::load(tx, &project, &ways::hidden(tx, &task)?)?;
             [board.cite(&new.based_on)?, board.cite(&new.disputes)?]
         }
     };
@@ -526,7 +532,7 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
         .collect();
     let mut based_on = Vec::new();
     if !named.is_empty() {
-        let board = Board::load(tx, &project)?;
+        let board = Board::load(tx, &project, &ways::hidden(tx, task)?)?;
         let found = named.iter().filter_map(|result| board.find(result));
         based_on.extend(found.take(CITED).map(|(_, e)| e.cited()));
     }
@@ -682,6 +688,36 @@ pub(super) fn said(
     Ok(found.map(|(_, entry)| (entry.title, entry.summary)))
 }
 
+/// What the Task handed in last, by its last run.
+pub(super) fn handed_in(db: &Connection, task: &str) -> Result<Option<String>> {
+    let entries = load(db, task)?;
+    let last = current(&entries).filter(|(_, e)| e.kind == "report").last();
+    Ok(last.map(|(_, entry)| entry.reference()))
+}
+
+/// The digest of this version, if work on `task` may read it.
+pub(super) fn readable_by(
+    db: &Connection,
+    task: &str,
+    project: &str,
+    result: &str,
+) -> Result<Option<String>> {
+    if !sharing(db, project)?.read {
+        return Ok(None);
+    }
+    let board = Board::load(db, project, &ways::hidden(db, task)?)?;
+    Ok(board.find(result).map(|(_, entry)| entry.digest.clone()))
+}
+
+/// What this turn can see there now.
+fn seen(db: &Connection, turn: PhysicalSessionId, project: &str) -> Result<Board> {
+    let hidden = match worker(db, &turn.to_string())? {
+        Some((task, _)) => ways::hidden(db, &task)?,
+        None => BTreeSet::new(),
+    };
+    Board::load(db, project, &hidden)
+}
+
 /// Refuse a version that this turn cannot open.
 pub(super) fn may_open(
     db: &Connection,
@@ -691,7 +727,7 @@ pub(super) fn may_open(
 ) -> Result<()> {
     let id = project.parse().map_err(|_| StoreError::Reconcile)?;
     readable(db, turn, Some(id))?;
-    let board = Board::load(db, project)?;
+    let board = Board::load(db, project, &BTreeSet::new())?;
     board.find(result).map(drop).ok_or(NONE)
 }
 
@@ -834,7 +870,7 @@ fn one(
     result: &str,
 ) -> Result<SharedResult> {
     let shared = readable(db, turn, project)
-        .and_then(|project| Board::load(db, &project.to_string()))
+        .and_then(|project| seen(db, turn, &project.to_string()))
         .and_then(|board| {
             board
                 .find(result)
@@ -875,11 +911,12 @@ fn sharing(db: &Connection, project: &str) -> Result<Sharing> {
 
 fn page(
     db: &Connection,
+    turn: PhysicalSessionId,
     project: &str,
     candidates: &BTreeSet<String>,
     after: Option<&str>,
 ) -> Result<ResultPage> {
-    let board = Board::load(db, project)?;
+    let board = seen(db, turn, project)?;
     let after = after.map(|after| after.split('@').next().unwrap_or_default());
     // The newest first. An ID says when it was made, so a page ends at a place, not at a row that
     // may be gone or hidden by now.
@@ -936,6 +973,7 @@ impl ResultStore for StorePool {
             let project = readable(db, turn, project)?.to_string();
             page(
                 db,
+                turn,
                 &project,
                 &candidates.into_iter().collect(),
                 after.as_deref(),

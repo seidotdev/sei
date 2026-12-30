@@ -309,6 +309,7 @@ fn show(found: &Value) {
         if let Some(why) = details["reason"].as_str() {
             println!("    {}", line(why));
         }
+        crate::tasks::how(&details["how"], |told| println!("    {told}"));
         for one in details["inputs"].as_array().into_iter().flatten() {
             let state = match text(one, "state").as_str() {
                 "current" => String::new(),

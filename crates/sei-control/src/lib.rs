@@ -29,5 +29,6 @@ pub mod transfer;
 pub mod trust;
 mod ui;
 mod verify;
+mod ways;
 mod worker;
 pub mod workspace;

@@ -388,7 +388,14 @@ pub(super) fn outbound_now(
         super::authorization::input_origin(db, session, origin)?;
     }
     match id {
-        Some(project) => listed(db, project, OUTBOUND),
+        Some(project) => {
+            let mut all: Vec<OutboundGrant> = listed(db, project, OUTBOUND)?;
+            // What only looks into something reaches its model, and nothing else outside.
+            if super::ways::of_session(db, &session.to_string())?.is_some() {
+                all.retain(|grant| grant.as_str().starts_with("llm:"));
+            }
+            Ok(all)
+        }
         None => Ok(super::bots::stands_for(db, &session.to_string())?
             .map(|agent| OutboundGrant::agent(&agent))
             .into_iter()

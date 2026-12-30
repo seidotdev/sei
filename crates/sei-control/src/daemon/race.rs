@@ -20,7 +20,7 @@ use std::path::PathBuf;
 /// How long the check may take each time.
 const TIME_LIMIT: Duration = Duration::from_secs(600);
 
-async fn disk<T: Send + 'static>(
+pub(super) async fn disk<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, SeiError> {
     let done = tokio::task::spawn_blocking(f).await.map_err(internal)?;
@@ -34,20 +34,21 @@ pub(crate) fn candidates(named: &Value) -> Result<Vec<Choice>, SeiError> {
     if !(2..=3).contains(&named.len()) {
         return Err(wrong());
     }
-    let named = named.iter().map(|named| {
-        let (provider, name) = match named.trim().split_once(':') {
-            Some((provider, name)) => (provider, Some(name)),
-            None => (named.trim(), None),
-        };
-        if provider.is_empty() {
-            return Err(wrong());
-        }
-        Ok(Choice {
-            provider: provider.into(),
-            model: model(&json!({ "model": name }))?,
-        })
-    });
-    named.collect()
+    named.iter().map(|named| harness(named)).collect()
+}
+
+pub(crate) fn harness(named: &str) -> Result<Choice, SeiError> {
+    let (provider, name) = match named.trim().split_once(':') {
+        Some((provider, name)) => (provider, Some(name)),
+        None => (named.trim(), None),
+    };
+    if provider.is_empty() {
+        return Err(invalid("name a harness, such as `codex` or `claude:opus`"));
+    }
+    Ok(Choice {
+        provider: provider.into(),
+        model: model(&json!({ "model": name }))?,
+    })
 }
 
 fn task(params: &Value) -> Result<WorkItemId, SeiError> {
