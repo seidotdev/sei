@@ -209,6 +209,9 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                             "description": "The results from sei_find_results that the work is to be based \
                                 on, each with its version, such as `art_…@2`. The agent is given exactly \
                                 these, also if newer ones come" },
+                        "rules": { "type": "array", "items": { "type": "string" }, "maxItems": 5,
+                            "description": "Your files, such as `style.md`, that the agent has to keep to as \
+                                well. It knows nothing of your own rules otherwise. The user sees them" },
                         "check": text("Only if sei_board named several checks in `waiting`: the \
                             ID of the one that this came of"),
                         "object": text("Only for what a check found, together with `version` and \
@@ -289,6 +292,29 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 name: "sei_recall",
                 description: "Look up your notes on one of the topics that you were told of.",
                 schema: schema(json!({ "topic": text("The topic") }), &["topic"]),
+            },
+            Tool {
+                name: "sei_open_file",
+                description: "Open one of the files of your owner that you were told of.",
+                schema: schema(
+                    json!({ "path": text("Its name, such as `style.md`") }),
+                    &["path"],
+                ),
+            },
+            Tool {
+                name: "sei_suggest_rules",
+                description: "Suggest another text for AGENTS.md, which says how you work, or for \
+                    SOUL.md, which says what you are for. Only the user can change them, and is asked. \
+                    Do this when the user wants you to work differently from now on, not for a single \
+                    piece of work and not to be allowed more.",
+                schema: schema(
+                    json!({
+                        "file": { "type": "string", "enum": ["AGENTS.md", "SOUL.md"] },
+                        "text": text("All that the file is to say. Open it first, and keep what does not change"),
+                        "why": text("In a few words, what for"),
+                    }),
+                    &["file", "text", "why"],
+                ),
             },
             Tool {
                 name: "sei_continue_task",
@@ -375,6 +401,7 @@ pub fn instead_of_copy(name: &str) -> Option<&'static str> {
     match own_name(name) {
         "sei_find_results" => Some("results that other Tasks share"),
         "sei_recall" => Some("notes of this Bot"),
+        "sei_open_file" => Some("a file of this Bot as it was then"),
         "sei_board" => Some("the board as it was then"),
         name if name.starts_with("sei_diary_") => {
             Some("an earlier part of this Session's own history")

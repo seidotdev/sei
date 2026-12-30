@@ -4,6 +4,7 @@ pub mod config;
 pub mod envelope;
 pub mod error;
 pub mod event;
+pub mod files;
 pub mod gate;
 pub mod id;
 pub mod limit;

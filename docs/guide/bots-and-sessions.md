@@ -95,6 +95,27 @@ If you take a Session over and go back to an earlier point in it, the Bot is tol
 - **Fork & Rewind (Git and Plain Folders)**: Branch a conversation from any earlier turn or restore recoverable workspace **Checkpoints** with one click in both Git repositories and plain non-Git folders (using content-addressed snapshots without adding a hidden `.git` folder). Deleting a source Session preserves branch-point checkpoints for as long as any live fork still depends on them. Sei checks for outside edits before restoring — recovering into a separate worktree or side folder if someone else modified files. For ACP agents without native message truncation, Sei restores files from its own snapshot and rebuilds the conversation cleanly with a clear replay label.
 - **Safe Destructive Cleanup**: Before archiving, deleting a workspace or worktree, or running post-merge cleanup, Sei builds a loss manifest (uncommitted edits, unpushed commits, references from other workspaces or live forks, or running agents). If anything would be lost, cleanup pauses and asks for your approval instead of deleting silently. Every cleanup records the verified actor and reason (unattributed requests are rejected), and any directory whose ownership cannot be verified is quarantined for your review rather than blocking deletion or risking accidental removal.
 
+## How a Bot works
+
+Each Bot has Markdown files of its own, which `sei bot files` shows and changes:
+
+- **`AGENTS.md`** says how it works: its habits, its tone, how it reports. It goes before every turn.
+- **`SOUL.md`** says what it is for. This is the specialty that you gave it.
+- **`MEMORY.md`** and `memory/<topic>.md` are its notes. You change them with `sei bot memory`.
+- **Any other `.md` file**, such as `style.md` or `skills/release/SKILL.md`. The Bot knows its name, and opens it when it needs it. The `description` at the head of a skill tells the Bot when.
+
+A line in `AGENTS.md` with nothing but `@style.md` takes that file in, wherever it stands. `@style.md@3` takes in version 3 and no other. A line inside a code block does not count.
+
+Files that several Bots use are named `shared/…` and belong to none. A Bot reads one only after `sei bot files share shared/style.md <bot>`, and that a file it may read refers to another gives it no right to that one. It gets the newest version from its next turn on, or with `--only` just the one you looked at. A skill is always shared in one version, so nobody can put other words under a name that you trusted. After `unshare`, the next turn is told that the file is gone.
+
+- **Nothing is left out in silence.** If a file is missing, not shared, taken in by itself or too long, both the Bot and `sei bot files list` are told. Together the rules have at most 32,000 bytes.
+- **The same on every coding CLI.** Sei tells the Bot what the files say, once, also after a switch or a reset. The CLI does not read an `AGENTS.md` or `CLAUDE.md` in the Bot's own folder as well. Your own settings for that CLI still count. An agent elsewhere is told none of it.
+- **Only you change them.** A Bot can suggest another text for `AGENTS.md` or `SOUL.md`. `sei feed` shows you what would change, and until you answer the old text counts.
+- **Rules allow nothing.** What a Bot may start, read or send is checked for each action, whatever its files say. So a change of the text neither widens nor ends what you allowed. Taking a project away does end it.
+- **A Task gets only what is named.** The agent that carries out a Task goes by the rules of its own project. The Bot can add one of its files to the Task, and you see that text before you approve.
+
+A file that you once took over with `sei bot memory import` stays what it is: Sei does not read it again.
+
 ## Memory & Task-Local Learnings
 
 - **Versioned Working Memory**: Each Bot's persona (`SOUL`) and working memory (`MEMORY`) are versioned, token-budgeted, and included in Space backups. Only the Space Owner (or an approved proposal) can modify a Bot's `SOUL`, while scheduled memory tidying keeps notes concise without silently dropping owner rules.

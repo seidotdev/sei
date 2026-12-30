@@ -148,7 +148,7 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
         .collect()
 }
 
-fn view(db: &Connection, id: &str) -> Result<BotView> {
+pub(super) fn view(db: &Connection, id: &str) -> Result<BotView> {
     views(db, Some(id))?.pop().ok_or(StoreError::Conflict)
 }
 
@@ -246,6 +246,11 @@ fn create(tx: &Transaction<'_>, caller: &StoreCaller, new: &BotDraft) -> Result<
     if !slug_ok(&new.slug) {
         return Err(StoreError::CannotRun(
             "a Bot's name has 1 to 40 small letters, digits and single hyphens between them",
+        ));
+    }
+    if new.slug == "shared" {
+        return Err(StoreError::CannotRun(
+            "`shared` stands for the files that Bots share",
         ));
     }
     if new.specialty.trim().is_empty() {

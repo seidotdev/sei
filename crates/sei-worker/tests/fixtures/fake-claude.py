@@ -21,9 +21,10 @@ if sys.argv[1:] == ["--version"]:
     print("2.1.355 (Claude Code)")
     sys.exit()
 
-# A repository's settings run commands unasked, so only its CLAUDE.md may be loaded.
-if ("--setting-sources=user" not in sys.argv
-        or not any(a.startswith("--add-dir=") and os.path.samefile(a[10:], ".") for a in sys.argv)
+# A repository's settings run commands unasked, so only its CLAUDE.md may be loaded. A Bot has no
+# repository, and what it goes by is told.
+adds = any(a.startswith("--add-dir=") and os.path.samefile(a[10:], ".") for a in sys.argv)
+if ("--setting-sources=user" not in sys.argv or adds == ("--tools=" in sys.argv)
         or os.environ.get("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD") != "1"):
     sys.exit("started without the repository's instructions, or with its settings")
 

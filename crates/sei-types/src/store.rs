@@ -5216,6 +5216,49 @@ pub trait MemoryStore {
     async fn to_tidy(&self) -> StoreResult<Vec<AgentId>>;
 }
 
+/// The Markdown files of Bots. Without a Bot they are the shared ones.
+pub trait FileStore {
+    async fn files(&self, bot: Option<AgentId>) -> StoreResult<crate::files::Files>;
+    /// Version 0 if there never was one.
+    async fn file(
+        &self,
+        bot: Option<AgentId>,
+        path: &str,
+        version: Option<i64>,
+    ) -> StoreResult<crate::files::BotFile>;
+    /// Every version there was, oldest first.
+    async fn file_history(
+        &self,
+        bot: Option<AgentId>,
+        path: &str,
+    ) -> StoreResult<Vec<crate::files::BotFile>>;
+    async fn change_file(
+        &self,
+        caller: &StoreCaller,
+        key: &str,
+        bot: Option<AgentId>,
+        path: &str,
+        change: &crate::files::FileChange,
+    ) -> StoreResult<crate::files::BotFile>;
+    /// For the Bot of this running turn, if it may read it now.
+    async fn open_file(
+        &self,
+        turn: PhysicalSessionId,
+        path: &str,
+    ) -> StoreResult<crate::files::BotFile>;
+    /// Ask the owner for another text of AGENTS.md or SOUL.md. It takes the place of an earlier
+    /// suggestion for the same file.
+    async fn suggest_rules(
+        &self,
+        turn: PhysicalSessionId,
+        path: &str,
+        text: &str,
+        why: &str,
+    ) -> StoreResult<()>;
+    /// Take the suggestion over, unless the file was changed since, or drop it.
+    async fn answer_rules(&self, id: &str, take: bool) -> StoreResult<()>;
+}
+
 pub trait BotStore {
     async fn create_bot(&self, caller: &StoreCaller, draft: &BotDraft) -> StoreResult<BotView>;
     /// Every Bot, or only the one with this ID or slug.

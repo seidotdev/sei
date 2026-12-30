@@ -70,6 +70,8 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `projects?` | Make a specialist. `projects` are IDs |
 | `bot.change` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
 | `bot.reset_context` | command | `automation.manage` * | `bot`, `reason`, `previous_seq` | Start its conversation over. `previous_seq` is the `context_reset_seq` you saw. `CONFLICT` while a turn is open or if it was started over meanwhile |
+| `bot.files` | query | `automation.manage` * | `bot?`, `path?`, `version?`, `history?` | The files of a Bot, or without one those that Bots share, and what of them goes before each turn. With `path` what one says, now or in an earlier `version`, or its `history` |
+| `bot.change_files` | command | `automation.manage` * | `bot?`, `path`, `change`, … | `change` is one of the rows below |
 | `bot.memory` | query | `automation.manage` * | `bot`, `version?`, `history?` | What a Bot keeps in mind, now or in an earlier `version` |
 | `bot.change_memory` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
 | `bot.tidy_memory` | command | `automation.manage` * | `bot` | Let its model put the notes in order now |
@@ -84,6 +86,14 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `read_task` | `task_id`, `allow` | Whether it may read the history of this Task |
 | `restore` | `grant_id` | Give back what an emergency stop suspended |
 | `pause`, `resume` | | Stop all that it leads, or go on |
+
+| `bot.change_files` with `change` | More arguments | What it does |
+|---|---|---|
+| `write` | `text`, `base` | What the file says from now on. `base` is the `version` you saw, 0 if there was none. `CONFLICT` if there is a newer one |
+| `delete` | `base` | Take it away. Its versions stay |
+| `restore` | `version`, `base` | As it was then |
+| `share` | `version?` | Let the Bot read this file, whose `path` begins with `shared/`: always the newest version, or only this one |
+| `unshare` | | Not any more |
 
 | `bot.change_memory` with `change` | More arguments | What it does |
 |---|---|---|

@@ -108,6 +108,11 @@ pub enum Bot {
         #[command(subcommand)]
         action: crate::memory::Memory,
     },
+    /// The Markdown files that say how it works: AGENTS.md, SOUL.md and others.
+    Files {
+        #[command(subcommand)]
+        action: crate::files::Files,
+    },
     /// Stop a Bot and all that runs for it. Nothing new starts for it until you resume it.
     Pause { bot: String },
     /// Let a paused Bot, and what waits for it, go on.
@@ -448,6 +453,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             let done = change(home, &bot, json!({ "change": "resume" })).await?;
             println!("@{} goes on", text(&done, "slug"));
         }
+        Bot::Files { action } => return crate::files::run(home, action).await,
         Bot::Memory { action } => return crate::memory::run(home, action).await,
         Bot::Proposals { action } => return answer(home, action).await,
         Bot::Policy { action } => match action {

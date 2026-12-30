@@ -8,6 +8,7 @@ mod channel;
 mod doctor;
 mod estop;
 mod feed;
+mod files;
 mod mcp;
 mod memory;
 mod mode;

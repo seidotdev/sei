@@ -213,6 +213,8 @@ fn no_tools(config: &Value) -> Value {
     ];
     json!({
         "web_search": "disabled",
+        // What a Bot goes by is told. A file in its folder is not read as well.
+        "project_doc_max_bytes": 0,
         "tools": { "experimental_request_user_input": { "enabled": false } },
         "mcp_servers": off.collect::<serde_json::Map<_, _>>(),
         "features": features.map(|name| (name.to_owned(), json!(false)))

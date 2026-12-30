@@ -569,6 +569,125 @@ fn a_bot_keeps_what_you_tell_it_and_you_see_and_change_all_of_it() {
     );
 }
 
+#[test]
+fn a_bot_goes_by_its_own_files_on_whatever_it_runs() {
+    let (dir, project, _log, _up) = super::tasks::ready();
+    let home = dir.path();
+    let run = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        let code = out.status.code().unwrap();
+        (code, text(&out.stdout), text(&out.stderr))
+    };
+    let good = |args: &[&str]| {
+        let (code, said, why) = run(args);
+        assert_eq!(code, 0, "{args:?}: {why}");
+        said
+    };
+    let write = |file: &str, said: &str| {
+        let from = home.join("draft.md");
+        fs::write(&from, said).unwrap();
+        good(&["bot", "files", "write", file, from.to_str().unwrap()])
+    };
+    for (slug, rule) in [("reader", "Read twice."), ("writer", "Write once.")] {
+        let new = ["bot", "create", slug, "--specialty", "Explains the demo."];
+        good(&[&new[..], &["--projects", &project, "--harness", "codex"]].concat());
+        let rules = format!("{rule}\n@shared/style.md\n@gone.md\n");
+        let said = write(&format!("{slug}/AGENTS.md"), &rules);
+        assert!(said.contains("gone.md: there is no such file"), "{said}");
+    }
+    write("shared/style.md", &format!("Never print {SECRET}."));
+    good(&["bot", "files", "share", "shared/style.md", "reader"]);
+    write("reader/tone.md", "Be kind.");
+    let place = |slug: &str| {
+        let id = known_id(&good(&["bot", "status", slug, "--json"]));
+        home.join("space/bots").join(id)
+    };
+    let sent = |slug: &str| fs::read_to_string(place(slug).join("turns.log.sent")).unwrap();
+    // What a file in the folder says is not told as well.
+    fs::create_dir_all(place("reader")).unwrap();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        fs::write(place("reader").join(name), "From the folder.").unwrap();
+    }
+    for slug in ["reader", "writer"] {
+        good(&["bot", "send", slug, "hi"]);
+    }
+    let (reader, writer) = (sent("reader"), sent("writer"));
+    assert!(
+        reader.contains("Read twice. Never print [REDACTED].") && reader.contains("- tone.md"),
+        "{reader}"
+    );
+    for other in ["Write once.", "From the folder.", SECRET] {
+        assert!(!reader.contains(other), "{other}: {reader}");
+    }
+    assert!(
+        writer.contains("Write once.") && !writer.contains("Never print"),
+        "{writer}"
+    );
+
+    // The rules that the user takes over count from the next turn on, in the same conversation.
+    let asks =
+        json!({ "file": "AGENTS.md", "text": "Read three times.", "why": "Twice was not enough" });
+    good(&[
+        "bot",
+        "send",
+        "reader",
+        &format!("fake:diary sei_suggest_rules {asks}"),
+    ]);
+    let shown = good(&["feed", "list"]);
+    assert!(
+        shown.contains("- Read twice.") && shown.contains("+ Read three times."),
+        "{shown}"
+    );
+    let cards: Value = serde_json::from_str(&good(&["feed", "list", "--json"])).unwrap();
+    let cards = cards["cards"].as_array().unwrap();
+    let card = cards.iter().find(|card| card["kind"] == "rules").unwrap();
+    let [id, seen] = ["card_id", "version"].map(|key| card[key].as_str().unwrap());
+    good(&["feed", "respond", id, "approve", "--seen", seen]);
+    let told = |message: &str| {
+        good(&["bot", "send", "reader", message]);
+        let all = sent("reader");
+        all[all.rfind("prompt:").unwrap()..].to_owned()
+    };
+    assert!(told("and now").contains("Read three times."));
+    assert!(!told("and then").contains("Read three times."), "only once");
+
+    // The agent that works gets the one file that was named, and nothing else of the Bot.
+    let task = json!({ "title": "Look", "objective": "Read it.", "project": "demo", "rules": ["tone.md"] });
+    good(&[
+        "bot",
+        "send",
+        "reader",
+        &format!("fake:diary sei_propose_task {task}"),
+    ]);
+    let board = good(&["tasks", "board", "--json"]);
+    assert!(
+        board.contains("Be kind.") && !board.contains("three times"),
+        "{board}"
+    );
+
+    // Started over on another harness it is told all of it once, whatever lies in its folder.
+    good(&["bot", "reset", "reader", "--reason", "a test"]);
+    good(&["bot", "set", "reader", "--harness", "claude"]);
+    let before = sent("reader").len();
+    let opened = json!({ "path": "tone.md" });
+    good(&[
+        "bot",
+        "send",
+        "reader",
+        &format!("fake:diary sei_open_file {opened}"),
+    ]);
+    let all = sent("reader");
+    assert_eq!(all[before..].matches("Read three times.").count(), 1);
+    assert!(!all.contains("From the folder."), "{all}");
+    let answer = fs::read_to_string(place("reader").join("turns.log.diary")).unwrap();
+    assert!(answer.contains("Be kind."), "{answer}");
+    let listed = good(&["bot", "files", "list", "reader"]);
+    assert!(
+        listed.contains("AGENTS.md  version 2, 17 bytes  (told before each turn)"),
+        "{listed}"
+    );
+}
+
 /// The device is known from its connection alone, so only this way shows that it is written down.
 #[test]
 fn what_a_device_let_a_bot_start_ends_when_that_device_is_revoked() {

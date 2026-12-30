@@ -52,7 +52,7 @@ fn notes(db: &Connection, bot: &str, which: &str, at: i64) -> Result<Vec<Note>> 
 
 const AT: &str = "n.from_version<=?2 AND (n.until_version IS NULL OR n.until_version>?2)";
 
-fn version(db: &Connection, bot: &str) -> Result<i64> {
+pub(super) fn version(db: &Connection, bot: &str) -> Result<i64> {
     db.query_row(
         "SELECT notes_version FROM agents WHERE id=? AND kind='bot' AND bot_role IS NOT NULL",
         [bot],
@@ -62,7 +62,7 @@ fn version(db: &Connection, bot: &str) -> Result<i64> {
     .ok_or(StoreError::CannotRun("there is no such Bot"))
 }
 
-fn at(db: &Connection, bot: &str, asked: Option<i64>) -> Result<Memory> {
+pub(super) fn at(db: &Connection, bot: &str, asked: Option<i64>) -> Result<Memory> {
     let now = version(db, bot)?;
     let version = asked.unwrap_or(now);
     if !(0..=now).contains(&version) {
@@ -525,7 +525,7 @@ pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
                 SELECT id FROM work_items WHERE bound_agent_id=?1 UNION SELECT task_id FROM runs WHERE agent_id=?1)))",
         (agent, turn),
     )?;
-    Ok(())
+    super::files::forget(tx, agent, turn)
 }
 
 impl MemoryStore for StorePool {

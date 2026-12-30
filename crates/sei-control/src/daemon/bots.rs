@@ -244,7 +244,7 @@ pub(super) fn role(bot: &BotView) -> String {
 fn preamble(bot: &BotView) -> String {
     let role = role(bot);
     format!(
-        "{role}\n\nYou have no files, no shell and no network. You never do the work \
+        "{role}\n\nYou see no files of a project, and have no shell and no network. You never do the work \
          yourself, however small it is. Look at `sei_board` before you say how work stands. For \
          work to be done, call `sei_propose_task` with everything the other agent needs to know, \
          because it sees nothing of this conversation. Sei decides after your turn whether a \

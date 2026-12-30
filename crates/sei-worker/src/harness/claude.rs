@@ -77,7 +77,6 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
         asks,
         "--setting-sources=user",
         &format!("--settings={settings}"),
-        &format!("--add-dir={}", spec.cwd.display()),
         // Claude Code then stops by itself before it asks once more.
         &format!("--max-turns={}", spec.limits.rounds),
         &format!("{session}={thread}"),
@@ -85,8 +84,11 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
     .map(String::from)
     .into();
     args.extend(spec.model.iter().map(|model| format!("--model={model}")));
+    if !spec.delegates {
+        args.push(format!("--add-dir={}", spec.cwd.display()));
+    }
     if spec.delegates {
-        // No tool is left but Sei's own.
+        // No tool is left but Sei's own, and what a Bot goes by is told, never read from its folder.
         let only_ours = [
             "--tools=",
             "--strict-mcp-config",

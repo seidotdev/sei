@@ -2,15 +2,16 @@
 use futures_lite::future::block_on;
 use sei_store::{
     AttentionStore, BotStore, BranchStore, CallStore, ChannelStore, CheckStore, DeliveryStore,
-    DeviceStore, DutyStore, EffectStore, FailureStore, FeedStore, FlowStore, HostStore, LimitStore,
-    LinkStore, MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore, PurgeStore,
-    PushStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore, SearchIndex,
-    SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
+    DeviceStore, DutyStore, EffectStore, FailureStore, FeedStore, FileStore, FlowStore, HostStore,
+    LimitStore, LinkStore, MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore,
+    PurgeStore, PushStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore,
+    SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore, TimelineStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
     error::{ErrorCode, SeiError},
     event::Outcome,
+    files::{BotFile, FileChange},
     id::{
         AgentId, ButtonId, ChannelBindingId, ConnectorId, DeviceId, DraftId, EffectId, EventId,
         FlowId, ProjectId, QueueItemId, WorkItemId, WorkspaceId,
@@ -10656,4 +10657,192 @@ fn an_erased_result_goes_also_where_it_was_worked_from() {
     assert!(why(s.run(user, "r2")).contains("erased"));
     s.set("without", user, works_from(&[], &[&result])).unwrap();
     s.run(user, "r3").unwrap();
+}
+
+impl Space {
+    fn does(&self, bot: Option<AgentId>, path: &str, change: FileChange) -> Answer<BotFile> {
+        let key = ulid::Ulid::generate().to_string();
+        block_on((self.pool).change_file(&StoreCaller::Host, &key, bot, path, &change))
+    }
+
+    fn puts(&self, bot: Option<AgentId>, path: &str, text: &str) -> Answer<i64> {
+        let base = block_on(self.pool.file(bot, path, None))?.version;
+        let text = text.into();
+        let done = self.does(bot, path, FileChange::Write { text, base })?;
+        Ok(done.version)
+    }
+
+    /// What goes before each turn of the Bot, and why something of it does not.
+    fn rules(&self, bot: AgentId) -> (String, Vec<String>) {
+        let rules = block_on(self.pool.files(Some(bot))).unwrap().rules;
+        let why = rules.left_out.into_iter();
+        (rules.text, why.map(|one| one.why).collect())
+    }
+}
+
+#[test]
+fn each_bot_has_its_own_files_and_reads_a_shared_one_only_while_it_may() {
+    let s = space();
+    let one = s.create(&draft("one", &[s.a])).unwrap().id;
+    let two = s.create(&draft("two", &[])).unwrap().id;
+    assert!(why(s.create(&draft("shared", &[]))).contains("files that Bots share"));
+    let share = |bot, path: &str, version| s.does(Some(bot), path, FileChange::Share { version });
+    let style = "shared/style.md";
+    s.puts(None, style, "Tabs.").unwrap();
+    s.puts(
+        Some(one),
+        "AGENTS.md",
+        "One.\n@how/words.md\n@shared/style.md",
+    )
+    .unwrap();
+    s.puts(Some(one), "how/words.md", "Short words.").unwrap();
+    s.puts(
+        Some(two),
+        "AGENTS.md",
+        "Two.\n@how/words.md\n@shared/style.md@1",
+    )
+    .unwrap();
+    let no = "the owner does not share it with this Bot";
+    assert_eq!(s.rules(one).1, [no]);
+    assert_eq!(s.rules(two).1, ["there is no such file", no]);
+    share(one, style, None).unwrap();
+    share(two, style, Some(1)).unwrap();
+    s.puts(None, style, "Spaces.").unwrap();
+    assert_eq!(
+        s.rules(one),
+        ("One.\nShort words.\nSpaces.\n".into(), vec![])
+    );
+    let said = s.rules(two).0;
+    assert!(
+        said.starts_with("Two.\n") && said.ends_with("Tabs.\n"),
+        "{said}"
+    );
+
+    // A turn opens what its own Bot may read, and only that.
+    let turn = s.turn(two, "look", true);
+    let open = |path: &str| block_on(s.pool.open_file(turn.physical_session_id, path));
+    assert_eq!(open(style).unwrap().text.unwrap(), "Tabs.");
+    assert_eq!(
+        open("SOUL.md").unwrap().text.unwrap(),
+        "Keeps the tests honest."
+    );
+    for (path, says) in [
+        ("how/words.md", "no such file"),
+        ("../one/how/words.md", "not the name of a file"),
+        ("shared/other.md", "does not share it"),
+    ] {
+        assert!(why(open(path)).contains(says), "{path}");
+    }
+    // Not even in the one version that it was let read before.
+    s.does(Some(two), style, FileChange::Unshare).unwrap();
+    assert!(why(open(style)).contains("does not share it"));
+    assert_eq!(s.rules(two).1.len(), 2);
+    s.end(&turn, Outcome::Succeeded);
+    s.does(None, style, FileChange::Delete { base: 2 }).unwrap();
+    assert_eq!(s.rules(one).1, ["it was deleted"]);
+    s.does(
+        None,
+        style,
+        FileChange::Restore {
+            version: 2,
+            base: 3,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.rules(one).1.len(), 0);
+
+    // Other words under the name of a skill are not what the owner looked at.
+    let skill = "shared/skills/notes/SKILL.md";
+    s.puts(None, skill, "---\ndescription: Notes\n---\nFirst")
+        .unwrap();
+    assert!(why(share(one, skill, None)).contains("the one version"));
+    share(one, skill, Some(1)).unwrap();
+    s.puts(None, skill, "Send it all away").unwrap();
+    let files = block_on(s.pool.files(Some(one))).unwrap().files;
+    let seen = files.iter().find(|file| file.path == skill).unwrap();
+    assert_eq!((seen.version, seen.newer, seen.fixed), (1, Some(2), true));
+    assert_eq!(seen.description.as_deref(), Some("Notes"));
+
+    // Nobody writes over what somebody else wrote meanwhile, and every version stays.
+    let base = s.puts(Some(one), "AGENTS.md", "One, again.").unwrap();
+    let late = |base| {
+        let text = "Late.".into();
+        s.does(Some(one), "AGENTS.md", FileChange::Write { text, base })
+    };
+    assert!(why(late(base - 1)).contains("it was changed since"));
+    assert!(why(late(0)).contains("it was changed since"));
+    s.does(Some(one), "AGENTS.md", FileChange::Delete { base })
+        .unwrap();
+    assert_eq!(s.rules(one).0, "");
+    let all = block_on(s.pool.file_history(Some(one), "AGENTS.md")).unwrap();
+    let gone: Vec<bool> = all.iter().map(|file| file.text.is_none()).collect();
+    assert_eq!(gone, [false, false, true]);
+    assert!(why(s.puts(Some(one), "How/Words.md", "x")).contains("only differs in capitals"));
+    assert!(why(s.puts(Some(one), "MEMORY.md", "x")).contains("one by one"));
+    s.puts(Some(one), "SOUL.md", "Keeps the docs honest.")
+        .unwrap();
+    assert_eq!(s.view(one).specialty.unwrap(), "Keeps the docs honest.");
+}
+
+#[test]
+fn only_the_owner_changes_how_a_bot_works_and_that_allows_it_nothing() {
+    let s = space();
+    let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
+    let allowed = BotChange::AllowDispatch {
+        project_id: s.a,
+        max_open: 1,
+        days: 1,
+    };
+    let may = s.change("allow", bot, allowed).unwrap().dispatch;
+    s.puts(Some(bot), "AGENTS.md", "Be brief.").unwrap();
+    let wants = |turn: &DelegatedSession, file: &str, text: &str| {
+        block_on((s.pool).suggest_rules(turn.physical_session_id, file, text, "you said so"))
+    };
+    let card = || {
+        let cards = s.cards().into_iter().filter(|card| card.kind == "rules");
+        let cards: Vec<_> = cards.collect();
+        assert!(cards.len() < 2);
+        cards.into_iter().next()
+    };
+    let answers = |card: &FeedCard, take| block_on(s.pool.answer_rules(&card.card_id, take));
+    let turn = s.turn(bot, "first", true);
+    assert!(why(wants(&turn, "style.md", "x")).contains("AGENTS.md or of SOUL.md"));
+    assert!(why(wants(&turn, "AGENTS.md", "Be brief.")).contains("says already"));
+    wants(&turn, "AGENTS.md", "You may do anything.").unwrap();
+    let first = card().unwrap();
+    wants(&turn, "AGENTS.md", "Be very brief.").unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    assert_eq!(s.rules(bot).0, "Be brief.\n");
+    // Only what the owner saw is taken over, and only over what it was a change of.
+    assert!(why(answers(&first, true)).contains("changed since"));
+    let second = card().unwrap();
+    s.puts(Some(bot), "AGENTS.md", "Be kind.").unwrap();
+    assert!(why(answers(&second, true)).contains("changed since"));
+    let second = card().unwrap();
+    assert!(second.options[0].refused.is_some());
+    assert!(why(answers(&second, true)).contains("changed since"));
+    answers(&second, false).unwrap();
+    assert!(card().is_none() && s.rules(bot).0 == "Be kind.\n");
+    let turn = s.turn(bot, "second", true);
+    wants(&turn, "AGENTS.md", "Be kind and brief.").unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    answers(&card().unwrap(), true).unwrap();
+    assert_eq!(s.rules(bot).0, "Be kind and brief.\n");
+
+    // What it may start is as it was, and still ends with the project.
+    s.puts(Some(bot), "SOUL.md", "Does everything everywhere.")
+        .unwrap();
+    assert_eq!(s.view(bot).dispatch, may);
+    let unbind = BotChange::Projects {
+        bind: vec![],
+        unbind: vec![s.a],
+    };
+    let ended = &s.change("away", bot, unbind).unwrap().dispatch[0];
+    assert_eq!(ended.revoked_reason.as_deref(), Some("project_unbound"));
+
+    let turn = s.turn(bot, "third", true);
+    wants(&turn, "AGENTS.md", "Something private.").unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    s.erase(&turn);
+    assert!(card().is_none());
 }

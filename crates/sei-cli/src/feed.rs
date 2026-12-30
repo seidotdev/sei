@@ -197,6 +197,21 @@ fn quote(text: &str) {
     }
 }
 
+/// The lines from the first that differs to the last, as they are and as they would be.
+fn differs(now: &str, wanted: &str) {
+    let (now, wanted): (Vec<_>, Vec<_>) = (now.lines().collect(), wanted.lines().collect());
+    let same =
+        |pairs: &mut dyn Iterator<Item = (&&str, &&str)>| pairs.take_while(|(a, b)| a == b).count();
+    let before = same(&mut now.iter().zip(&wanted));
+    let (old, new) = (&now[before..], &wanted[before..]);
+    let after = same(&mut old.iter().rev().zip(new.iter().rev()));
+    for (sign, lines) in [('-', old), ('+', new)] {
+        for said in &lines[..lines.len() - after] {
+            println!("    {sign} {}", line(said));
+        }
+    }
+}
+
 fn show(found: &Value) {
     let text = |of: &Value, key: &str| line(of[key].as_str().unwrap_or_default());
     let cards = found["cards"].as_array().map_or(&[][..], Vec::as_slice);
@@ -306,6 +321,12 @@ fn show(found: &Value) {
                 text(one, "result"),
                 text(one, "title")
             );
+        }
+        if card["kind"] == "rules" {
+            println!("    {}", text(details, "why"));
+            let [now, wanted] =
+                ["now", "wanted"].map(|key| details[key].as_str().unwrap_or_default());
+            differs(now, wanted);
         }
         if card["kind"] == "doubt" {
             quote(details["summary"].as_str().unwrap_or_default());

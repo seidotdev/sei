@@ -2,8 +2,8 @@
 //! only suggests: what comes of a suggestion is decided after the turn, without it.
 use crate::interaction::invalid;
 use sei_store::{
-    BotStore, ChannelStore, DutyStore, FeedStore, FlowStore, MemoryStore, ProjectStore, TaskStore,
-    sqlite::StorePool,
+    BotStore, ChannelStore, DutyStore, FeedStore, FileStore, FlowStore, MemoryStore, ProjectStore,
+    TaskStore, sqlite::StorePool,
 };
 use sei_types::{
     error::SeiError,
@@ -185,6 +185,21 @@ pub async fn answer(
                 true => Err(invalid("there are no notes on that topic")),
                 false => Ok(json!({ "notes": found })),
             }
+        }
+        Some("sei_open_file") => {
+            let path = asked["path"].as_str().unwrap_or_default().trim();
+            let file = store.open_file(session.physical_session_id, path).await?;
+            Ok(json!({ "path": file.path, "version": file.version, "text": file.text }))
+        }
+        Some("sei_suggest_rules") => {
+            let text = |name: &str| redactor.all(asked[name].as_str().unwrap_or_default()).text;
+            let file = asked["file"].as_str().unwrap_or_default().trim();
+            let turn = session.physical_session_id;
+            store
+                .suggest_rules(turn, file, &text("text"), &text("why"))
+                .await?;
+            Ok(json!({ "state": "suggested",
+                "note": "Nothing has changed. The user decides, and until then you go by what the file says now." }))
         }
         Some("sei_report_conflict") => conflict(store, session, redactor, asked).await,
         _ => Err(invalid("no such tool")),
@@ -469,10 +484,21 @@ async fn propose(
         text.filter(|text| !text.is_empty())
     };
     let project = one_of(projects, asked)?;
+    let mut objective = text("objective").ok_or_else(|| invalid("an objective is required"))?;
+    // The agent has files and rules of its own, and only gets what is named here.
+    for path in texts(asked, "rules")? {
+        let file = store.open_file(session.physical_session_id, &path).await?;
+        objective.push_str(&format!(
+            "\n\nThis from {} of the Bot, version {}, counts here too:\n\n{}",
+            file.path,
+            file.version,
+            file.text.unwrap_or_default().trim()
+        ));
+    }
     let proposal = Proposal {
         project_id: project,
         title: text("title").ok_or_else(|| invalid("a title is required"))?,
-        objective: Some(text("objective").ok_or_else(|| invalid("an objective is required"))?),
+        objective: Some(objective),
         done_when: text("done_when"),
         check: match asked["check"].as_str().map(str::trim) {
             None | Some("") => None,

@@ -2,7 +2,7 @@
 //! of it, and having a model without tools say what can go when there is little room left.
 use super::*;
 use crate::interaction::invalid;
-use sei_store::{MemoryStore, StopStore};
+use sei_store::{FileStore, MemoryStore, StopStore};
 use sei_types::{
     memory::{self, Memory, MemoryChange, NewNote, News, Told},
     store::{BotView, Tidied},
@@ -108,6 +108,7 @@ pub(super) async fn instructions(
     role: String,
 ) -> Result<(String, Told), SeiError> {
     let memory = shared.store.memory_for(bot.id).await?;
+    let role = role + &bot_files::told(&shared.store.files(Some(bot.id)).await?);
     let told = Told {
         role: data_encoding::HEXLOWER.encode(&Sha256::digest(&role)),
         notes: memory.notes.iter().map(|note| note.id).collect(),
