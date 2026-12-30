@@ -22,6 +22,7 @@ mod evidence;
 mod failures;
 mod feed;
 mod files;
+mod followup;
 mod gates;
 mod lead;
 mod wording;

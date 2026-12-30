@@ -473,6 +473,11 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             text.truncate(text.floor_char_boundary(REPORT));
             text
         });
+        let told = report.told.into_iter().map(|mut text| {
+            text.truncate(text.floor_char_boundary(REPORT / 3));
+            text
+        });
+        let told: Vec<_> = told.collect();
         // What strangers wrote never gets into a Bot's own conversation.
         let title = match task.outside {
             true => FROM_OUTSIDE,
@@ -482,7 +487,7 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             "state": task.lifecycle, "plan": task.plan_status, "waits_for": task.held_back,
             "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
                 "outcome": run.outcome, "ended_at": run.ended_at })),
-            "last_report": said, "checked": report.check,
+            "last_report": said, "checked": report.check, "owner_said_there": told,
             "way": task.way, "apart": task.apart, "with": task.worker,
             "needs": task.needs.iter().map(|need| json!({ "task": need.work_item_id,
                 "needed": need.needed, "state": need.state, "result": need.result })).collect::<Vec<_>>(),

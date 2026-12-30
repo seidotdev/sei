@@ -1,7 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
-    estop, failures, feed, graph, handoff, inputs, origins, patrols,
+    estop, failures, feed, followup, graph, handoff, inputs, origins, patrols,
     project::{NOW, new_id},
     race, review, schedule, seal, session, steps, ways,
 };
@@ -12,8 +12,8 @@ use sei_types::{
     schema::{ActorKind, WorkItemKind},
     store::{
         AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueRun, DueStep, GateAnswer,
-        GateAnswered, GateView, GoalView, HandOver, Most, MutualWait, NextStep, RunRequest,
-        RunStarted, RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore,
+        GateAnswered, GateView, GoalView, GoesOn, HandOver, LedTo, Most, MutualWait, NextStep,
+        RunRequest, RunStarted, RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore,
         TurnSettlement, Way, WorkItemChange, WorkItemDraft, WorkItemView,
     },
 };
@@ -112,6 +112,12 @@ pub(super) fn create(
                 || !new.depends_on.is_empty()))
         || (!goal && (new.from_task.is_some() || new.ongoing))
         || (new.copied_from.is_some() && (goal || new.check.is_some() || new.parent_id.is_some()))
+        || (new.goes_on.is_some()
+            && (goal
+                || new.check.is_some()
+                || new.parent_id.is_some()
+                || new.copied_from.is_some()
+                || new.how.way.is_some()))
         // A part is approved with what it is a part of.
         || (new.draft && new.parent_id.is_some())
     {
@@ -237,7 +243,11 @@ pub(super) fn create(
     )?;
     let own = id.to_string();
     super::results::begin(tx, &own)?;
-    match new.parent_id.or(new.copied_from).or(new.from_task) {
+    if let Some(on) = &new.goes_on {
+        followup::begin(tx, &own, &on.task.to_string(), goal_id.as_deref(), on.apart)?;
+    }
+    let after = new.goes_on.as_ref().map(|on| on.task);
+    match (new.parent_id.or(new.copied_from).or(new.from_task)).or(after) {
         Some(from) => {
             let from = from.to_string();
             origins::made_for(tx, &own, "work", Some(&from))?;
@@ -264,6 +274,12 @@ pub(super) fn create(
         kept.ongoing = new.ongoing;
         kept.copied_from = new.copied_from.map(|id| id.to_string());
         super::race::store(tx, &own, &kept)?;
+    }
+    if new.goes_on.is_some() {
+        tx.execute(
+            "UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{}'),'$.goes_on',1) WHERE id=?",
+            [&own],
+        )?;
     }
     if stands && !draft {
         graph::approve(tx, &own)?;
@@ -605,6 +621,9 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             |r| r.get(0),
         )?;
         return Ok(original);
+    }
+    if req.retry.is_none() && req.scheduled_at.is_none() && !req.for_lead {
+        followup::again(tx, &req.task_id.to_string())?;
     }
     let mut task = runnable(tx, req.task_id)?;
     ways::is_for(tx, &req.task_id.to_string(), req.choice.as_ref())?;
@@ -955,6 +974,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             worker: None,
             apart: false,
             needs: Vec::new(),
+            led_to: Vec::new(),
             waits: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
@@ -973,6 +993,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         view.inputs = inputs::of(db, &view.id)?;
         (view.way, view.worker, view.apart) = ways::of(db, &view.id)?;
         view.needs = ways::needs(db, &view.id)?;
+        view.led_to = followup::led_to(db, &view.id)?;
         view.waits = duties::waits(db, &view.id)?;
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
@@ -998,6 +1019,19 @@ impl TaskStore for StorePool {
 
     async fn way(&self, session: AgentId) -> StoreResult<Option<(Way, Option<String>)>> {
         self.way_of(session).await
+    }
+
+    async fn goes_on_from(
+        &self,
+        from: String,
+        goal: Option<String>,
+        apart: Option<String>,
+    ) -> StoreResult<GoesOn> {
+        self.planned(from, goal, apart).await
+    }
+
+    async fn led_to(&self, session: AgentId) -> StoreResult<Vec<LedTo>> {
+        self.went_on_in(session).await
     }
 
     async fn create_work_item(

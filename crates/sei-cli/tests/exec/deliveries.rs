@@ -431,3 +431,74 @@ fn a_delivery_that_nobody_saw_the_end_of_is_looked_up_and_never_done_again() {
     let done = answer(home, &["tasks", "deliver", &two, "--json"]);
     assert_eq!(done["state"], "sent", "{done}");
 }
+
+#[test]
+fn something_new_goes_on_in_the_session_of_what_is_done_or_in_a_new_one_with_what_it_left() {
+    let (_dir, w, _demo, _up) = works();
+    let home = &w.home;
+    let goal = create(home, &w.project, &["--kind", "goal", "Ship it"]);
+    let args = ["--goal", &goal, "FIRSTWORK fake:count once"];
+    let first = create(home, &w.project, &args);
+    let made = answer(
+        home,
+        &["workspace", "new", &w.project, "--checkout", "worktree"],
+    );
+    let place = made["workspace"]["workspace_id"].as_str().unwrap();
+    let (code, one, said) = run(home, &first, &["--workspace", place]);
+    assert_eq!(code, 0, "{said}");
+    let id = one["session"]["session_id"].as_str().unwrap().to_owned();
+    answer(home, &["tasks", "complete", &first]);
+    let runs = || answer(home, &["run", "list", "--task", &first, "--json"]);
+    let accepted = runs();
+
+    // It takes no more input, and says what does work.
+    let (code, _, said) = session(home, &["send", &id, "and the tests"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("sei session continue"), "{said}");
+    let (code, _, said) = session(home, &["continue", &id, "--dry-run"]);
+    assert_eq!(code, 0, "{said}");
+    let same = format!("in the same Session, {id}");
+    assert!(said.contains(&same), "{said}");
+    let go_on = |from: &str| {
+        let what = "Go on\nfake:count once more";
+        let (code, _, said) = session(home, &["continue", from, what]);
+        assert_eq!(code, 0, "{said}");
+        let new = said.lines().find_map(|line| line.strip_prefix("as "));
+        (new.unwrap_or_else(|| panic!("{said}")).to_owned(), said)
+    };
+    let (second, said) = go_on(&id);
+    assert!(said.contains(&same) && said.contains(&goal), "{said}");
+    assert_eq!(runs(), accepted);
+    let left = |of: &str| {
+        let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let place = "SELECT o.root_path FROM work_items w JOIN agents a ON a.id=w.bound_agent_id
+            JOIN workspaces k ON k.id=a.workspace_id JOIN checkouts o ON o.id=k.checkout_id WHERE w.id=?";
+        let place: String = db.query_row(place, [of], |r| r.get(0)).unwrap();
+        let count = fs::read_to_string(Path::new(&place).join("answer.txt")).unwrap();
+        (PathBuf::from(place), count.trim().to_owned())
+    };
+    let (folder, count) = left(&second);
+    assert_eq!(count, "2");
+    let logs = || text(&sei(home, "hang", &["logs", &id]).stderr);
+    let next = format!("goes on with {second}  Go on]");
+    assert!(logs().contains(&next), "{}", logs());
+    let origin = sei(home, "hang", &["tasks", "origin", &first]);
+    let origin = text(&origin.stdout);
+    assert!(origin.contains(&format!("led to    {second}")), "{origin}");
+
+    // Its folder is gone. What it left was kept, and the next one begins with that.
+    answer(home, &["tasks", "complete", &second]);
+    fs::remove_dir_all(&folder).unwrap();
+    let (third, said) = go_on(&second);
+    assert!(said.contains("its files are gone"), "{said}");
+    assert!(said.contains("which were not delivered yet"), "{said}");
+    let (new, count) = left(&third);
+    assert_eq!(count, "3");
+    assert_ne!(new, folder);
+    assert!(
+        logs().contains(&format!("goes on with {third}  Go on in agt_")),
+        "{}",
+        logs()
+    );
+}

@@ -32,7 +32,7 @@ pub(super) const IS: (&str, &str) = (
     "this Task is a race; `sei tasks compare` shows it",
 );
 /// The item `w` is a candidate.
-const IN: &str = "EXISTS(SELECT 1 FROM work_items p WHERE p.id=w.parent_id AND json_type(p.plan_artifact_json,'$.race') IS 'object')";
+pub(super) const IN: &str = "EXISTS(SELECT 1 FROM work_items p WHERE p.id=w.parent_id AND json_type(p.plan_artifact_json,'$.race') IS 'object')";
 /// It is one, and it is not the one that was picked.
 pub(super) const UNPICKED: (&str, &str) = (
     "EXISTS(SELECT 1 FROM work_items p WHERE p.id=w.parent_id AND json_type(p.plan_artifact_json,'$.race') IS 'object'
@@ -277,6 +277,7 @@ fn begin(
             ongoing: false,
             copied_from: None,
             how: Default::default(),
+            goes_on: None,
         };
         let candidate = runs::create(tx, &StoreCaller::Host, &draft)?;
         // Whoever is in charge of the race is in charge of it, and it is as little to be trusted.

@@ -640,6 +640,13 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             if origins.is_empty() {
                 println!("Nobody knows any more what this goes back to.");
             }
+            for next in item["led_to"].as_array().into_iter().flatten() {
+                println!(
+                    "led to    {}  {}",
+                    text(next, "work_item_id"),
+                    line(text(next, "title"))
+                );
+            }
             for one in &origins {
                 let of = line(text(one, "of"));
                 let what = match text(one, "kind") {

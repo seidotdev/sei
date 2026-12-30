@@ -442,6 +442,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "result.judge"
         | "review.start"
         | "run.retry"
+        | "session.continue"
         | "session.exec"
         | "session.link"
         | "session.recent"
@@ -3316,6 +3317,7 @@ async fn handle(
         "estop.status" => estop::status(shared).await,
         "work_item.create" => tasks::create(shared, params, key).await,
         "work_item.copy" => tasks::copy(shared, params, key).await,
+        "session.continue" => tasks::go_on_from(shared, params, key).await,
         "work_item.submit" => tasks::submit(shared, params, key).await,
         "work_item.submitted" => tasks::submitted(shared, params).await,
         "work_item.board" => tasks::board(shared, params).await,
@@ -3324,7 +3326,8 @@ async fn handle(
             use sei_types::store::OutcomeStore;
             let target = params["target"].as_str().unwrap_or_default();
             let session = listener(&shared.store, target).await?.session_id;
-            Ok(json!({ "outcomes": shared.store.outcomes(session).await? }))
+            let led_to = sei_store::TaskStore::led_to(&shared.store, session).await?;
+            Ok(json!({ "outcomes": shared.store.outcomes(session).await?, "led_to": led_to }))
         }
         "work_item.deliver" => deliveries::deliver(shared, &shared.store, params, key).await,
         "work_item.failures" => tasks::failures(shared, params).await,
@@ -4179,6 +4182,9 @@ async fn continuation(
     let project = summary.project_id.ok_or_else(|| gone("project"))?;
     let workspace = summary.workspace_id.ok_or_else(|| gone("workspace"))?;
     let workspace = shared.store.workspace(workspace).await?;
+    if !Path::new(&workspace.root_path).exists() {
+        return Err(gone("folder, with the files that were in it,"));
+    }
     let choice = choice.unwrap_or(summary.next);
     let way = sei_store::TaskStore::way(&shared.store, summary.session_id).await?;
     if way.is_some() {

@@ -209,7 +209,7 @@ fn traces(db: &Connection, of: &str, limit: u32) -> Result<Vec<Trace>> {
     let found: Option<(String, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT a.id,coalesce((SELECT task_id FROM runs WHERE id=?1),
-                 (SELECT id FROM work_items WHERE active_agent_id=a.id OR bound_agent_id=a.id LIMIT 1)),(SELECT id FROM runs WHERE id=?1)
+                 (SELECT id FROM work_items WHERE active_agent_id=a.id OR bound_agent_id=a.id ORDER BY active_agent_id IS a.id DESC,rowid DESC LIMIT 1)),(SELECT id FROM runs WHERE id=?1)
              FROM agents a WHERE a.id=coalesce((SELECT agent_id FROM runs WHERE id=?1),
                  (SELECT coalesce(active_agent_id,bound_agent_id) FROM work_items WHERE id=?1),?1)",
             [of],

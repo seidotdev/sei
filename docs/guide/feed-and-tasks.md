@@ -70,6 +70,20 @@ If you ask a Bot twice to be told of the same thing, you are told once.
 
 If you [erase](./security.md#purging) the message, its words go from the Tasks that repeat them and from what their agents were given. Such a Task waits until you change its text, so that nobody works on without what you had asked for. A Task that only goes back to the message goes on.
 
+### Go on after work is done
+
+When you accept a Task, its Session has nothing left to do and takes no more input. What you accepted stays as it is. There are three ways to go on:
+
+- **Ask about it.** `sei session send <session> --btw "<question>"` answers from the history and changes nothing.
+- **Do the same once more.** `sei tasks run <task-id>` opens the Task again in its own Session. It is done again only when you accept what the new run brings; the earlier runs stay on record. Only you can do this: a Task that is done never starts again by itself.
+- **Have something new done.** `sei session continue <session|task-id> "<what>"` makes a new Task, which names the earlier one. Add `--dry-run` to see first where it would go on.
+
+A new Task goes on in the same Session, with what that knows and with its files, if both work towards the same open Goal and nothing speaks against it. Otherwise it gets a new Session, and Sei says why: another Bot leads the new work, the files were put away or are gone, the Session is at work on something else, or it holds what a stranger wrote. A new Session is given what the earlier Task was asked for and its report. If you have not delivered yet what that one left, the new one starts with those files. Use `--new-session` if you want a clean start.
+
+`sei logs <session>` and `sei tasks origin <task-id>` name what came after.
+
+You can still write to a Session while its Task is open. The Bot that leads the Task sees what you wrote there the next time that it looks at its work. It is not woken for it.
+
 ### Point at something in a list
 
 When you write "do the second one", you mean the list that you were looking at. A client can send that list along with a message to a Bot, each entry with its ID and the version that you saw: `sei session send @<bot> --shown <id>@<version>,<id>@<version> "Do the second one"`. The Bot is told that order and which of the entries changed since or are gone, and is to ask you rather than take what is in the second place now. An answer to a card needs the card's version in any case.

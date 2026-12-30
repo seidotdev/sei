@@ -334,6 +334,7 @@ fn task(s: &Space, key: &str) -> WorkItemDraft {
         ongoing: false,
         copied_from: None,
         how: Default::default(),
+        goes_on: None,
     }
 }
 
@@ -382,8 +383,8 @@ fn only_completions_owing_a_human_action_enter_needs_you() {
         };
         let id = s.add(&quiet);
         s.runs(id, &format!("q{i}"), Outcome::Succeeded);
-        // It is closed: another run of it is refused.
-        assert!(why(s.run(id, &format!("again{i}"))).contains("closed"));
+        // It closed by itself, and does so again when a person has it done once more.
+        s.runs(id, &format!("again{i}"), Outcome::Succeeded);
     }
     assert_eq!(s.cards(), []);
 
@@ -1325,6 +1326,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
                 ongoing: false,
                 copied_from: None,
                 how: Default::default(),
+                goes_on: None,
             },
         ))
         .unwrap()
@@ -5085,7 +5087,13 @@ fn failed_task_finding_remains_versioned_evidence() {
     let v3 = s.finds(&own.session, &v3).unwrap();
     assert!(s.open(&reads.session, &v3.result).is_ok());
     assert!(why(s.open(&reads.session, &v1.result)).contains("no such result"));
-    let turn = s.turn(session, "after", true);
+    assert!(why(s.say(session, "after", true)).contains("is done"));
+    // A turn that was still at it when the Task was accepted hands in nothing more.
+    let (late, run) = s.at_work(&task(&s, "late"));
+    let session = run.session.session_id;
+    s.ran(run, Outcome::Succeeded);
+    let turn = s.turn(session, "still at it", true);
+    s.set("done", late, WorkItemChange::Complete).unwrap();
     assert!(why(s.finds(&turn, &noted("late"))).contains("closed"));
 }
 
@@ -12463,5 +12471,318 @@ mod told {
         for id in ["wrk_01ARZ3NDEKTSV4RRFFQ69G5FAV", "art_none", "gat_none"] {
             assert_eq!(still(id, "1"), Still::Gone, "{id}");
         }
+    }
+}
+
+/// Work that comes after work that is done.
+mod going_on {
+    use super::*;
+
+    impl Space {
+        /// A Task of this Goal that ran and was accepted.
+        fn done(&self, goal: Option<WorkItemId>, key: &str) -> (WorkItemId, AgentId) {
+            let id = self.add(&WorkItemDraft {
+                goal_id: goal,
+                ..task(self, key)
+            });
+            let run = self.run(id, key).unwrap();
+            let session = run.session.session_id;
+            self.ran(run, Outcome::Succeeded);
+            self.set(&format!("accept {key}"), id, WorkItemChange::Complete)
+                .unwrap();
+            (id, session)
+        }
+
+        /// Something new for this Goal that goes on from `from`.
+        fn next(&self, from: WorkItemId, goal: Option<WorkItemId>, key: &str) -> WorkItemId {
+            self.add(&WorkItemDraft {
+                goal_id: goal,
+                goes_on: Some(sei_types::store::GoOnFrom {
+                    task: from,
+                    apart: false,
+                }),
+                ..task(self, key)
+            })
+        }
+
+        fn types(&self, session: AgentId, key: &str) -> Answer<QueueItemId> {
+            self.say(session, key, true)
+        }
+
+        /// Why it would not go on in the same Session.
+        fn because(&self, from: impl ToString) -> Option<String> {
+            block_on(self.pool.goes_on_from(from.to_string(), None, None))
+                .unwrap()
+                .because
+        }
+
+        fn sessions(&self) -> i64 {
+            let all = "SELECT count(*) FROM agents WHERE kind='session'";
+            self.db().query_row(all, [], |r| r.get(0)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_task_that_is_done_runs_again_as_it_was_and_only_for_a_person() {
+        let s = space();
+        let goal = s.goal("goal");
+        let (id, session) = s.done(Some(goal), "first");
+        let before = view_of(&s, id).runs;
+        assert!(why(s.start(id, "by itself", s.place(), None, true)).contains("closed"));
+        assert!(
+            why(s.run_at(id, "at its time", s.place(), Some("2026-12-01T00:00:00Z")))
+                .contains("closed")
+        );
+
+        let again = s.run(id, "again").unwrap();
+        assert_eq!(again.session.session_id, session);
+        s.ran(again, Outcome::Succeeded);
+        let now = view_of(&s, id);
+        // What it was before is still on record, and what it is now nobody accepted yet.
+        assert_eq!(
+            (now.lifecycle.as_str(), &now.runs[1..]),
+            ("open", &before[..])
+        );
+        assert_eq!(s.cards()[0].kind, "review");
+        s.set("ok", id, WorkItemChange::Complete).unwrap();
+
+        // Not one whose Goal is over, or that was given up.
+        s.set("end", goal, WorkItemChange::End).unwrap();
+        assert!(why(s.run(id, "too late")).contains("closed"));
+        let (given_up, _) = s.done(None, "second");
+        s.runs(given_up, "once more", Outcome::Failed);
+        s.set("no", given_up, WorkItemChange::Cancel).unwrap();
+        assert!(why(s.run(given_up, "gone")).contains("closed"));
+    }
+
+    #[test]
+    fn a_session_whose_work_is_done_takes_nothing_but_new_work() {
+        let s = space();
+        let goal = s.goal("goal");
+        let (first, session) = s.done(Some(goal), "first");
+        let refused = why(s.types(session, "and the tests"));
+        assert!(refused.contains("sei session continue"), "{refused}");
+        let go_on = SessionResumption {
+            attach: Vec::new(),
+            idempotency_key: "on".into(),
+            session_id: session,
+            provider: "codex".into(),
+            model: None,
+            prompt: Some("go on".into()),
+            switch: false,
+            author: ActorKind::User,
+            rebuild: false,
+        };
+        let refused = why(block_on(s.pool.resume_session(&StoreCaller::Host, &go_on)));
+        assert!(refused.contains("sei session continue"), "{refused}");
+
+        let accepted = view_of(&s, first);
+        let second = s.next(first, Some(goal), "add tests");
+        let new = view_of(&s, second);
+        assert_eq!(
+            (new.session_id, new.workspace_id, new.bot_id),
+            (Some(session), accepted.workspace_id, accepted.bot_id)
+        );
+        assert_eq!(
+            view_of(&s, first).led_to[0].work_item_id,
+            second.to_string()
+        );
+        // Until that is done, the first one does not run again, and a third gets another Session.
+        assert!(why(s.run(first, "again")).contains("another Task"));
+        assert_eq!(
+            s.because(first).unwrap(),
+            "it goes on with another Task now"
+        );
+        let open = block_on(s.pool.goes_on_from(session.to_string(), None, None));
+        assert!(why(open).contains("still open"));
+
+        let run = s.run(second, "second").unwrap();
+        assert_eq!(run.session.session_id, session);
+        // What a person says there does not wake who leads it. It is on the board.
+        let said = s.types(session, "said").unwrap();
+        s.ran(run, Outcome::Succeeded);
+        let turn = block_on(s.pool.dispatch(said)).unwrap().unwrap().0;
+        s.end(&turn, Outcome::Succeeded);
+        let lead = new.bot_id.unwrap();
+        let told = |task: WorkItemId| {
+            let all = block_on(s.pool.reports(lead)).unwrap();
+            all.get(&task.to_string()).map(|one| one.told.clone())
+        };
+        assert_eq!(told(second).unwrap(), ["tidy up"]);
+        assert!(told(first).unwrap_or_default().is_empty());
+        let duties = "SELECT count(*) FROM coordination_duties WHERE status='awaiting_fulfillment' AND wake_reason LIKE '%person%'";
+        let woken: i64 = s.db().query_row(duties, [], |r| r.get(0)).unwrap();
+        assert_eq!(woken, 0);
+
+        // What was not read when the work was accepted is kept, and starts nothing.
+        let late = s.types(session, "too late").unwrap();
+        s.set("ok", second, WorkItemChange::Complete).unwrap();
+        let kept = block_on(s.pool.queue_item(late)).unwrap();
+        assert_eq!(kept.status, QueueItemStatus::Paused);
+        assert!(why(block_on(s.pool.resume_queue(session))).contains("sei session continue"));
+        assert_eq!(view_of(&s, first).runs, accepted.runs);
+        assert_eq!(view_of(&s, first).lifecycle, "completed");
+    }
+
+    #[test]
+    fn something_new_only_goes_on_in_the_same_session_where_nothing_speaks_against_it() {
+        let s = space();
+        let (goal, other) = (s.goal("goal"), s.goal("other"));
+        let (task, session) = s.done(Some(goal), "first");
+        assert_eq!(s.because(task), None);
+        let to = |goal: WorkItemId| {
+            let plan = s
+                .pool
+                .goes_on_from(task.to_string(), Some(goal.to_string()), None);
+            block_on(plan).unwrap()
+        };
+        assert_eq!(to(goal).session_id, Some(session));
+        let apart = to(other);
+        assert_eq!((apart.session_id, apart.was_in), (None, Some(session)));
+        assert!(apart.because.unwrap().contains("the same Goal"));
+
+        // Two that have none do not have the same.
+        let (alone, _) = s.done(None, "alone");
+        assert!(s.because(alone).unwrap().contains("the same Goal"));
+        let next = view_of(&s, s.next(alone, None, "after it"));
+        assert_eq!((next.session_id, next.workspace_id), (None, None));
+
+        // Each of these for as long as it holds.
+        let db = s.db();
+        db.execute_batch("DROP TRIGGER trg_work_items_origin_role_immutable")
+            .unwrap();
+        let holds = |set: &str, back: &str, says: &str| {
+            for (sql, expect) in [(set, Some(says)), (back, None)] {
+                assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+                let because = s.because(task);
+                match expect {
+                    Some(says) => assert!(
+                        because.as_ref().unwrap().contains(says),
+                        "{sql}: {because:?}"
+                    ),
+                    None => assert_eq!(because, None, "{sql}"),
+                }
+            }
+        };
+        let of =
+            |table: &str, set: &str, is: &str| format!("UPDATE {table} SET {set} WHERE id='{is}'");
+        let place = view_of(&s, task).workspace_id.unwrap().to_string();
+        let (task_id, agent) = (task.to_string(), session.to_string());
+        let lead = view_of(&s, task).bot_id.unwrap().to_string();
+        for (table, id, set, back, says) in [
+            (
+                "agents",
+                &agent,
+                "status='running'",
+                "status='idle'",
+                "at work",
+            ),
+            (
+                "agents",
+                &agent,
+                "deleted_at='now'",
+                "deleted_at=NULL",
+                "gone",
+            ),
+            (
+                "workspaces",
+                &place,
+                "archived_at='now'",
+                "archived_at=NULL",
+                "put away",
+            ),
+            (
+                "work_items",
+                &task_id,
+                "origin_role='member'",
+                "origin_role='owner'",
+                "outside",
+            ),
+            (
+                "work_items",
+                &task_id,
+                "lifecycle='archived'",
+                "lifecycle='completed'",
+                "given up",
+            ),
+            (
+                "agents",
+                &agent,
+                &format!(
+                    "parent_agent_id=(SELECT max(id) FROM agents WHERE kind='bot' AND id<>'{lead}')"
+                ),
+                &format!("parent_agent_id='{lead}'"),
+                "another Bot",
+            ),
+        ] {
+            holds(&of(table, set, id), &of(table, back, id), says);
+        }
+    }
+
+    #[test]
+    fn what_a_check_of_one_task_said_is_not_what_the_next_one_in_its_session_shows() {
+        let s = space();
+        let goal = s.goal("goal");
+        let verify = json!({ "command": "make test", "repair_attempts": 0 });
+        let first = s.add(&WorkItemDraft {
+            goal_id: Some(goal),
+            verify: Some(verify),
+            ..task(&s, "first")
+        });
+        s.passes(first, "r", || ());
+        s.set("ok", first, WorkItemChange::Complete).unwrap();
+        let checked = |task: WorkItemId| {
+            let subject = block_on(s.pool.review_subject(goal)).unwrap();
+            let title = view_of(&s, task).title;
+            let part = subject.parts.iter().find(|part| part.title == title);
+            part.unwrap().last_check.is_some()
+        };
+        let second = s.add(&WorkItemDraft {
+            goal_id: Some(goal),
+            goes_on: Some(sei_types::store::GoOnFrom {
+                task: first,
+                apart: false,
+            }),
+            ..task(&s, "second")
+        });
+        assert_eq!(
+            view_of(&s, second).session_id,
+            view_of(&s, first).session_id
+        );
+        s.runs(second, "r2", Outcome::Succeeded);
+        s.set("ok2", second, WorkItemChange::Complete).unwrap();
+        assert_eq!((checked(first), checked(second)), (true, false));
+    }
+
+    #[test]
+    fn only_what_can_start_has_a_session() {
+        let s = space();
+        let most = Most { minutes: 30, ..ANY };
+        let tasks: Vec<_> = (0..10)
+            .map(|n| s.add(&task(&s, &format!("approved{n}"))))
+            .collect();
+        let start = |round: &str| -> Vec<RunStarted> {
+            let ready = tasks.iter().filter(|id| {
+                let task = view_of(&s, **id);
+                task.lifecycle == "open" && task.runs.is_empty()
+            });
+            let room =
+                |id: &&WorkItemId| block_on(s.pool.has_room(**id, most, &json!({}))).unwrap();
+            let ready = ready.filter(room);
+            ready
+                .map(|id| s.run(*id, &format!("{round}{id}")).unwrap())
+                .collect()
+        };
+        let mut running = start("a");
+        assert_eq!((running.len(), s.sessions()), (3, 3));
+        // One that is given up while it waits leaves nothing behind.
+        s.set("no", tasks[9], WorkItemChange::Cancel).unwrap();
+        assert_eq!((start("b").len(), s.sessions()), (0, 3));
+        let done = running.pop().unwrap();
+        let id = done.task_id;
+        s.ran(done, Outcome::Succeeded);
+        s.set("ok", id, WorkItemChange::Complete).unwrap();
+        assert_eq!((start("c").len(), s.sessions()), (1, 4));
+        assert_eq!(view_of(&s, tasks[9]).session_id, None);
     }
 }

@@ -785,6 +785,7 @@ pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
         [id],
     )?;
     duties::closed(tx, id)?;
+    super::followup::closed(tx, id)?;
     if how.starts_with("lifecycle='completed'") {
         patrols::fared(tx, id, patrols::Fate::Good)?;
         super::told::done(tx, id)?;

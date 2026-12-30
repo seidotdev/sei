@@ -497,6 +497,46 @@ enum Session {
         #[arg(long)]
         json: bool,
     },
+    /// Have something new done that goes on from what a Session or a Task did. It is a Task of its
+    /// own: what the earlier one was for, and what you accepted of it, stays as it is. It uses the
+    /// same Session if both work towards one Goal and nothing speaks against it, and a new one
+    /// otherwise. To ask about what was done, use `sei session send --btw`; to do the same once
+    /// more, `sei tasks run`.
+    Continue {
+        /// Full Session ID or exact name, or the ID of the Task.
+        target: String,
+        /// What is to be done.
+        #[arg(required_unless_present = "dry_run")]
+        content: Option<String>,
+        /// Otherwise the first line of that.
+        #[arg(long)]
+        title: Option<String>,
+        /// What it works towards. Otherwise the Goal of the earlier Task, if that is still open.
+        #[arg(long, value_name = "GOAL")]
+        goal: Option<String>,
+        /// When it is done, for the model.
+        #[arg(long)]
+        done_when: Option<String>,
+        #[command(flatten)]
+        verify: Verify,
+        /// Use a new Session in any case.
+        #[arg(long)]
+        new_session: bool,
+        /// What a new Session runs on: codex, claude or pi.
+        #[arg(long, value_name = "NAME")]
+        harness: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Only show where it would go on. Nothing is made and nothing runs.
+        #[arg(long)]
+        dry_run: bool,
+        /// Return once the run is durably accepted. It goes on.
+        #[arg(long)]
+        no_wait: bool,
+        /// Print where it goes on as JSON.
+        #[arg(long, requires = "dry_run")]
+        json: bool,
+    },
     /// Let the agents of two Sessions send each other messages. Neither can read the other's
     /// history or files. One that does not run in a sandbox can send, and gets no message. With
     /// one ID, shows what that Session is linked to.
@@ -1698,6 +1738,58 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
                 );
             }
             return Ok(());
+        }
+        Session::Continue {
+            target,
+            content,
+            title,
+            goal,
+            done_when,
+            verify,
+            new_session,
+            harness,
+            model,
+            dry_run,
+            no_wait,
+            json,
+        } => {
+            let params = json!({ "target": target, "content": content, "title": title, "goal_id": goal,
+                "done_when": done_when, "verify": verify.command, "repair_attempts": verify.repair_attempts,
+                "new_session": new_session, "dry_run": dry_run });
+            let made = call(home, "session.continue", params, Some(new_key())).await;
+            let made = made.map_err(fail)?;
+            let on = &made["goes_on"];
+            if json {
+                println!("{on}");
+                return Ok(());
+            }
+            let text = |name: &str| line(on[name].as_str().unwrap_or_default());
+            eprintln!("goes on from {}  {}", text("from"), text("title"));
+            match on["session_id"].is_string() {
+                true => eprintln!("in the same Session, {}", text("session_id")),
+                false => eprintln!(
+                    "in a new Session, because of the one before: {}",
+                    text("because")
+                ),
+            }
+            if on["undelivered"] == true {
+                eprintln!("with the files that one left, which were not delivered yet");
+            }
+            if on["goal_id"].is_string() {
+                eprintln!("for the Goal {}", text("goal_id"));
+            }
+            if dry_run {
+                return Ok(());
+            }
+            let task = made["work_item_id"].as_str().unwrap_or_default();
+            eprintln!("as {task}");
+            if made["redacted"] == true {
+                eprintln!("a secret was removed from it");
+            }
+            let from = (on["undelivered"] == true).then(|| on["from"].clone());
+            let params = json!({ "work_item_id": task, "on": from, "harness": harness, "model": model,
+                "background": no_wait, "interactive": attended() });
+            return exec(home, "work_item.run_again", params).await;
         }
         Session::Link { session, other } => return link(home, session, other, true).await,
         Session::Unlink { session, other } => return link(home, session, Some(other), false).await,

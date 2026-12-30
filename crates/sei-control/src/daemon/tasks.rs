@@ -105,6 +105,10 @@ async fn make(
         ongoing: params["ongoing"] == true,
         copied_from: item(params, "copied_from")?,
         how: crate::ways::asked(&shared.store, params, project).await?,
+        goes_on: item(params, "goes_on_from")?.map(|task| sei_types::store::GoOnFrom {
+            task,
+            apart: params["new_session"] == true,
+        }),
     };
     let id = match from {
         Some(program) => shared.store.submit_work_item(program, &draft).await?,
@@ -132,6 +136,78 @@ pub(super) async fn copy(
         "objective": of.objective, "done_when": of.done_when, "verify": check["command"],
         "repair_attempts": check["repair_attempts"], "draft": params["draft"], "copied_from": id });
     make(shared, &asked, key, None).await
+}
+
+/// Something new that goes on from a Task that is done, or from its Session. What that one was asked
+/// for, and what was accepted of it, stays as it is. With `dry_run` it only says where this would go
+/// on. Nothing runs yet.
+pub(super) async fn go_on_from(
+    shared: &Shared,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let target = params["target"].as_str().unwrap_or_default();
+    let from = match target.parse::<WorkItemId>() {
+        Ok(task) => task.to_string(),
+        Err(_) => (resolve(&shared.store, target).await?.session_id).to_string(),
+    };
+    let goal = item(params, "goal_id")?.map(|id| id.to_string());
+    let apart = (params["new_session"] == true).then(|| "another one was asked for".to_owned());
+    let plan = |apart| shared.store.goes_on_from(from.clone(), goal.clone(), apart);
+    let mut plan = match plan(apart).await? {
+        on if on.session_id.is_none() => on,
+        on => {
+            let place = on
+                .workspace_id
+                .ok_or_else(|| invalid("no such workspace"))?;
+            let place = shared.store.workspace(place).await?;
+            match Path::new(&place.root_path).exists() {
+                true => on,
+                false => plan(Some("its files are gone".to_owned())).await?,
+            }
+        }
+    };
+    // Only what can still be had, and it has to be kept for that.
+    plan.undelivered &= plan.session_id.is_none()
+        && match (plan.from.parse(), plan.project_id) {
+            (Ok(task), Some(project)) => deliveries::early(shared, task, project).await.is_ok(),
+            _ => false,
+        };
+    let mut told = json!({ "goes_on": plan });
+    if params["dry_run"] == true {
+        return Ok(told);
+    }
+    let content = params["content"].as_str().unwrap_or_default().trim();
+    if content.is_empty() {
+        return Err(invalid("say what is to be done"));
+    }
+    let title: String = match params["title"].as_str() {
+        Some(title) => title.to_owned(),
+        None => (content.lines().next().unwrap_or_default().chars().take(80)).collect(),
+    };
+    let mut asked = params.clone();
+    for (name, value) in [
+        ("kind", json!("task")),
+        ("project_id", json!(plan.project_id)),
+        ("goal_id", json!(plan.goal_id)),
+        ("title", json!(title)),
+        ("objective", json!(content)),
+        ("goes_on_from", json!(plan.from)),
+        ("new_session", json!(plan.session_id.is_none())),
+        ("refers", json!([plan.from])),
+    ] {
+        asked[name] = value;
+    }
+    let made = make(shared, &asked, key, None).await?;
+    let task = item(&made, "work_item_id")?;
+    let task = shared.store.work_items(task).await?.pop();
+    // Something may have come in between, and what counts is what was made.
+    if task.is_some_and(|task| task.session_id.is_none()) && plan.session_id.is_some() {
+        told["goes_on"] = json!(shared.store.goes_on_from(from, goal, None).await?);
+    }
+    told["work_item_id"] = made["work_item_id"].clone();
+    told["redacted"] = made["redacted"].clone();
+    Ok(told)
 }
 
 /// What a person changes about the text of a Task or a Goal.

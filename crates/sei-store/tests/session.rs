@@ -2783,6 +2783,7 @@ mod handover {
                 ongoing: false,
                 copied_from: None,
                 how: Default::default(),
+                goes_on: None,
             }
         }
 
@@ -3153,7 +3154,7 @@ mod handover {
                     "took this Task over",
                 ),
                 (
-                    "work_items SET lifecycle='completed'",
+                    "work_items SET lifecycle='archived'",
                     "work_items SET lifecycle='open'",
                     "closed",
                 ),

@@ -1920,6 +1920,46 @@ pub struct WorkItemDraft {
     pub copied_from: Option<crate::id::WorkItemId>,
     #[serde(skip_serializing_if = "How::is_plain")]
     pub how: How,
+    /// Something new that goes on from a Task that is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goes_on: Option<GoOnFrom>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GoOnFrom {
+    pub task: crate::id::WorkItemId,
+    /// In another Session, also if that one could go on.
+    pub apart: bool,
+}
+
+/// Where something new goes on from what a Task did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GoesOn {
+    pub from: String,
+    /// Nothing if somebody outside wrote it.
+    pub title: Option<String>,
+    pub project_id: Option<crate::id::ProjectId>,
+    pub goal_id: Option<crate::id::WorkItemId>,
+    /// The Session of that Task.
+    pub was_in: Option<AgentId>,
+    /// The same, if it goes on in there. Otherwise a new one is made once the work can start.
+    pub session_id: Option<AgentId>,
+    /// Its workspace then.
+    pub workspace_id: Option<crate::id::WorkspaceId>,
+    pub lead: Option<AgentId>,
+    /// Why it does not go on in that Session.
+    pub because: Option<String>,
+    /// That Task may have changed files that are nowhere else yet.
+    pub undelivered: bool,
+}
+
+/// Work that goes on from what another Task did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LedTo {
+    pub work_item_id: String,
+    pub title: Option<String>,
+    /// Once it runs.
+    pub session_id: Option<AgentId>,
 }
 
 /// What a Task is for, if it is not ordinary work.
@@ -2389,6 +2429,8 @@ pub struct RunReport {
     pub said: Option<String>,
     /// The check that Sei ran itself: `command`, `status` and `exit_code`.
     pub check: Option<Value>,
+    /// What a person told its Session directly since that run began, oldest first.
+    pub told: Vec<String>,
 }
 
 /// How much may be under way before what no person started waits.
@@ -3022,6 +3064,8 @@ pub struct WorkItemView {
     /// It works without seeing what others found who are asked the same.
     pub apart: bool,
     pub needs: Vec<Need>,
+    /// What goes on from it.
+    pub led_to: Vec<LedTo>,
     /// What Sei waits for on its behalf, or on that of a Goal's Tasks.
     pub waits: Vec<WaitView>,
 }
@@ -3499,6 +3543,16 @@ pub trait TaskStore {
     async fn begins_at(&self, task: crate::id::WorkItemId, head: &str) -> StoreResult<String>;
     /// What the Task of this Session is for, if it is no ordinary work, and at which commit.
     async fn way(&self, session: AgentId) -> StoreResult<Option<(Way, Option<String>)>>;
+    /// Where something new for `goal` would go on from this Task or Session. Without a Goal it is that
+    /// of the Task. `apart` says why it is to be in another Session.
+    async fn goes_on_from(
+        &self,
+        from: String,
+        goal: Option<String>,
+        apart: Option<String>,
+    ) -> StoreResult<GoesOn>;
+    /// What goes on from the Tasks of this Session.
+    async fn led_to(&self, session: AgentId) -> StoreResult<Vec<LedTo>>;
     async fn create_work_item(
         &self,
         caller: &StoreCaller,

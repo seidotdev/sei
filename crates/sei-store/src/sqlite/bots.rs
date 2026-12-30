@@ -1034,7 +1034,26 @@ impl BotStore for StorePool {
                     json!({ "command": c["command"], "status": c["status"], "exit_code": c["exit_code"] })
                 });
                 if said.is_some() || check.is_some() {
-                    reports.insert(task, RunReport { said, check });
+                    let told = Vec::new();
+                    reports.insert(task, RunReport { said, check, told });
+                }
+            }
+            // To write to a Session does not take it over, and wakes nobody. Whoever leads it can
+            // read here what was said.
+            let mut query = db.prepare(
+                "SELECT id,text FROM (SELECT w.id,e.payload_json->>'$.text' AS text,e.seq,
+                   row_number() OVER (PARTITION BY w.id ORDER BY e.seq DESC) AS nth
+                 FROM work_items w JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=w.id ORDER BY admitted_at DESC,id DESC LIMIT 1)
+                 JOIN agent_queue_items q ON q.agent_id=r.agent_id AND q.origin_host=0 AND q.created_at>=r.admitted_at
+                 JOIN timeline_events e ON e.id=q.input_event_id AND e.codec=0
+                 WHERE w.owner_agent_id=? AND w.origin_role='owner' AND w.lifecycle='open') WHERE nth<=3 ORDER BY id,seq",
+            )?;
+            let rows = query.query_map([bot.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                if let (task, Some(text)) = row? {
+                    reports.entry(task).or_default().told.push(text);
                 }
             }
             Ok(reports)

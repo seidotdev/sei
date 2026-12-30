@@ -277,7 +277,7 @@ fn worker(db: &Connection, turn: &str) -> Result<Option<(String, String)>> {
              JOIN work_items w ON w.bound_agent_id=a.id AND w.project_id IS NOT NULL
              WHERE s.id=? AND s.status='delivering' AND a.kind='session' AND a.status='running' AND a.deleted_at IS NULL
                AND NOT {OUTSIDE} AND NOT {HEARD}
-             ORDER BY w.rowid DESC LIMIT 1"
+             ORDER BY w.active_agent_id IS a.id DESC,w.rowid DESC LIMIT 1"
         ))?
         .query_row([turn], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?)

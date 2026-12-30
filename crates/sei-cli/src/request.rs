@@ -258,12 +258,16 @@ pub async fn follow(
         positions,
         ..Printer::default()
     };
+    let mut led_to = Vec::new();
     if !positions {
         // Shown where it was asked for. Whoever may not see all work, or asks an older Sei, reads the
         // rest without it.
         let of = connection.call("session.outcomes", json!({ "target": target }));
         match of.await {
-            Ok(all) => printer.outcomes = all["outcomes"].as_array().cloned().unwrap_or_default(),
+            Ok(all) => {
+                let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
+                (printer.outcomes, led_to) = (list("outcomes"), list("led_to"));
+            }
             Err(LinkError::Refused(_)) => {}
             Err(e) => return Err(crate::fail(e)),
         }
@@ -288,6 +292,19 @@ pub async fn follow(
             Ok(result) => {
                 if printer.gap && result["status"] == "running" {
                     continue;
+                }
+                for next in &led_to {
+                    let text = |name: &str| crate::line(next[name].as_str().unwrap_or_default());
+                    let into = match next["session_id"].as_str() {
+                        Some(session) if result["session_id"] == session => String::new(),
+                        Some(session) => format!(" in {}", crate::line(session)),
+                        None => ", not begun yet".to_owned(),
+                    };
+                    eprintln!(
+                        "[goes on with {}  {}{into}]",
+                        text("work_item_id"),
+                        text("title")
+                    );
                 }
                 eprintln!(
                     "[{}: {}]",

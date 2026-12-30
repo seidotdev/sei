@@ -136,7 +136,8 @@ impl Lines {
         if let Some(kept) = commit_at(&self.dir, &name)? {
             return Ok(kept);
         }
-        self.bring(at, commit)?;
+        // A worktree shares what it keeps with its repository, which has it even without the folder.
+        self.bring(if at.exists() { at } else { project }, commit)?;
         let parents = git(&self.dir, &["log", "-1", "--format=%P", commit])?;
         let Some(head) = parents.split_whitespace().next() else {
             return Err(refuse("the repository had no commit yet to build on"));

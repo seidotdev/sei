@@ -299,6 +299,7 @@ fn resume(
         provider: req.provider.clone(),
         model: req.model.clone(),
     };
+    super::followup::takes_input(tx, &req.session_id.to_string())?;
     let before = handoff::choice(tx, &req.session_id.to_string())?;
     let mut resumed = reopen(tx, req.session_id, Some(&choice), Some(req.rebuild))?;
     if req.switch && before != choice {

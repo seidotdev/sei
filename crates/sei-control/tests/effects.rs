@@ -140,6 +140,7 @@ fn release(key: &str) -> WorkItemDraft {
         ongoing: false,
         copied_from: None,
         how: Default::default(),
+        goes_on: None,
         idempotency_key: key.into(),
         kind: WorkItemKind::Task,
         project_id: "prj_01JX0000000000000000000000".parse().unwrap(),
