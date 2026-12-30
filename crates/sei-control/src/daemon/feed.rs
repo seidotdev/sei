@@ -212,6 +212,11 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         return Ok(json!(became));
     }
     if card.kind == "delivery" {
+        if choice == "deliver" {
+            let runs = runs("work_item.deliver", Permission::WorkspaceWrite);
+            let view = acting(view, &card, runs).await?;
+            return deliveries::release(&view.shared, id, key).await;
+        }
         let view = acting(view, &card, false).await?;
         deliveries::over(&view, id, seen).await?;
         return Ok(json!({ "operation_id": id, "seen": true }));

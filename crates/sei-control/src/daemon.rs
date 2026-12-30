@@ -2128,6 +2128,7 @@ async fn one_turn(
             reported,
             candidate,
             &session.physical_session_id.to_string(),
+            there.as_ref().map(|there| there.copy.remote.host),
         )
     });
     if settlement.outcome == sei_types::event::Outcome::Cancelled

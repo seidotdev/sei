@@ -1,5 +1,6 @@
 //! The acceptance check a turn is verified against, frozen before the turn starts.
 use crate::{process::command, stream::Redactor};
+use sei_types::store::Environment;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -56,6 +57,21 @@ pub struct Verification {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_pins: Vec<String>,
     pub duration_ms: u64,
+    /// Where it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Environment>,
+}
+
+/// What a check runs in on this computer. `None` if a part of it cannot be told.
+pub fn here() -> Option<Environment> {
+    let kind = sei_os::kind().ok()?;
+    Some(Environment {
+        system: kind.system,
+        release: kind.release?,
+        machine: kind.machine,
+        name: sei_os::name()?,
+        host: None,
+    })
 }
 
 impl Verification {
@@ -67,6 +83,7 @@ impl Verification {
             output: String::new(),
             changed_pins: Vec::new(),
             duration_ms: 0,
+            environment: None,
         }
     }
 }
@@ -369,6 +386,7 @@ pub async fn run(
         output: clean[cut..].to_owned(),
         changed_pins: Vec::new(),
         duration_ms,
+        environment: tokio::task::spawn_blocking(here).await.ok().flatten(),
     }
 }
 

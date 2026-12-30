@@ -242,6 +242,68 @@ fn a_check_that_was_changed_after_the_run_decides_whether_the_same_files_are_del
 }
 
 #[test]
+fn a_check_that_passed_on_another_machine_runs_again_here_and_only_the_user_can_let_it_count() {
+    let (_dir, mut w, _demo, _up) = works();
+    let marker = w.home.join("only there");
+    w.check = format!("test -e '{}'", marker.display());
+    let home = &w.home;
+    let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let done = |title: &str, script: &str, on: Option<&str>, environment: &str| {
+        fs::write(&marker, "").unwrap();
+        let task = w.completed(title, script, on);
+        // As if that had been somewhere else.
+        let sql = "UPDATE timeline_events SET payload_json=json_replace(payload_json,'$.content_blocks[0].environment',json(?1),
+              '$.observation.content_blocks[0].environment',json(?1))
+            WHERE kind='execution.observed' AND agent_id=(SELECT bound_agent_id FROM work_items WHERE id=?2)";
+        let guard = "SELECT sql FROM sqlite_master WHERE name='trg_timeline_events_no_update'";
+        let guard: String = db.query_row(guard, [], |r| r.get(0)).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE; DROP TRIGGER trg_timeline_events_no_update;")
+            .unwrap();
+        assert!(db.execute(sql, [environment, &task]).unwrap() > 0);
+        db.execute_batch(&format!("{guard}; COMMIT;")).unwrap();
+        task
+    };
+    let there = r#"{"system":"Darwin","release":"27.2.0","machine":"arm64","name":"mini"}"#;
+    // It passes here as well, or nobody kept where that was.
+    let mut last = None::<String>;
+    for (title, script, environment) in [
+        ("One", "echo 1 >one", there),
+        ("Two", "echo 2 >two", "null"),
+    ] {
+        let task = done(title, script, last.as_deref(), environment);
+        let told = answer(home, &["tasks", "deliver", &task, "--json"]);
+        assert_eq!(
+            (&told["state"], &told["check"]["again"]),
+            (&json!("sent"), &json!(true)),
+            "{told}"
+        );
+        let why = told["check"]["why"].as_str().unwrap();
+        assert!(why.starts_with("what it passed in"), "{told}");
+        last = Some(task);
+    }
+
+    let task = done("Three", "echo 3 >three", last.as_deref(), there);
+    fs::remove_file(&marker).unwrap();
+    let line = w.line();
+    let (code, _, said) = tasks(home, &["deliver", &task]);
+    assert!(
+        code == 1 && said.contains("passed on mini (Darwin 27.2.0, arm64), and here"),
+        "{said}"
+    );
+    assert_eq!(w.line(), line);
+    let card = w.cards().remove(0);
+    let (id, version) = (
+        card["card_id"].as_str().unwrap(),
+        card["version"].as_str().unwrap(),
+    );
+    assert_eq!(card["details"]["passed_in"]["name"], "mini");
+    answer(home, &["feed", "respond", id, "deliver", "--seen", version]);
+    assert_ne!(w.line(), line);
+    assert!(w.cards().is_empty());
+}
+
+#[test]
 fn work_that_was_begun_early_waits_for_what_it_is_built_on() {
     let (_dir, w, demo, _up) = works();
     let home = &w.home;

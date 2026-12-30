@@ -174,6 +174,10 @@ async fn respond(
             format!("approved, but not started: {}; {next}", line(why)),
         ));
     }
+    if choice == "deliver" && !matches!(done["state"].as_str(), Some("sent" | "there")) {
+        let why = line(done["reason"].as_str().unwrap_or_default());
+        return Err((1, format!("not delivered: {why}; see `sei feed list`")));
+    }
     println!("done: {} for {}", line(choice), line(card));
     if !done["unconfirmed"].is_null() {
         return Err((

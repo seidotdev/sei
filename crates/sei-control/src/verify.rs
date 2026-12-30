@@ -3,7 +3,7 @@
 use sei_types::{
     error::{ErrorCode, SeiError},
     event::Outcome,
-    id::CheckpointId,
+    id::{CheckpointId, HostId},
     store::VerificationFact,
 };
 use sei_worker::{
@@ -115,6 +115,7 @@ impl Gate {
         report: Option<&Value>,
         candidate: Option<CheckpointId>,
         turn: &str,
+        host: Option<HostId>,
     ) -> VerificationFact {
         let mut run = report
             .and_then(|r| serde_json::from_value::<Verification>(r["verification"].clone()).ok())
@@ -125,12 +126,15 @@ impl Gate {
             run.status = Status::Unverified;
             run.reason = "the checked code was not captured".into();
         }
+        if let Some(environment) = &mut run.environment {
+            environment.host = host;
+        }
         run.output = self.redactor.all(&run.output).text;
         let detail = json!({
             "type": "verification", "attempt": self.runs.len(), "command": self.shown,
             "start_revision": self.start, "status": run.status, "exit_code": run.exit_code,
             "duration_ms": run.duration_ms, "output": run.output,
-            "changed_files": run.changed_pins,
+            "changed_files": run.changed_pins, "environment": run.environment,
         });
         // Attempt 0 is the first check; attempt n follows repair n.
         let mut shown = detail.clone();

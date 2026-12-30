@@ -8,12 +8,12 @@ use sei_plugin::hook::Act;
 use sei_store::{DeliveryStore, ProjectStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
-    store::{Deliverable, DeliveryIntent, DeliveryView, EffectFact},
+    store::{Deliverable, DeliveryIntent, DeliveryView, EffectFact, Passed},
 };
 use sei_worker::{
     checkpoint::Change,
     delivery::{self, Lines, Together},
-    verify::{Status, Verification, freeze},
+    verify::{Status, Verification, freeze, here},
 };
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -25,6 +25,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(600);
 /// Why the check of a Task ran again for its delivery, or did not.
 const SAME_FILES: &str = "exactly these files passed it before";
 const CHECK_CHANGED: &str = "it is not the one that the Task passed";
+const ELSEWHERE: &str = "what it passed in is not what is here, or nobody kept that";
+const RELEASED: &str = "you said that what it passed in counts";
 const MORE_THERE: &str = "the branch has other changes as well";
 /// Files of a clash that are named.
 const NAMED: usize = 10;
@@ -117,6 +119,29 @@ pub(super) async fn deliver(
     params: &Value,
     key: Option<String>,
 ) -> Result<Value, SeiError> {
+    deliver_as(shared, params, key, None).await
+}
+
+/// The user looked at the card of the delivery `id`, whose check failed here, and says that it is
+/// enough that exactly this passed it somewhere else. What changed since is checked all the same.
+pub(super) async fn release(
+    shared: &Arc<Shared>,
+    id: &str,
+    key: String,
+) -> Result<Value, SeiError> {
+    let of = shared.store.delivery(id).await?;
+    let of = of.filter(|of| of.state == "failed" && of.elsewhere.is_some());
+    let of = of.ok_or_else(|| conflict("this is not open any more"))?;
+    let params = json!({ "work_item_id": of.task_id, "to": of.line });
+    deliver_as(shared, &params, Some(key), of.elsewhere).await
+}
+
+async fn deliver_as(
+    shared: &Arc<Shared>,
+    params: &Value,
+    key: Option<String>,
+    released: Option<Passed>,
+) -> Result<Value, SeiError> {
     let key = key.ok_or_else(|| invalid("a delivery needs an idempotency key"))?;
     let id = params["work_item_id"]
         .as_str()
@@ -143,7 +168,7 @@ pub(super) async fn deliver(
         };
     }
     for _ in 0..ROUNDS {
-        if let Some(done) = round(shared, &work, task, &line, &operation).await? {
+        if let Some(done) = round(shared, &work, task, &line, &operation, &released).await? {
             return Ok(done);
         }
     }
@@ -159,6 +184,7 @@ async fn round(
     task: WorkItemId,
     line: &str,
     operation: &str,
+    released: &Option<Passed>,
 ) -> Result<Option<Value>, SeiError> {
     let place = |lines: &Lines, project: &Path, line: &str| {
         io::Result::Ok((lines.at(line)?, lines.base(project, line)?))
@@ -200,6 +226,8 @@ async fn round(
         new: None,
         snapshot: work.of.snapshot,
         unchecked: false,
+        passed: None,
+        released: false,
     };
     let new = match joined {
         Together::Commit(new) if new == base => {
@@ -227,8 +255,23 @@ async fn round(
     intent.new = Some(new.clone());
     let (lines, at) = (work.lines.clone(), new.clone());
     let same = git(move || lines.tree(&at)).await? == work.tree;
+    let passed = &work.of.passed;
+    let there = passed.as_ref().and_then(|p| p.environment.as_ref());
+    let as_here = there.is_some() && git(|| Ok(here())).await?.as_ref() == there;
+    let agreed = passed.is_some() && passed == released;
     let (again, first) = match (same, work.of.checked) {
-        (true, true) => (None, String::new()),
+        (true, true) if passed.is_none() || as_here => (None, String::new()),
+        (true, true) if agreed => {
+            intent.released = true;
+            (None, String::new())
+        }
+        (true, true) => (
+            Some(ELSEWHERE),
+            there.map_or(
+                "nobody kept where its check passed, and here".into(),
+                |there| format!("its check passed on {there}, and here"),
+            ),
+        ),
         (true, false) => (
             Some(CHECK_CHANGED),
             "the Task has another check since it ran, and".to_owned(),
@@ -239,6 +282,9 @@ async fn round(
         ),
     };
     intent.unchecked = again.is_none();
+    if intent.unchecked || again == Some(ELSEWHERE) {
+        intent.passed = passed.clone();
+    }
     if again.is_some() {
         let Some(command) = work.of.check.clone() else {
             let why = format!(
@@ -293,7 +339,12 @@ async fn round(
     let _ = git(move || lines.show_line(&project, &to)).await;
     let mut told = told(&view, None, files);
     if work.of.check.is_some() {
-        told["check"] = json!({ "again": again.is_some(), "why": again.unwrap_or(SAME_FILES) });
+        let before = if intent.released {
+            RELEASED
+        } else {
+            SAME_FILES
+        };
+        told["check"] = json!({ "again": again.is_some(), "why": again.unwrap_or(before) });
     }
     Ok(Some(told))
 }

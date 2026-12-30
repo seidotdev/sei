@@ -2,14 +2,15 @@
 //! end could be missed. The line itself is in Git and moves outside of any transaction.
 use super::{
     Result, StoreError, StorePool, estop, evidence, feed, graph, project::NOW, results,
-    runs::against,
+    runs::against, session,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
     id::{CheckoutId, ProjectId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        Deliverable, DeliveryIntent, DeliveryStore, DeliveryView, EffectFact, FeedCard, StoreResult,
+        Deliverable, DeliveryIntent, DeliveryStore, DeliveryView, EffectFact, Environment,
+        FeedCard, Passed, StoreResult,
     },
 };
 use serde_json::{Value, json};
@@ -31,6 +32,7 @@ fn view(r: &Row<'_>) -> rusqlite::Result<DeliveryView> {
         old: text("old"),
         commit: text("new"),
         reason: r.get(4)?,
+        elsewhere: serde_json::from_value(kept["elsewhere"].clone()).ok(),
         at: r.get(5)?,
     })
 }
@@ -143,15 +145,41 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
             "there is no snapshot of what the last run of this Task left",
         ));
     };
+    let checked = evidence::of(db, &task.to_string())?.is_some_and(|shown| shown.checked());
+    let passed = match &check {
+        Some(command) if checked => Some(Passed {
+            snapshot: snapshot.parse().map_err(|_| StoreError::Reconcile)?,
+            check: canonical_content_sha256(&json!(command))?,
+            environment: ran_in(db, &id, &snapshot)?,
+        }),
+        _ => None,
+    };
     let id = || StoreError::Reconcile;
     Ok(Deliverable {
         title,
         project: (project.parse().map_err(|_| id())?, root),
         checkout,
         snapshot: snapshot.parse().map_err(|_| id())?,
-        checked: evidence::of(db, &task.to_string())?.is_some_and(|shown| shown.checked()),
+        checked,
         check,
+        passed,
     })
+}
+
+/// Where the check of what `snapshot` holds ran, if that was kept.
+fn ran_in(db: &Connection, task: &str, snapshot: &str) -> Result<Option<Environment>> {
+    let observed = session::OBSERVED;
+    let kept: Option<Option<String>> = db
+        .prepare_cached(&format!(
+            "SELECT {observed}->'$.content_blocks[0].environment' FROM work_items w JOIN timeline_events e ON e.agent_id=w.bound_agent_id
+             WHERE w.id=? AND e.kind='execution.observed' AND e.codec=0 AND {observed}->>'$.scope'='verification'
+               AND {observed}->>'$.candidate_revision'=? ORDER BY e.seq DESC LIMIT 1"
+        ))?
+        .query_row((task, snapshot), |r| r.get(0))
+        .optional()?;
+    Ok(kept
+        .flatten()
+        .and_then(|kept| serde_json::from_str(&kept).ok()))
 }
 
 fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str>) -> Result<()> {
@@ -172,7 +200,13 @@ fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str
             "another delivery to this branch is not over yet; see `sei feed list`",
         ));
     }
-    let payload = json!({ "old": new.old, "new": new.new, "snapshot": new.snapshot });
+    let mut payload = json!({ "old": new.old, "new": new.new, "snapshot": new.snapshot });
+    if state == "failed" && !new.unchecked {
+        payload["elsewhere"] = json!(new.passed);
+    }
+    if new.released {
+        payload["released"] = json!(new.passed);
+    }
     let digest = canonical_content_sha256(&json!([key, new.task_id, payload]))?;
     tx.execute(
         &format!("INSERT INTO effect_receipts(id,operation_id,work_item_id,action,channel_key,destination,request_sha256,payload_json,grant_ref,state,attempts,last_error,created_at,updated_at)
@@ -193,7 +227,7 @@ fn begin(tx: &Transaction<'_>, new: &DeliveryIntent) -> Result<()> {
             "the Task was run again meanwhile; deliver it again",
         ));
     }
-    if new.unchecked && !now.checked {
+    if new.unchecked && (!now.checked || now.passed != new.passed) {
         return Err(StoreError::CannotRun(
             "what showed that its check passed is gone meanwhile; deliver it again",
         ));
@@ -235,6 +269,16 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             ),
             false => ("This was not delivered", "Seen"),
         };
+        let mut options = vec![feed::option("seen", seen, None)];
+        let mut details = json!({ "line": one.line, "commit": one.commit, "reason": one.reason });
+        if let Some(passed) = one.elsewhere.filter(|_| !unknown) {
+            options.push(feed::option(
+                "deliver",
+                "Deliver it, as it passed there",
+                None,
+            ));
+            details["passed_in"] = json!(passed.environment);
+        }
         cards.push(FeedCard {
             card_id: one.operation_id,
             kind: "delivery".into(),
@@ -245,8 +289,8 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             work_item_id: Some(one.task_id),
             session_id: None,
             lead,
-            options: vec![feed::option("seen", seen, None)],
-            details: json!({ "line": one.line, "commit": one.commit, "reason": one.reason }),
+            options,
+            details,
             blocks: 0,
             created_at: one.at,
         });

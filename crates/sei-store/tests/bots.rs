@@ -9344,6 +9344,8 @@ fn what_the_person_rejected_carries_nothing_further() {
         new: Some("c1".into()),
         snapshot: of.snapshot,
         unchecked: true,
+        passed: of.passed.clone(),
+        released: false,
     };
     let judge = |holds| {
         block_on(
@@ -9360,6 +9362,18 @@ fn what_the_person_rejected_carries_nothing_further() {
     assert!(why(s.run(down, "early").unwrap_err()).contains("rejected what it delivered"));
     judge(true);
     s.run(down, "now").unwrap();
+    // It has to be what passed, and where, as it was looked at.
+    let mut other = intent("other");
+    let there = sei_types::store::Environment {
+        system: "Darwin".into(),
+        release: "27".into(),
+        machine: "arm64".into(),
+        name: "mini".into(),
+        host: None,
+    };
+    other.passed.as_mut().unwrap().environment = Some(there);
+    let refused = block_on(s.pool.begin_delivery(&other)).unwrap_err();
+    assert!(why(refused).contains("is gone meanwhile"));
     // Nobody can tell any more which check it was that passed.
     let purged = "UPDATE runs SET definition_snapshot_json='{\"purged\":true}' WHERE task_id=?";
     s.db().execute(purged, [up.to_string()]).unwrap();

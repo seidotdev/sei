@@ -33,6 +33,20 @@ pub struct Kind {
     pub machine: String,
 }
 
+/// The line with the build that `ver` prints, whatever its language is.
+#[cfg(windows)]
+fn release() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut ver = std::process::Command::new("cmd");
+    let said = ver
+        .args(["/d", "/c", "ver"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let said = said.output().ok()?.stdout;
+    let said = String::from_utf8_lossy(&said).trim().to_owned();
+    said.contains(|c: char| c.is_ascii_digit()).then_some(said)
+}
+
 pub fn kind() -> std::io::Result<Kind> {
     #[cfg(unix)]
     {
@@ -47,7 +61,7 @@ pub fn kind() -> std::io::Result<Kind> {
     #[cfg(windows)]
     Ok(Kind {
         system: "Windows".into(),
-        release: None,
+        release: release(),
         machine: std::env::consts::ARCH.into(),
     })
 }

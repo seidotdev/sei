@@ -2807,6 +2807,44 @@ pub struct Deliverable {
     pub check: Option<String>,
     /// This exact code passed that check, or there is none.
     pub checked: bool,
+    /// How it passed that check, if it has one.
+    pub passed: Option<Passed>,
+}
+
+/// Where a check ran. The same tools under other versions on the same machine look the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Environment {
+    pub system: String,
+    pub release: String,
+    pub machine: String,
+    /// What the computer calls itself.
+    pub name: String,
+    /// The other machine it was, as this Space knows it. Its Worker does not say so itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<crate::id::HostId>,
+}
+
+impl std::fmt::Display for Environment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            system,
+            release,
+            machine,
+            name,
+            ..
+        } = self;
+        write!(f, "{name} ({system} {release}, {machine})")
+    }
+}
+
+/// Exactly what passed a check, and where.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passed {
+    pub snapshot: crate::id::CheckpointId,
+    /// The digest of the command.
+    pub check: String,
+    /// `None` if nobody kept it.
+    pub environment: Option<Environment>,
 }
 
 /// To move the line of a branch from exactly `old` to `new`.
@@ -2821,6 +2859,10 @@ pub struct DeliveryIntent {
     pub snapshot: crate::id::CheckpointId,
     /// Its check was not run again, since these exact files passed it before.
     pub unchecked: bool,
+    /// How they did, if that counts here or the user can say that it does.
+    pub passed: Option<Passed>,
+    /// The user said so.
+    pub released: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2833,6 +2875,9 @@ pub struct DeliveryView {
     pub old: Option<String>,
     pub commit: Option<String>,
     pub reason: Option<String>,
+    /// It failed its check here, and exactly this passed the same one somewhere else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elsewhere: Option<Passed>,
     pub at: String,
 }
 
