@@ -211,8 +211,9 @@ pub(super) fn check_bypass(tx: &Transaction<'_>, agent: AgentId, rebuild: bool) 
 /// so does not see what was erased since.
 const WAKE: &str = "Sei: something came back in work that you lead, or was changed in it. Call sei_board first: `waiting` \
 in it says what, and what happened there since. Then either go on with it or tell the person what \
-came of it, and name what you dealt with in sei_followed_up: all else comes back to you. Do not \
-repeat work that it shows as done.";
+came of it, and name what you dealt with in sei_followed_up: all else comes back to you. If all \
+that came are checks and none of them needs anything, name them and say nothing. Do not repeat work \
+that it shows as done.";
 
 /// Choose the same input for preparation and dispatch. Count turns that actually started,
 /// including guidance that became a separate turn, even if it was queued before the wake.

@@ -1635,7 +1635,7 @@ impl Space {
     /// The turn dealt with these, and says so.
     fn dealt_with(&self, turn: &DelegatedSession, read: &[Woken]) {
         let duties = read.iter().map(|woken| woken.duty_id.clone()).collect();
-        block_on(self.pool.dealt_with(turn.physical_session_id, duties)).unwrap();
+        block_on((self.pool).dealt_with(turn.physical_session_id, duties, None)).unwrap();
         self.says(turn, "I dealt with it.");
     }
 
@@ -2199,7 +2199,7 @@ fn a_bot_settles_only_what_it_names() {
     }
     let names = |turn: &DelegatedSession, duties: &[&str]| {
         let duties = duties.iter().map(|id| (*id).to_owned()).collect();
-        block_on(s.pool.dealt_with(turn.physical_session_id, duties))
+        block_on(s.pool.dealt_with(turn.physical_session_id, duties, None))
     };
     let open = |turn: &DelegatedSession| {
         let read = s.reads_now(turn.physical_session_id);
@@ -2254,6 +2254,307 @@ fn a_bot_settles_only_what_it_names() {
     s.end(&turn, Outcome::Succeeded);
     s.later();
     assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+}
+
+impl Space {
+    /// The turn says that this comes next for these.
+    fn through(&self, turn: &DelegatedSession, duties: &[&str], by: &str) -> Answer<()> {
+        let duties = duties.iter().map(|id| (*id).to_owned()).collect();
+        block_on((self.pool).dealt_with(turn.physical_session_id, duties, Some(by.into())))
+    }
+
+    /// How a duty stands, and what settled it.
+    fn duty(&self, id: &str) -> (String, Option<String>, Option<String>) {
+        let sql =
+            "SELECT status,fulfillment_kind,fulfillment_ref FROM coordination_duties WHERE id=?";
+        self.db()
+            .query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+    }
+
+    fn settles(&self, turn: &DelegatedSession) -> Proposed {
+        block_on((self.pool).settle_proposals(turn.physical_session_id, vec![])).unwrap()
+    }
+
+    /// The next turn of the Bot that Sei woke it for, and the duties that it read in it.
+    fn woken_again(&self, bot: AgentId) -> (DelegatedSession, Vec<String>) {
+        self.later();
+        block_on(self.pool.wake_leads()).unwrap();
+        let waits = block_on(self.pool.queue(bot)).unwrap();
+        let turn = block_on(self.pool.dispatch(waits[0].queue_item_id));
+        let turn = turn.unwrap().unwrap().0;
+        let read = self.reads_now(turn.physical_session_id);
+        (turn, read.into_iter().map(|one| one.duty_id).collect())
+    }
+}
+
+fn settled_by(kind: &str, by: impl ToString) -> (String, Option<String>, Option<String>) {
+    ("fulfilled".into(), Some(kind.into()), Some(by.to_string()))
+}
+
+#[test]
+fn a_suggestion_settles_exactly_what_it_is_about_without_a_word() {
+    let s = space();
+    let bot = s.create(&draft("lead", &[s.a, s.b])).unwrap().id;
+    let mut tasks = Vec::new();
+    for key in ["one", "two"] {
+        let made = s.suggests(bot, key, true, Some(s.a), &[(s.a, key)]);
+        let task = made.ready.unwrap();
+        s.ran(
+            s.run_in(task, key, s.sandbox()).unwrap(),
+            Outcome::Cancelled,
+        );
+        let held = s.take_over(&task.to_string());
+        s.give_back(&held).unwrap();
+        tasks.push(task);
+    }
+    let (turn, both) = s.woken_again(bot);
+    let (one, two) = (both[0].as_str(), both[1].as_str());
+    let next = s.propose(&turn, "next", s.a, "What comes next").unwrap();
+    let far = s.propose(&turn, "far", s.b, "Something else").unwrap();
+    for (duties, by) in [
+        (vec![one], far.to_string()),
+        (vec![one], tasks[0].to_string()),
+        (vec![one], format!("wrk_{}", ulid::Ulid::generate())),
+        (vec![one], format!("gat_{}", ulid::Ulid::generate())),
+        (vec![one, "dty_other"], next.to_string()),
+        (vec![], next.to_string()),
+    ] {
+        assert!(why(s.through(&turn, &duties, &by)).contains("none of these"));
+    }
+    s.through(&turn, &[one], &next.to_string()).unwrap();
+    s.through(&turn, &[one], &next.to_string()).unwrap();
+    // The turn fails and said nothing. What it suggested is there all the same.
+    s.end(&turn, Outcome::Failed);
+    s.later();
+    block_on(s.pool.wake_leads()).unwrap();
+    assert_eq!(s.duty(one).0, "awaiting_fulfillment", "not decided yet");
+    assert_eq!(s.settles(&turn).waiting.len(), 2);
+    assert_eq!(s.duty(one), settled_by("escalation", next));
+    assert_eq!(s.duty(two).0, "awaiting_fulfillment");
+
+    // In a later turn it is no answer to anything.
+    let (turn, left) = s.woken_again(bot);
+    assert_eq!(left, [two]);
+    assert!(s.through(&turn, &[two], &next.to_string()).is_err());
+    // The Task gets another lead meanwhile, and what the old one still does settles nothing.
+    let late = s.propose(&turn, "late", s.a, "Too late").unwrap();
+    s.through(&turn, &[two], &late.to_string()).unwrap();
+    let new = s.create(&draft("new", &[s.a])).unwrap().id;
+    s.db()
+        .execute(
+            "UPDATE work_items SET owner_agent_id=? WHERE id=(SELECT work_item_id FROM coordination_duties WHERE id=?)",
+            (new.to_string(), two),
+        )
+        .unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    s.settles(&turn);
+    assert_eq!(s.duty(two).0, "awaiting_fulfillment");
+    let (turn, now) = s.woken_again(new);
+    assert_eq!(now, [two]);
+    // It takes so long that a person is asked, and then it did follow up.
+    let next = s.propose(&turn, "n", s.a, "By the new one").unwrap();
+    s.through(&turn, &[two], &next.to_string()).unwrap();
+    let past = "UPDATE coordination_duties SET deadline_at='2020-01-01T00:00:00.000Z' WHERE id=?";
+    s.db().execute(past, [two]).unwrap();
+    block_on(s.pool.due_steps(false)).unwrap();
+    let asked = || s.cards().iter().filter(|card| card.kind == "gate").count();
+    assert_eq!((s.duty(two).0.as_str(), asked()), ("escalated", 1));
+    s.end(&turn, Outcome::Succeeded);
+    s.settles(&turn);
+    assert_eq!(s.duty(two), settled_by("escalation", next));
+    assert_eq!(asked(), 0, "late is better than never");
+}
+
+#[test]
+fn what_may_start_by_itself_settles_a_duty_only_once_it_runs() {
+    let s = space();
+    let bot = s.coordinator();
+    let goal = s.goal("Docs");
+    let check = s.check(goal, "Guides", &[]);
+    s.set("yes", check, WorkItemChange::Allow { days: Some(30) })
+        .unwrap();
+    let suggests = |version: &str| {
+        s.set(version, check, WorkItemChange::Look).unwrap();
+        let (turn, duty) = s.woken_again(bot);
+        let new = Proposal {
+            project_id: s.a,
+            title: format!("Fix {version}"),
+            objective: None,
+            done_when: None,
+            check: None,
+            subject: finding("x", Some(["the guide", version, "fix it"])).subject,
+            race: Vec::new(),
+            budget: None,
+        };
+        let fix = block_on((s.pool).propose(turn.physical_session_id, version, &new)).unwrap();
+        s.through(&turn, &[&duty[0]], &fix.to_string()).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(s.settles(&turn).granted, [fix]);
+        (duty[0].clone(), fix)
+    };
+    let past = "UPDATE coordination_duties SET deadline_at='2020-01-01T00:00:00.000Z' WHERE id=?";
+
+    // It waits for room, which is nobody's fault, and nobody is asked or told about it.
+    let (duty, fix) = suggests("1");
+    s.db().execute(past, [&duty]).unwrap();
+    s.later();
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    block_on(s.pool.due_steps(false)).unwrap();
+    assert_eq!(s.duty(&duty).0, "awaiting_fulfillment");
+    let run = s.run_in(fix, "fix", s.sandbox()).unwrap();
+    block_on(s.pool.wake_leads()).unwrap();
+    assert_eq!(s.duty(&duty), settled_by("dispatch", &run.run_id));
+    s.ran(run, Outcome::Cancelled);
+
+    // It could not start. Then its lead has it again, and time to do something else.
+    let (duty, fix) = suggests("2");
+    s.db().execute(past, [&duty]).unwrap();
+    block_on(s.pool.not_begun(fix, "no such harness")).unwrap();
+    let (turn, again) = s.woken_again(bot);
+    assert_eq!(again, [duty.as_str()]);
+    block_on(s.pool.due_steps(false)).unwrap();
+    assert_eq!(s.duty(&duty).0, "awaiting_fulfillment");
+    s.end(&turn, Outcome::Succeeded);
+}
+
+#[test]
+fn a_check_that_needs_nothing_is_over_without_a_word_only_if_it_looked_to_the_end() {
+    let s = space();
+    let bot = s.coordinator();
+    let goal = s.goal("Docs");
+    let part = s.add(&WorkItemDraft {
+        goal_id: Some(goal),
+        ..task(&s, "part")
+    });
+    let check = s.check(goal, "Guides", &[]);
+    s.set("look", check, WorkItemChange::Look).unwrap();
+    let names = |turn: &DelegatedSession, duties: &[String]| {
+        let id = turn.physical_session_id;
+        block_on(s.pool.dealt_with(id, duties.to_vec(), None)).unwrap();
+    };
+    let run = s.run(part, "run").unwrap();
+    // It said nothing at all, or failed, or something ended after it had looked.
+    for (named, ends, outcome) in [
+        (false, None, Outcome::Succeeded),
+        (true, None, Outcome::Failed),
+        (true, Some(run), Outcome::Succeeded),
+    ] {
+        let (turn, duty) = s.woken_again(bot);
+        if named {
+            names(&turn, &duty);
+        }
+        if let Some(run) = ends {
+            s.ran(run, Outcome::Cancelled);
+        }
+        s.end(&turn, outcome);
+        assert_eq!(s.looked(check).state, "looking");
+    }
+    let (turn, duty) = s.woken_again(bot);
+    names(&turn, &duty);
+    s.end(&turn, Outcome::Succeeded);
+    assert_eq!(s.looked(check).state, "done");
+    let (_, _, seen) = s.duty(&duty[0]);
+    let seen: Value = serde_json::from_str(&seen.unwrap()).unwrap();
+    assert!(seen["looked_at"].is_string());
+    assert_eq!(seen["turn"], turn.physical_session_id.to_string());
+    s.later();
+    assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+}
+
+#[test]
+fn a_question_settles_only_the_duties_that_it_is_about() {
+    let s = space();
+    let bot = s.coordinator();
+    let goals = ["fast", "small", "other"].map(|key| s.goal(key));
+    let checks = goals.map(|goal| s.check(goal, &format!("check {goal}"), &[]));
+    let sides = [goals[0], goals[1]].map(|goal| ConflictSide {
+        goal_id: goal,
+        tasks: vec![s.add(&WorkItemDraft {
+            goal_id: Some(goal),
+            ..task(&s, &format!("task {goal}"))
+        })],
+        demand: "this one counts".into(),
+    });
+    for check in checks {
+        s.set(&format!("look {check}"), check, WorkItemChange::Look)
+            .unwrap();
+    }
+    let (turn, duties) = s.woken_again(bot);
+    let of = |check: WorkItemId| {
+        let sql = "SELECT id FROM coordination_duties WHERE work_item_id=?";
+        let duty: String = (s.db())
+            .query_row(sql, [check.to_string()], |r| r.get(0))
+            .unwrap();
+        assert!(duties.contains(&duty));
+        duty
+    };
+    let duties = checks.map(of);
+    let [fast, small, other] = duties.each_ref().map(String::as_str);
+    let gate = block_on((s.pool).report_conflict(turn.physical_session_id, "k", &sides));
+    let gate = gate.unwrap().to_string();
+    // Three together, and it says nothing about the third.
+    let all = s.through(&turn, &[fast, small, other], &gate);
+    assert!(why(all).contains("none of these"));
+    s.through(&turn, &[fast, small], &gate).unwrap();
+    s.end(&turn, Outcome::Succeeded);
+    s.settles(&turn);
+    assert_eq!(s.duty(fast), settled_by("escalation", &gate));
+    assert_eq!(s.duty(small), settled_by("escalation", &gate));
+    assert_eq!(s.duty(other).0, "awaiting_fulfillment");
+    // What is over is nothing that anybody could still answer.
+    let sql = "UPDATE gates SET status='expired' WHERE id=?";
+    s.db().execute(sql, [&gate]).unwrap();
+    s.set("again", checks[0], WorkItemChange::Look).unwrap();
+    let (turn, duties) = s.woken_again(bot);
+    let of = |id: &String| id != other;
+    let fast = duties.iter().find(|id| of(id)).unwrap();
+    assert!(s.through(&turn, &[fast], &gate).is_err());
+}
+
+#[test]
+fn a_run_that_failed_is_not_over_because_its_lead_says_so() {
+    let s = space();
+    let (bot, task, _) = led(&s);
+    let fails = |key: &str| {
+        let run = s.start(task, key, s.sandbox(), None, true).unwrap();
+        s.ran(run, Outcome::Failed);
+        let (turn, duty) = s.woken_again(bot);
+        assert_eq!(duty.len(), 1);
+        (turn, duty[0].clone())
+    };
+    let says = |turn: &DelegatedSession, duty: &str| {
+        let id = turn.physical_session_id;
+        block_on(s.pool.dealt_with(id, vec![duty.into()], None)).unwrap();
+        s.says(turn, "It failed, and nothing more can be done.");
+    };
+    let hides = |on: bool| {
+        let sql = "UPDATE work_items SET cancel_at=iif(?,'now',NULL) WHERE id=?";
+        s.db().execute(sql, (on, task.to_string())).unwrap();
+    };
+    // Nobody can decide about it, because no card asks.
+    let (turn, duty) = fails("one");
+    says(&turn, &duty);
+    hides(true);
+    s.end(&turn, Outcome::Succeeded);
+    hides(false);
+    assert_eq!(s.duty(&duty), ("awaiting_fulfillment".into(), None, None));
+    // There is one now, and it is that which counts and not what was said.
+    let (turn, again) = s.woken_again(bot);
+    assert_eq!(again, [duty.as_str()]);
+    says(&turn, &duty);
+    s.end(&turn, Outcome::Succeeded);
+    assert_eq!(s.duty(&duty), settled_by("escalation", task));
+
+    // It went well after all, so that there is nothing left but to say so.
+    let (turn, duty) = fails("two");
+    s.ran(
+        s.run_in(task, "three", s.sandbox()).unwrap(),
+        Outcome::Succeeded,
+    );
+    says(&turn, &duty);
+    s.end(&turn, Outcome::Succeeded);
+    assert_eq!(s.duty(&duty).1.as_deref(), Some("summary"));
 }
 
 #[test]

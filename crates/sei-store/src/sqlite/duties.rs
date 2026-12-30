@@ -2,7 +2,7 @@
 //! was split up, never on a run of its own. Its row is also what wakes the lead, so neither a
 //! restart nor a late result can lose it or do it twice.
 use super::{
-    Result, StoreError, StorePool, authorization, bots, graph, handoff, patrols,
+    Result, StoreError, StorePool, authorization, bots, feed, graph, handoff, patrols,
     project::{NOW, new_id},
     queue,
     runs::{self, Check},
@@ -13,7 +13,7 @@ use sei_types::{
     event::Outcome,
     id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
-    store::{DutyStore, DutyWake, FollowUp, GoOn, Heard, StoreCaller, StoreResult, Woken},
+    store::{DutyStore, DutyWake, GoOn, Heard, StoreCaller, StoreResult, Woken},
 };
 use serde_json::json;
 use std::time::Duration;
@@ -125,7 +125,7 @@ fn batch_of(tx: &Transaction<'_>, item: &str, lead: &str, members: &str) -> Resu
 pub(super) fn wake(tx: &Transaction<'_>, duty: &str, why: &str) -> Result<()> {
     tx.execute(
         &format!("UPDATE coordination_duties SET status='awaiting_fulfillment',wake_reason=?,deliveries=0,woken_at={NOW},next_delivery_at={NOW},
-           admitted_ref=NULL,read_at=NULL,go_at=NULL,deadline_at=NULL,left_ms=?,updated_at={NOW} WHERE id=?"),
+           admitted_ref=NULL,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,deadline_at=NULL,left_ms=?,updated_at={NOW} WHERE id=?"),
         (why, TIME, duty),
     )?;
     Ok(())
@@ -269,6 +269,7 @@ pub(super) fn changed(tx: &Transaction<'_>, item: &str, what: &str) -> Result<()
 }
 
 fn wake_leads(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
+    shown(tx, None)?;
     let leads: Vec<String> = tx
         .prepare(&format!(
             "SELECT DISTINCT d.lead_agent_id FROM coordination_duties d WHERE d.status='awaiting_fulfillment'
@@ -291,7 +292,7 @@ fn tell(tx: &Transaction<'_>, lead: &str, item: &str) -> Result<Vec<DutyWake>> {
     type Row = (String, String, String, String, Option<String>);
     let rows: Vec<Row> = tx
         .prepare(&format!(
-            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
+            "UPDATE coordination_duties SET admitted_ref=?2,read_at=NULL,go_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,deliveries=deliveries+1,next_delivery_at={AFTER} WHERE id IN (
                SELECT d.id FROM coordination_duties d WHERE d.lead_agent_id=?1 AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL
                  AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} ORDER BY d.next_delivery_at LIMIT 16)
              RETURNING id,lead_agent_id,work_item_id,batch_id,trigger_key"
@@ -321,8 +322,23 @@ pub(super) const OF_TURN: &str =
     SELECT q.id FROM agent_queue_items q JOIN timeline_events e ON e.id=q.input_event_id
     WHERE q.agent_id=?1 AND q.origin_host=1 AND e.physical_session_id=?2)";
 
-/// What the lead read in the turn `?2` and named as dealt with, unless its Task goes on instead.
-const NAMED: &str = "d.read_at IS NOT NULL AND d.go_at IS NULL AND d.fulfillment_kind='summary'";
+/// What the lead read in the turn `?2` and named as dealt with by what it says, unless its Task goes
+/// on instead.
+const NAMED: &str = "d.read_at IS NOT NULL AND d.go_at IS NULL AND d.fulfillment_kind='summary' AND d.fulfillment_ref IS NULL";
+
+/// What the lead `d.lead_agent_id` suggested or asked, `?3`, if it did so in the turn `?2` or for this very
+/// check, about the same work as the duty `d`, and somebody can still answer it or it may start.
+const ABOUT: &str = "(EXISTS(SELECT 1 FROM work_items s JOIN work_items w ON w.id=d.work_item_id
+      WHERE s.id=?3 AND s.lifecycle='open' AND s.cancel_at IS NULL AND s.plan_status IN ('draft','ready')
+        AND (s.proposed_in=?2 OR (d.duty_kind='patrol' AND s.plan_status='draft' AND EXISTS(SELECT 1 FROM json_each(d.members_json) WHERE value=s.id)))
+        AND CASE WHEN s.goal_id IS NULL THEN s.project_id IN (SELECT o.project_id FROM work_items o WHERE w.id IN (o.id,o.goal_id,o.parent_id))
+          ELSE s.goal_id IN (w.id,w.goal_id) END)
+    OR EXISTS(SELECT 1 FROM gates q JOIN work_items w ON w.id=d.work_item_id
+      WHERE q.id=?3 AND q.agent_id=d.lead_agent_id AND q.status='pending' AND q.payload_json->>'$.duty_id' IS NULL
+        AND (q.work_item_id IN (w.id,w.goal_id) OR EXISTS(SELECT 1 FROM json_tree(q.payload_json,'$.conflict') WHERE atom IN (w.id,w.goal_id)))))";
+
+/// What the duty `d` was named with waits until there is room for it to start.
+const STARTS: &str = "(d.admitted_ref IS NOT NULL AND EXISTS(SELECT 1 FROM work_items s WHERE s.id=d.fulfillment_ref AND s.lifecycle='open' AND s.plan_status='ready'))";
 
 /// A turn of `agent` ended. What it named as dealt with is followed up on, and a Task that it said
 /// goes on starts next. All else that it was woken for is given to it again.
@@ -333,12 +349,16 @@ pub(super) fn turn_ended(
     outcome: Outcome,
 ) -> Result<()> {
     let of = (agent.to_string(), turn.to_string());
-    if outcome == Outcome::Succeeded {
-        let named: Vec<String> = tx
+    let succeeded = outcome == Outcome::Succeeded;
+    // What stands for itself counts also after a turn that failed. A check was then not made.
+    let shows = "d.fulfillment_ref IS NOT NULL AND (?3 OR d.duty_kind<>'patrol')";
+    if succeeded {
+        let named: Vec<(String, String, Option<String>)> = tx
             .prepare_cached(&format!(
-                "SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND {NAMED}"
+                "SELECT d.id,d.duty_kind,iif(d.trigger_key LIKE 'run_%',d.trigger_item_id,NULL) FROM coordination_duties d
+                 WHERE {OF_TURN} AND {NAMED} ORDER BY d.duty_kind='patrol'"
             ))?
-            .query_map((&of.0, &of.1), |r| r.get(0))?
+            .query_map((&of.0, &of.1), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let said: Option<String> = tx
             .query_row(
@@ -348,14 +368,31 @@ pub(super) fn turn_ended(
                 |r| r.get(0),
             )
             .optional()?;
-        let goes_on: bool = tx.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM coordination_duties d WHERE {OF_TURN} AND d.go_at IS NOT NULL)"),
-            (&of.0, &of.1),
+        let mut dealt: bool = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM coordination_duties d WHERE {OF_TURN} AND (d.go_at IS NOT NULL OR ({shows})))"),
+            (&of.0, &of.1, true),
             |r| r.get(0),
         )?;
+        for (duty, kind, failed) in named {
+            let how = match (&said, failed) {
+                // It still needs somebody, whatever was said about it.
+                (Some(_), Some(task)) if still_fails(tx, &task)? => {
+                    feed::answerable(tx, &task)?.then_some(("escalation", task))
+                }
+                (Some(said), _) => Some(("summary", said.clone())),
+                (None, _) if kind == "patrol" => {
+                    nothing_new(tx, &duty, &of.1)?.map(|seen| ("summary", seen))
+                }
+                (None, _) => None,
+            };
+            if let Some((kind, by)) = how {
+                follow(tx, &duty, kind, &by)?;
+                dealt = true;
+            }
+        }
         // What did not fit into one look is no failed delivery, and comes at once after a turn that
         // dealt with some of what it was shown.
-        if goes_on || (said.is_some() && !named.is_empty()) {
+        if dealt {
             tx.execute(
                 &format!(
                     "UPDATE coordination_duties SET deliveries=deliveries-1,next_delivery_at={NOW} WHERE id IN (
@@ -363,12 +400,6 @@ pub(super) fn turn_ended(
                 ),
                 (&of.0, &of.1),
             )?;
-        }
-        if let Some(said) = said {
-            let said = FollowUp::Summary(said.parse().map_err(|_| StoreError::Reconcile)?);
-            for duty in named {
-                follow(tx, &duty, &of.0, &said)?;
-            }
         }
     }
     if outcome == Outcome::Unknown {
@@ -381,10 +412,10 @@ pub(super) fn turn_ended(
     }
     tx.execute(
         &format!(
-            "UPDATE coordination_duties SET admitted_ref=NULL,go_at=NULL WHERE id IN (
-           SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND (d.go_at IS NULL OR NOT ?3))"
+            "UPDATE coordination_duties SET admitted_ref=NULL,go_at=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL WHERE id IN (
+           SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND (d.go_at IS NULL OR NOT ?3) AND NOT ({shows}))"
         ),
-        (&of.0, &of.1, outcome == Outcome::Succeeded),
+        (&of.0, &of.1, succeeded),
     )?;
     // The check was given up while this turn looked.
     tx.execute(
@@ -395,6 +426,72 @@ pub(super) fn turn_ended(
         ),
         [&of.0],
     )?;
+    Ok(())
+}
+
+/// Whether the last run of the Task failed and nothing came of it since.
+fn still_fails(db: &Connection, task: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM work_items w WHERE w.id=? AND w.lifecycle NOT IN ('completed','archived')
+               AND (SELECT r.outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1) IN ('failed','faulted')",
+        )?
+        .exists([task])?)
+}
+
+/// What shows that a check found nothing to do, though its turn said nothing: that it looked, and
+/// that nothing came up after that or is left to be done.
+fn nothing_new(tx: &Transaction<'_>, duty: &str, turn: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT json_object('looked_at',d.read_at,'turn',?2) FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id
+             WHERE d.id=?1 AND d.pending_recheck=0
+               AND NOT EXISTS(SELECT 1 FROM work_items t JOIN runs r ON r.task_id=t.id WHERE t.goal_id=w.goal_id AND r.ended_at>=d.read_at)
+               AND NOT EXISTS(SELECT 1 FROM coordination_duties o JOIN work_items t ON t.id=o.work_item_id
+                 WHERE w.goal_id IN (t.id,t.goal_id) AND o.duty_kind='exception' AND o.status IN ('awaiting_fulfillment','escalated'))",
+            (duty, turn),
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Settle what was named with a suggestion or a question, once that is with a person or runs. What
+/// became of a suggestion of the turn `decided` is clear now.
+pub(super) fn shown(tx: &Transaction<'_>, decided: Option<&str>) -> Result<()> {
+    type Row = (String, String, Option<String>, bool, bool);
+    let named: Vec<Row> = tx
+        .prepare_cached(
+            // If Sei died before it was decided, a suggestion waits for a person.
+            "SELECT d.id,d.fulfillment_ref,(SELECT r.id FROM runs r WHERE r.task_id=s.id ORDER BY r.admitted_at,r.id LIMIT 1),
+               ifnull(q.status IN ('pending','approved','denied'),0) OR ifnull(s.plan_status='rejected' OR (s.plan_status='draft' AND s.lifecycle='open' AND s.cancel_at IS NULL),0),
+               ifnull(s.lifecycle='open' AND s.cancel_at IS NULL AND (
+                 (s.plan_status='draft' AND p.id IS NOT ?1 AND p.updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds'))
+                 OR (s.plan_status='ready' AND s.trigger_config_json->'$.missed' IS NULL)),0)
+             FROM coordination_duties d JOIN agent_queue_items i ON i.id=d.admitted_ref
+             JOIN timeline_events e ON e.id=i.input_event_id JOIN physical_sessions p ON p.id=e.physical_session_id
+             LEFT JOIN gates q ON q.id=d.fulfillment_ref
+             LEFT JOIN work_items s ON s.id=d.fulfillment_ref
+             WHERE d.status IN ('awaiting_fulfillment','escalated') AND d.fulfillment_ref IS NOT NULL AND p.status<>'delivering'",
+        )?
+        .query_map([decided], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (duty, by, run, answerable, waits) in named {
+        match (run, answerable, waits) {
+            (Some(run), ..) => follow(tx, &duty, "dispatch", &run)?,
+            (None, _, true) => {}
+            (None, true, false) => follow(tx, &duty, "escalation", &by)?,
+            // It came to nothing, so its lead has to do something else, and gets the time for it.
+            (None, false, false) => {
+                tx.execute(
+                    &format!("UPDATE coordination_duties SET admitted_ref=NULL,fulfillment_kind=NULL,fulfillment_ref=NULL,next_delivery_at={NOW},
+                       deadline_at=iif(deadline_at IS NULL,NULL,max(deadline_at,strftime('%Y-%m-%dT%H:%M:%fZ','now','+{} seconds'))),updated_at={NOW} WHERE id=?", TIME / 1000),
+                    [&duty],
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -448,19 +545,28 @@ fn looked(tx: &Transaction<'_>, turn: &str, duties: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn dealt_with(tx: &Transaction<'_>, turn: &str, mut duties: Vec<String>) -> Result<()> {
+fn dealt_with(
+    tx: &Transaction<'_>,
+    turn: &str,
+    mut duties: Vec<String>,
+    through: Option<&str>,
+) -> Result<()> {
     let lead = bots::speaking(tx, turn)?;
     duties.sort_unstable();
     duties.dedup();
     let marked = tx.execute(
         &format!(
-            "UPDATE coordination_duties SET fulfillment_kind='summary' WHERE id IN (SELECT value FROM json_each(?3))
-             AND id IN (SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NOT NULL AND d.go_at IS NULL)"
+            "UPDATE coordination_duties SET fulfillment_kind='summary',fulfillment_ref=coalesce(?3,fulfillment_ref) WHERE id IN (SELECT value FROM json_each(?4))
+             AND id IN (SELECT d.id FROM coordination_duties d WHERE {OF_TURN} AND d.read_at IS NOT NULL AND d.go_at IS NULL AND (?3 IS NULL OR {ABOUT}))"
         ),
-        (&lead, turn, serde_json::to_string(&duties)?),
+        (&lead, turn, through, serde_json::to_string(&duties)?),
     )?;
     match !duties.is_empty() && marked == duties.len() {
         true => Ok(()),
+        false if through.is_some() => Err(StoreError::CannotRun(
+            "name in `through` only what you suggested or asked in this turn and what still waits or may start, and in `duties` \
+             only what it is about, as `waiting` in sei_board showed it to you in this turn; none of these was noted",
+        )),
         // All of it is undone.
         false => Err(StoreError::CannotRun(
             "name only what `waiting` in sei_board showed you in this turn, each by its `duty_id`, and no Task that goes on; \
@@ -586,62 +692,23 @@ fn went_on(tx: &Transaction<'_>, duty: &str, run: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn follow(tx: &Transaction<'_>, duty: &str, lead: &str, how: &FollowUp) -> Result<()> {
-    let (kind, shown, at) = match how {
-        FollowUp::Dispatch(batch) => (
-            "dispatch",
-            "SELECT 1 FROM coordination_duties o WHERE o.batch_id=?2 AND o.duty_kind='batch_fanin'
-               AND o.work_item_id=d.work_item_id AND o.id<>d.id AND o.created_at>=d.woken_at",
-            batch.clone(),
-        ),
-        FollowUp::Summary(event) => (
-            "summary",
-            "SELECT 1 FROM timeline_events e WHERE e.id=?2 AND e.agent_id=d.lead_agent_id AND e.kind='message.assistant'
-               AND e.occurred_at>=d.woken_at",
-            event.to_string(),
-        ),
-        FollowUp::Escalation(gate) => (
-            "escalation",
-            "SELECT 1 FROM gates q WHERE q.id=?2 AND q.agent_id=d.lead_agent_id AND q.payload_json->>'$.duty_id' IS NULL
-               AND q.created_at>=d.woken_at",
-            gate.to_string(),
-        ),
-    };
-    let (status, own, same, shows): (String, bool, bool, bool) = tx
-        .query_row(
-            &format!("SELECT d.status,d.lead_agent_id=?3,d.fulfillment_kind IS ?4 AND d.fulfillment_ref IS ?2,EXISTS({shown})
-             FROM coordination_duties d WHERE d.id=?1"),
-            (duty, &at, lead, kind),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
-        .ok_or(StoreError::CannotRun("there is no such duty"))?;
-    match status.as_str() {
-        // Somebody else leads now, whatever the old one still has to say.
-        _ if !own => Err(StoreError::Forbidden),
-        "fulfilled" if same => Ok(()),
-        // Late is better than never.
-        "awaiting_fulfillment" | "escalated" if shows => {
-            tx.execute(
-                &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind=?,fulfillment_ref=?,deadline_at=NULL,left_ms=NULL,updated_at={NOW} WHERE id=?"),
-                (kind, &at, duty),
-            )?;
-            patrols::over(tx, duty)
-        }
-        "awaiting_fulfillment" | "escalated" => Err(StoreError::CannotRun(
-            "nothing shows that the Bot followed up",
-        )),
-        _ => Err(StoreError::Conflict),
-    }
+/// It is settled, by what `by` names.
+fn follow(tx: &Transaction<'_>, duty: &str, kind: &str, by: &str) -> Result<()> {
+    tx.execute(
+        &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind=?,fulfillment_ref=?,deadline_at=NULL,left_ms=NULL,updated_at={NOW} WHERE id=?"),
+        (kind, by, duty),
+    )?;
+    patrols::over(tx, duty)
 }
 
 /// Ask a person about each duty nobody followed up on in time. Once: it does not wait for its lead
 /// any more then.
 pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
+    shown(tx, None)?;
     let late: Vec<(String, String, String)> = tx
         .prepare(&format!(
             "SELECT d.id,d.work_item_id,d.lead_agent_id FROM coordination_duties d WHERE d.status='awaiting_fulfillment'
-             AND (d.deadline_at<={NOW} OR ({IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD}))"
+             AND NOT {STARTS} AND (d.deadline_at<={NOW} OR ({IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD}))"
         ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -689,7 +756,7 @@ pub(super) fn next(db: &Connection) -> Result<Option<String>> {
         // A delivery whose time has passed waits for the lead, not for the clock.
         &format!("SELECT min(CASE WHEN {IN_VAIN} OR (d.admitted_ref IS NULL AND d.next_delivery_at>{NOW})
            THEN min(d.deadline_at,d.next_delivery_at) ELSE d.deadline_at END)
-         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL"),
+         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL AND NOT {STARTS}"),
         [],
         |r| r.get(0),
     )?)
@@ -745,8 +812,13 @@ impl DutyStore for StorePool {
             .await
     }
 
-    async fn dealt_with(&self, turn: PhysicalSessionId, duties: Vec<String>) -> StoreResult<()> {
-        self.queued(move |tx| dealt_with(tx, &turn.to_string(), duties))
+    async fn dealt_with(
+        &self,
+        turn: PhysicalSessionId,
+        duties: Vec<String>,
+        through: Option<String>,
+    ) -> StoreResult<()> {
+        self.queued(move |tx| dealt_with(tx, &turn.to_string(), duties, through.as_deref()))
             .await
     }
 
@@ -765,12 +837,6 @@ impl DutyStore for StorePool {
     async fn went_on(&self, duty: &str, run: Option<&str>) -> StoreResult<()> {
         let (duty, run) = (duty.to_owned(), run.map(str::to_owned));
         self.queued(move |tx| went_on(tx, &duty, run.as_deref()))
-            .await
-    }
-
-    async fn follow_up(&self, duty: &str, lead: AgentId, how: &FollowUp) -> StoreResult<()> {
-        let (duty, how) = (duty.to_owned(), how.clone());
-        self.queued(move |tx| follow(tx, &duty, &lead.to_string(), &how))
             .await
     }
 }

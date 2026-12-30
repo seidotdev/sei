@@ -4870,7 +4870,7 @@ mod handover {
                 use sei_types::{
                     id::AgentId,
                     schema::QueueItemStatus,
-                    store::{BotChange, BotStore, DutyWake, FollowUp},
+                    store::{BotChange, BotStore, DutyWake},
                 };
 
                 fn conn(dir: &tempfile::TempDir) -> Connection {
@@ -5094,7 +5094,7 @@ mod handover {
 
                 #[test]
                 fn child_result_settlement_is_idempotent_across_restarts() {
-                    let (dir, pool, whole, parts, batch) = split(1);
+                    let (dir, pool, _, parts, batch) = split(1);
                     let space = dir.path().join("space");
                     let db = conn(&dir);
                     let run = send(&dir, &pool, parts[0], "r", &batch).unwrap();
@@ -5138,19 +5138,6 @@ mod handover {
                     block_on(pool.due_steps(false)).unwrap();
                     block_on(pool.due_steps(false)).unwrap();
                     assert_eq!(cards(&pool).len(), 1);
-
-                    // A late follow-up still counts, once, and takes the card away.
-                    let next = part(&pool, "next", whole, &[]).unwrap();
-                    let next = FollowUp::Dispatch(watch(&pool, "next", whole, &[next]).unwrap());
-                    let follow =
-                        |how: &FollowUp| block_on(pool.follow_up(&first.duty_id, lead, how));
-                    says(follow(&FollowUp::Dispatch(batch.clone())), "nothing shows");
-                    follow(&next).unwrap();
-                    follow(&next).unwrap();
-                    assert!(cards(&pool).is_empty());
-                    let other = follow(&FollowUp::Dispatch(batch)).unwrap_err();
-                    assert_eq!(other.code, ErrorCode::Conflict);
-                    assert_eq!(state(&db, &first.duty_id).0, "fulfilled");
                 }
 
                 #[test]
@@ -5246,7 +5233,7 @@ mod handover {
                     assert_eq!(at(), before);
                     assert!(block_on(pool.next_wake()).unwrap().is_some());
 
-                    // Another lead has it now, and the old one has no more say in it.
+                    // Another lead has it now.
                     let bot = "SELECT id FROM agents WHERE bot_role='space_coordinator'";
                     let bot: String = db.query_row(bot, [], |r| r.get(0)).unwrap();
                     db.execute(
@@ -5256,10 +5243,6 @@ mod handover {
                     .unwrap();
                     let bot: AgentId = bot.parse().unwrap();
                     assert_eq!(wakes(&pool)[0].lead, bot);
-                    let next = part(&pool, "next", whole, &[]).unwrap();
-                    let next = FollowUp::Dispatch(watch(&pool, "next", whole, &[next]).unwrap());
-                    let old = block_on(pool.follow_up(duty, woken.lead, &next)).unwrap_err();
-                    assert_eq!(old.code, ErrorCode::ScopeForbidden);
 
                     // Nobody followed up: a person is asked, once.
                     block_on(pool.due_steps(false)).unwrap();
@@ -5292,8 +5275,6 @@ mod handover {
                     let gate: GateId = cards(&pool).remove(0).gate_id;
                     answer(&pool, &StoreCaller::Host, gate, "no", false).unwrap();
                     assert_eq!(state(&db, duty).0, "cancelled");
-                    let late = block_on(pool.follow_up(duty, bot, &next)).unwrap_err();
-                    assert_eq!(late.code, ErrorCode::Conflict);
                 }
 
                 #[test]
@@ -5316,33 +5297,14 @@ mod handover {
                 }
 
                 #[test]
-                fn what_a_bot_did_since_settles_its_duty_and_closing_the_task_drops_it() {
+                fn closing_the_task_drops_what_its_lead_had_to_do() {
                     let (dir, pool, whole, parts, batch) = split(1);
                     let db = conn(&dir);
                     let run_ = send(&dir, &pool, parts[0], "r", &batch).unwrap();
                     end(&pool, &run_.session, Outcome::Failed, "t");
                     let woken = wakes(&pool);
-                    let (one, two) = (&woken[0], &woken[1]);
-                    let gate: GateId = format!("gat_{}", ulid::Ulid::generate()).parse().unwrap();
-                    let ask = |agent: String, at: &str| {
-                        db.execute(
-                            "INSERT OR REPLACE INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,status,created_at)
-                             VALUES(?,?,'question','owner','which?','{}','denied',?)",
-                            (gate.to_string(), agent, at),
-                        )
-                        .unwrap()
-                    };
-                    let up = FollowUp::Escalation(gate);
-                    let follow =
-                        |duty: &DutyWake| block_on(pool.follow_up(&duty.duty_id, duty.lead, &up));
-                    ask(run_.session.session_id.to_string(), "2999-01-01");
-                    says(follow(one), "nothing shows");
-                    ask(one.lead.to_string(), "2020-01-01");
-                    says(follow(one), "nothing shows");
-                    ask(one.lead.to_string(), "2999-01-01");
-                    follow(one).unwrap();
-                    assert_eq!(state(&db, &one.duty_id).0, "fulfilled");
-                    // The same for the other: nobody has to look after what is closed.
+                    let two = &woken[1];
+                    // Nobody has to look after what is closed.
                     change(&pool, "x", whole, Cancel).unwrap();
                     assert_eq!(block_on(pool.cancel_task(whole)).unwrap().left, 0);
                     assert_eq!(state(&db, &two.duty_id).0, "cancelled");
