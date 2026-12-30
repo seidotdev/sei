@@ -536,6 +536,9 @@ pub enum PurgeScope {
     Seal {
         agent: AgentId,
         seal: PurgedSeal,
+        /// What other Sessions were given of it to work from.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        copies: Vec<PurgedInput>,
         readers: Vec<AgentId>,
         blobs: Vec<String>,
     },
@@ -545,6 +548,8 @@ pub enum PurgeScope {
         seals: Vec<PurgedSeal>,
         /// Forks that go on reading what they share with it, which therefore stays.
         kept_for: Vec<AgentId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        copies: Vec<PurgedInput>,
         readers: Vec<AgentId>,
         blobs: Vec<String>,
     },
@@ -556,6 +561,14 @@ impl PurgeScope {
             Self::Event { readers, .. }
             | Self::Seal { readers, .. }
             | Self::Session { readers, .. } => readers,
+        }
+    }
+
+    pub fn copies(&self) -> &[PurgedInput] {
+        match self {
+            Self::Event { copies, .. }
+            | Self::Seal { copies, .. }
+            | Self::Session { copies, .. } => copies,
         }
     }
 
@@ -1875,6 +1888,9 @@ pub struct WorkItemDraft {
     /// Tasks that have to be completed first, of any Goal and project.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<crate::id::WorkItemId>,
+    /// The results of the project that it works from, each in exactly this version.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
     /// It waits to be approved, and takes no place among the Goal's open Tasks until then.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
@@ -2097,6 +2113,12 @@ pub enum WorkItemChange {
     Update {
         depends_on: Vec<crate::id::WorkItemId>,
         not_depends_on: Vec<crate::id::WorkItemId>,
+        /// The exact versions of results that it works from as well, or instead of another version,
+        /// and those that it works from no more.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        uses: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        not_uses: Vec<String>,
         /// The Task and all of its parts work towards this Goal, for good.
         goal_id: Option<crate::id::WorkItemId>,
         /// Of a Goal: how many of its Tasks may be open, and how many may wait to be approved.
@@ -2807,6 +2829,25 @@ pub struct WorkItemView {
     pub copied_from: Option<String>,
     /// What it goes back to, first what it was made for. Nothing if nobody knows any more.
     pub origins: Vec<Origin>,
+    /// The results that its next run works from.
+    pub inputs: Vec<WorkInput>,
+}
+
+/// One result that a Task works from, in the version that somebody chose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkInput {
+    pub result: String,
+    pub digest: String,
+    /// Nothing once it was erased.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `current`, or `doubted`, `rejected`, `erased`, `unknown` or `not_readable`.
+    pub state: String,
+    /// A person said that it has to be this version.
+    pub fixed: bool,
+    /// The newest version of it, if there is a newer one. The Task does not work from that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer: Option<String>,
 }
 
 /// Something that work goes back to.
@@ -4586,6 +4627,9 @@ pub struct SharedResult {
     pub summary: String,
     /// The user said that it holds.
     pub checked: bool,
+    /// Whoever leads work that is based on it thinks that it may be wrong.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub doubted: bool,
     pub digest: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub based_on: Vec<Cited>,
@@ -4975,6 +5019,9 @@ pub struct Proposal {
     /// What the user said to this Bot that the Task goes back to, word for word.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<String>,
+    /// The shared results that the Task works from, each in exactly this version.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
 }
 
 /// How far an emergency stop reaches.
@@ -5191,6 +5238,20 @@ pub trait BotStore {
         turn: PhysicalSessionId,
         task: crate::id::WorkItemId,
         quotes: Vec<String>,
+    ) -> StoreResult<()>;
+    /// Let a Task of the Bot work from exactly these versions, if the Bot may start such Tasks itself.
+    async fn choose_results(
+        &self,
+        turn: PhysicalSessionId,
+        task: crate::id::WorkItemId,
+        uses: Vec<String>,
+    ) -> StoreResult<()>;
+    /// The Bot has reason to think that a result is wrong that its Tasks work from, or no longer.
+    async fn doubt_result(
+        &self,
+        turn: PhysicalSessionId,
+        result: String,
+        why: Option<String>,
     ) -> StoreResult<()>;
     /// Keep a suggestion of the Bot's running turn as a draft. The same key gives the same one.
     async fn propose(

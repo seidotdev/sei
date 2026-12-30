@@ -1,7 +1,7 @@
 //! What the last run of a Task shows about the Task as it reads now. A person may change the text or
 //! the check after that. Then each thing goes on counting as far as it was about the same, and a
 //! check that passed never stands for text that nobody held the work against.
-use super::Result;
+use super::{Result, inputs};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -47,15 +47,16 @@ impl Shown {
 pub(super) fn of(db: &Connection, task: &str) -> Result<Option<Shown>> {
     // The number of the revision does not count: text that was changed back is the same again.
     Ok(db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT coalesce(r.outcome='completed',0),r.definition_snapshot_json->>'$.title' IS NULL,
-               (d.title,d.objective,d.done_when) IS (w.title,w.objective_md,w.done_when_md),
+               (d.title,d.objective,d.done_when,coalesce(r.definition_snapshot_json->'$.inputs','[]')) IS (w.title,w.objective_md,w.done_when_md,{}),
                w.verifier_json->>'$.command' IS NULL,d.command IS w.verifier_json->>'$.command'
              FROM work_items w JOIN runs r ON r.id=(SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
              JOIN (SELECT id,definition_snapshot_json->>'$.title' AS title,definition_snapshot_json->>'$.objective' AS objective,
                  definition_snapshot_json->>'$.done_when' AS done_when,definition_snapshot_json->>'$.verify.command' AS command FROM runs) d ON d.id=r.id
              WHERE w.id=?",
-        )?
+            inputs::list("w")
+        ))?
         .query_row([task], |r| {
             let (completed, erased, same): (bool, bool, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
             let (unchecked, same_check): (bool, bool) = (r.get(3)?, r.get(4)?);

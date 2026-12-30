@@ -2,7 +2,7 @@
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
     Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handoff,
-    memory, origins, patrols,
+    inputs, memory, origins, patrols,
     project::{NOW, new_id, root_segment},
     race, session,
 };
@@ -643,6 +643,11 @@ fn propose(
                 "nobody asked for what a check found, so there is nothing to quote",
             ));
         }
+        if !asked.uses.is_empty() {
+            return Err(StoreError::CannotRun(
+                "what a check suggests goes by what it found; name results in its objective",
+            ));
+        }
         let found = Finding {
             title: title.into(),
             objective: asked.objective.clone(),
@@ -696,6 +701,8 @@ fn propose(
     )?;
     super::results::begin(tx, &id.to_string())?;
     origins::suggested(tx, &bot, &turn, &id.to_string(), &asked.quotes)?;
+    let by = inputs::By::Bot(turn.parse().map_err(|_| StoreError::Reconcile)?);
+    inputs::choose(tx, &id.to_string(), &asked.uses, by)?;
     if !asked.race.is_empty() {
         race::ask(tx, &id.to_string(), &asked.race)?;
     }
@@ -705,6 +712,26 @@ fn propose(
     duties::suggested(tx, &bot, &turn, &id.to_string())?;
     session::receipt(tx, &bot, &key, PROPOSE, &digest, &id)?;
     Ok(id)
+}
+
+/// The user let the Bot start Tasks in this project without asking, on the model that it has now.
+fn granted(tx: &Transaction<'_>, bot: &str, project: &str, and: &str) -> Result<bool> {
+    let Some(choice) = choice(tx, bot)? else {
+        return Ok(false);
+    };
+    Ok(tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM standing_grants g WHERE g.bot_id=?1 AND g.project_id=?2
+               AND g.grant_kind='auto_dispatch' AND g.scope='leaf_task' AND g.model=?3
+               AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW} AND {and})"
+        ),
+        (bot, project, runs_on(&choice)),
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn may_dispatch(tx: &Transaction<'_>, bot: &str, project: &str) -> Result<bool> {
+    granted(tx, bot, project, "1")
 }
 
 /// The one suggestion of the turn that may start without asking, if there is such a one, and
@@ -756,21 +783,14 @@ fn direct(
         _ => None,
     };
     let told = attended && named.is_some_and(|named| named.to_string() == *project);
-    let granted = match choice(tx, bot)? {
-        None => false,
-        Some(choice) => tx.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM standing_grants g WHERE g.bot_id=?1 AND g.project_id=?2
-                   AND g.grant_kind='auto_dispatch' AND g.scope='leaf_task' AND g.model=?3
-                   AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW}
-                   AND (SELECT count(*) FROM work_items w WHERE w.owner_agent_id=?1 AND w.project_id=?2
-                     AND w.proposed_in IS NOT NULL AND w.plan_status='ready' AND w.lifecycle NOT IN ('completed','archived'))
-                     < g.policy_json->>'$.max_open')"
-            ),
-            (bot, project, runs_on(&choice)),
-            |r| r.get(0),
-        )?,
-    };
+    let granted = granted(
+        tx,
+        bot,
+        project,
+        "(SELECT count(*) FROM work_items w WHERE w.owner_agent_id=?1 AND w.project_id=?2
+           AND w.proposed_in IS NOT NULL AND w.plan_status='ready' AND w.lifecycle NOT IN ('completed','archived'))
+           < g.policy_json->>'$.max_open'",
+    )?;
     if !told && !granted {
         return Ok(None);
     }
@@ -857,6 +877,25 @@ impl BotStore for StorePool {
     ) -> StoreResult<()> {
         self.queued(move |tx| origins::add(tx, turn, task, &quotes))
             .await
+    }
+
+    async fn choose_results(
+        &self,
+        turn: PhysicalSessionId,
+        task: WorkItemId,
+        uses: Vec<String>,
+    ) -> StoreResult<()> {
+        self.queued(move |tx| inputs::adopt(tx, turn, task, &uses))
+            .await
+    }
+
+    async fn doubt_result(
+        &self,
+        turn: PhysicalSessionId,
+        result: String,
+        why: Option<String>,
+    ) -> StoreResult<()> {
+        self.doubted(turn, result, why).await
     }
 
     async fn propose(

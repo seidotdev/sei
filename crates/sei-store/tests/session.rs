@@ -2762,6 +2762,7 @@ mod handover {
         fn draft(pool: &StorePool, key: &str) -> WorkItemDraft {
             let project = project(pool);
             WorkItemDraft {
+                uses: vec![],
                 idempotency_key: key.into(),
                 kind: WorkItemKind::Task,
                 project_id: project,
@@ -4435,6 +4436,8 @@ mod handover {
 
             fn limit(open: u32) -> WorkItemChange {
                 Update {
+                    uses: vec![],
+                    not_uses: vec![],
                     share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),
@@ -4447,6 +4450,8 @@ mod handover {
 
             fn after(needs: &[WorkItemId], not: &[WorkItemId]) -> WorkItemChange {
                 Update {
+                    uses: vec![],
+                    not_uses: vec![],
                     share_results: None,
                     depends_on: needs.to_vec(),
                     not_depends_on: not.to_vec(),
@@ -4459,6 +4464,8 @@ mod handover {
 
             fn towards(goal: WorkItemId) -> WorkItemChange {
                 Update {
+                    uses: vec![],
+                    not_uses: vec![],
                     share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),
@@ -5473,6 +5480,8 @@ mod handover {
 
             fn limits(usd: Option<f64>, tokens: Option<u64>) -> WorkItemChange {
                 Update {
+                    uses: vec![],
+                    not_uses: vec![],
                     share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),
@@ -5599,6 +5608,8 @@ mod handover {
                 let spent = |pool: &StorePool| seen(pool, goal).unwrap().spent_microusd;
                 assert_eq!(spent(&pool), Some(0));
                 let join = Update {
+                    uses: vec![],
+                    not_uses: vec![],
                     share_results: None,
                     depends_on: Vec::new(),
                     not_depends_on: Vec::new(),

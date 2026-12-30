@@ -1,7 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
-    estop, failures, feed, graph, handoff, origins, patrols,
+    estop, failures, feed, graph, handoff, inputs, origins, patrols,
     project::{NOW, new_id},
     race, review, schedule, seal, session, steps,
 };
@@ -241,6 +241,10 @@ pub(super) fn create(
         }
         None => origins::made_for(tx, &own, "person", None)?,
     }
+    if let Some(whole) = new.parent_id {
+        inputs::inherit(tx, &own, &whole.to_string())?;
+    }
+    inputs::choose(tx, &own, &new.uses, inputs::By::Person)?;
     if new.independent_review {
         review::require(tx, &own)?;
     }
@@ -282,6 +286,8 @@ struct Runnable {
     bound: Option<String>,
     reset_seq: i64,
     definition: Value,
+    /// What it works from, as it is told.
+    material: Option<String>,
 }
 
 impl Runnable {
@@ -290,6 +296,7 @@ impl Runnable {
         for part in [
             self.objective.clone(),
             (self.done_when.as_ref()).map(|done| format!("It is done when:\n{done}")),
+            self.material.clone(),
             schedule::tell(&self.definition["events"]),
         ]
         .into_iter()
@@ -352,7 +359,8 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     );
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
-    let all: [(Check, &str, &'static str); 21] = [
+    let (wrong, fallen) = (inputs::wrong("w"), inputs::fallen("w"));
+    let all: [(Check, &str, &'static str); 23] = [
         (
             Start,
             "w.kind<>'task'",
@@ -399,6 +407,8 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         ),
         (Act, &given_up, graph::GIVEN_UP),
         (Act, &unmet, graph::UNMET),
+        (Act, &wrong, inputs::WRONG),
+        (Start, &fallen, inputs::FALLEN),
         (
             Start,
             "EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)",
@@ -427,7 +437,7 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default())
     };
-    Ok(tx.query_row(
+    let mut task = tx.query_row(
         "SELECT revision,title,objective_md,done_when_md,workspace_id,goal_id,bound_agent_id,context_reset_seq,
            verifier_json,budget_json,execution_mode,owner_agent_id FROM work_items WHERE id=?",
         [&id],
@@ -443,6 +453,7 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
                 reset_seq: r.get(7)?,
                 owner: r.get(11)?,
                 definition: Value::Null,
+                material: None,
             };
             task.definition = json!({
                 "title": task.title, "objective": task.objective, "done_when": task.done_when,
@@ -451,7 +462,13 @@ fn runnable(tx: &Transaction<'_>, task: WorkItemId) -> Result<Runnable> {
             });
             Ok(task)
         },
-    )?)
+    )?;
+    let kept = inputs::kept(tx, &id)?;
+    task.material = inputs::tell(tx, &id, &kept)?;
+    if task.material.is_some() {
+        task.definition["inputs"] = kept;
+    }
+    Ok(task)
 }
 
 /// A bound Session that can take another turn now. A new run opens one that was archived again.
@@ -524,6 +541,7 @@ fn retried(tx: &Transaction<'_>, id: &str, run: &str, task: &mut Runnable) -> Re
     task.title = text("title").unwrap_or_default();
     task.objective = text("objective");
     task.done_when = text("done_when");
+    task.material = inputs::tell(tx, id, &frozen["inputs"])?;
     if canonical_content_sha256(&json!(task.prompt()))? != input {
         return Err(StoreError::CannotRun(
             "what this run was given was purged; run the Task again instead",
@@ -901,6 +919,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             ongoing: false,
             copied_from: None,
             origins: Vec::new(),
+            inputs: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -915,6 +934,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         let kept = super::race::load(db, &view.id)?;
         (view.ongoing, view.copied_from) = (kept.ongoing, kept.copied_from);
         view.origins = origins::of(db, &view.id)?;
+        view.inputs = inputs::of(db, &view.id)?;
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs

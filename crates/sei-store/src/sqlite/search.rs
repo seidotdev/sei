@@ -155,9 +155,9 @@ impl SearchDb {
         let deletes = self.inner.pool.read(|db| {
             let mut out = Vec::new();
             for (order, scope) in applied_since(db, done.unsigned_abs())? {
-                let mut ranges = Vec::new();
-                if let PurgeScope::Event { event_id, copies, .. } = &scope {
-                    ranges.extend(copies.iter().map(|copy| (copy.seq, copy.seq, None)));
+                let mut ranges: Vec<_> =
+                    (scope.copies().iter()).map(|copy| (copy.seq, copy.seq, None)).collect();
+                if let PurgeScope::Event { event_id, .. } = &scope {
                     let seq: Option<i64> = db
                         .query_row(
                             "SELECT seq FROM timeline_events WHERE id=?",

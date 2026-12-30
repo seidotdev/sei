@@ -638,6 +638,7 @@ fn begin(tx: &Transaction<'_>, project: ProjectId, flow: &Flow, new: &Task) -> R
         done_when: new.done_when.clone(),
         verify: None,
         depends_on: Vec::new(),
+        uses: Vec::new(),
         draft: !flow.starts,
         from_task: None,
         budget: None,

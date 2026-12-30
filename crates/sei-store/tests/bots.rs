@@ -181,6 +181,7 @@ impl Space {
             turn.physical_session_id,
             call,
             &Proposal {
+                uses: vec![],
                 project_id: project,
                 title: title.into(),
                 objective: None,
@@ -307,6 +308,7 @@ impl Space {
 
 fn task(s: &Space, key: &str) -> WorkItemDraft {
     WorkItemDraft {
+        uses: vec![],
         idempotency_key: key.into(),
         kind: WorkItemKind::Task,
         project_id: s.a,
@@ -431,6 +433,8 @@ fn only_completions_owing_a_human_action_enter_needs_you() {
 fn group_capacity_decisions_by_prerequisite() {
     let s = space();
     let after = |on: WorkItemId| WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: None,
         depends_on: vec![on],
         not_depends_on: vec![],
@@ -489,6 +493,8 @@ fn a_card_says_what_can_be_done_now() {
     let s = space();
     let card = |id: WorkItemId| (s.cards().into_iter()).find(|c| c.card_id == id.to_string());
     let depends = |on: &[WorkItemId]| WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: None,
         depends_on: on.to_vec(),
         not_depends_on: vec![],
@@ -920,6 +926,7 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
         ..Default::default()
     };
     let asked = |budget| Proposal {
+        uses: vec![],
         project_id: s.a,
         title: "Make it fast".into(),
         objective: None,
@@ -995,6 +1002,8 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
     block_on(s.pool.finish_step(&first.session, end, None)).unwrap();
     assert!(!block_on(s.pool.race_repair(tasks[1])).unwrap());
     let more = WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         depends_on: vec![],
         not_depends_on: vec![],
         goal_id: None,
@@ -1288,6 +1297,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
         block_on(s.pool.create_work_item(
             &StoreCaller::Host,
             &WorkItemDraft {
+                uses: vec![],
                 idempotency_key: key.into(),
                 kind,
                 project_id: s.a,
@@ -2414,6 +2424,7 @@ fn what_may_start_by_itself_settles_a_duty_only_once_it_runs() {
         s.set(version, check, WorkItemChange::Look).unwrap();
         let (turn, duty) = s.woken_again(bot);
         let new = Proposal {
+            uses: vec![],
             project_id: s.a,
             title: format!("Fix {version}"),
             objective: None,
@@ -2795,6 +2806,8 @@ fn a_change_by_a_person_reaches_the_bots_it_concerns_and_no_others() {
     let beyond = ready(far, "k3", s.b, "Beyond it");
     ready(idle, "k4", s.a, "Unrelated");
     let update = |depends_on: Vec<WorkItemId>, budget| WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: None,
         depends_on,
         not_depends_on: Vec::new(),
@@ -3222,6 +3235,8 @@ fn a_schedule_is_a_real_one_and_a_repeating_task_leaves_its_place_between_runs()
 
     // While it only waits for its time, another Task can have its place.
     let limit = |most: u32| WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: None,
         depends_on: vec![],
         not_depends_on: vec![],
@@ -4026,6 +4041,7 @@ fn a_bot_woken_for_two_checks_says_which_one_its_suggestion_is_for() {
     let refused = why(s.propose(&turn, "0", s.a, "Fix a link"));
     assert!(refused.contains("which one this is for"), "{refused}");
     let named = Proposal {
+        uses: vec![],
         project_id: s.a,
         title: "Fix a link".into(),
         objective: None,
@@ -4142,6 +4158,8 @@ fn a_check_suggests_the_same_work_once_and_no_permission_reaches_back() {
 
     // The Goal is full, so the rest is left where it was, and is looked at again later.
     let limit = WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: None,
         depends_on: vec![],
         not_depends_on: vec![],
@@ -4397,6 +4415,8 @@ impl Space {
 
 fn sharing(on: bool) -> WorkItemChange {
     WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: Some(on),
         depends_on: vec![],
         not_depends_on: vec![],
@@ -4478,6 +4498,8 @@ fn project_result_search_requires_grant_and_inherited_scope() {
 
     // The person opens one older Task by name, and what it found goes with it.
     let on = |goal_id: Option<WorkItemId>| WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: goal_id.is_none().then_some(true),
         depends_on: vec![],
         not_depends_on: vec![],
@@ -5393,6 +5415,8 @@ fn cards_that_stop_everything_come_first_and_old_ones_move_up() {
         "budget",
         spent.parse().unwrap(),
         WorkItemChange::Update {
+            uses: vec![],
+            not_uses: vec![],
             depends_on: vec![],
             not_depends_on: vec![],
             goal_id: None,
@@ -7597,6 +7621,8 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
         ..task(&s, "member")
     });
     let link = WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         share_results: None,
         depends_on: Vec::new(),
         not_depends_on: Vec::new(),
@@ -9332,6 +9358,8 @@ fn what_the_person_rejected_stays_rejected_after_it_was_erased() {
     assert!(why(s.run(down, "still")).contains("rejected what it delivered"));
     // Without it, the other goes on, and what was rejected goes nowhere.
     let drop = WorkItemChange::Update {
+        uses: vec![],
+        not_uses: vec![],
         depends_on: vec![],
         not_depends_on: vec![up],
         goal_id: None,
@@ -10098,6 +10126,7 @@ impl Space {
 
     fn quotes(&self, turn: &DelegatedSession, title: &str, quotes: &[&str]) -> Answer<WorkItemId> {
         let new = Proposal {
+            uses: vec![],
             project_id: self.a,
             title: title.into(),
             objective: Some("What the Bot wrote".into()),
@@ -10323,4 +10352,308 @@ fn an_erased_message_takes_its_words_out_of_all_that_repeats_them() {
     };
     s.set("says", repeats, WorkItemChange::Edit(text)).unwrap();
     s.runs(repeats, "three", Outcome::Succeeded);
+}
+
+fn works_from(uses: &[&str], not_uses: &[&str]) -> WorkItemChange {
+    let list = |all: &[&str]| all.iter().map(ToString::to_string).collect();
+    WorkItemChange::Update {
+        uses: list(uses),
+        not_uses: list(not_uses),
+        depends_on: vec![],
+        not_depends_on: vec![],
+        goal_id: None,
+        max_open: None,
+        max_drafts: None,
+        budget: None,
+        share_results: None,
+    }
+}
+
+impl Space {
+    /// What it works from, in which state, and what is newer.
+    fn inputs(&self, task: WorkItemId) -> Vec<(String, String, Option<String>)> {
+        let all = view_of(self, task).inputs.into_iter();
+        all.map(|one| (one.result, one.state, one.newer)).collect()
+    }
+
+    fn judges(&self, result: &str, holds: bool) {
+        block_on((self.pool).judge_result(&StoreCaller::Host, result, holds)).unwrap();
+    }
+}
+
+#[test]
+fn a_task_works_from_the_version_that_was_chosen_until_somebody_chooses_another() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let (_, finds) = s.at_work(&task(&s, "finds"));
+    let mut found = vec![s.finds(&finds.session, &noted("first")).unwrap().result];
+    let mut newer = |title: &str| {
+        let new = NewFinding {
+            replaces: found.last().cloned(),
+            ..noted(title)
+        };
+        found.push(s.finds(&finds.session, &new).unwrap().result);
+        found.last().unwrap().clone()
+    };
+    let second = newer("second");
+    let uses = |key: &str, all: &[&str]| WorkItemDraft {
+        uses: all.iter().map(ToString::to_string).collect(),
+        no_review: false,
+        ..checked(&s, key)
+    };
+    let (id, _) = second.split_once('@').unwrap();
+    let add = |new: &WorkItemDraft| block_on(s.pool.create_work_item(&StoreCaller::Host, new));
+    assert!(why(add(&uses("bare", &[id]))).contains("with its version"));
+    assert!(why(add(&uses("both", &[&second, &format!("{id}@1")]))).contains("one version"));
+    assert!(why(add(&uses("none", &[&format!("{id}@9")]))).contains("no such result"));
+    let one = s.add(&uses("one", &[&second]));
+    let third = newer("third");
+
+    // Neither a new run nor a retry looks for the newest one.
+    let run = s.run(one, "r1").unwrap();
+    assert!(run.prompt.contains("second: 写锁") && !run.prompt.contains("third"));
+    s.ran(run, Outcome::Failed);
+    s.passes(one, "r2", || ());
+    let is = |state: &str| (second.clone(), state.to_owned(), Some(third.clone()));
+    assert_eq!(s.inputs(one), [is("current")]);
+    let shown = || s.card(one).details["evidence"]["text"].clone();
+    assert_eq!(shown(), "same");
+
+    // It was made with the other one, so nothing is shown any more about what it is to be now.
+    let before = view_of(&s, one).revision;
+    s.set("newer", one, works_from(&[&third], &[])).unwrap();
+    assert_eq!(view_of(&s, one).revision, before + 1);
+    assert_eq!(shown(), "changed");
+    let run = s.run(one, "r3").unwrap();
+    assert!(run.prompt.contains("third: 写锁") && !run.prompt.contains("second"));
+    s.ran(run, Outcome::Failed);
+    // What was chosen back is what the check was about, but the last run was about the other.
+    s.set("back", one, works_from(&[&second], &[])).unwrap();
+    assert_eq!(s.inputs(one), [is("current")]);
+
+    // Its parts work from the same.
+    let part = s.add(&WorkItemDraft {
+        parent_id: Some(one),
+        ..task(&s, "part")
+    });
+    assert!(s.run(part, "p1").unwrap().prompt.contains("second: 写锁"));
+
+    // It was wrong, so nothing goes on with it until somebody says what to do instead.
+    s.judges(&second, false);
+    assert_eq!(s.inputs(one), [(second.clone(), "rejected".into(), None)]);
+    let alone = s.add(&task(&s, "looked only"));
+    let after = s.add(&WorkItemDraft {
+        depends_on: vec![one],
+        ..task(&s, "after")
+    });
+    assert!(why(s.run(after, "a1")).contains("depends on"));
+    s.run(alone, "l1").unwrap();
+    let drop = works_from(&[], &[id]);
+    s.set("drop", part, drop.clone()).unwrap();
+    assert!(why(s.set("again", part, drop)).contains("does not work from that"));
+    assert_eq!(s.inputs(part), []);
+}
+
+#[test]
+fn a_bot_takes_a_newer_version_only_where_it_may_start_work_by_itself() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let (_, finds) = s.at_work(&task(&s, "finds"));
+    let first = s.finds(&finds.session, &noted("first")).unwrap().result;
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let turn = s.turn(bot, "k", true);
+    let suggest = |title: &str, uses: &[&str]| {
+        let new = Proposal {
+            uses: uses.iter().map(ToString::to_string).collect(),
+            project_id: s.a,
+            title: title.into(),
+            objective: None,
+            done_when: None,
+            check: None,
+            subject: None,
+            race: Vec::new(),
+            budget: None,
+            quotes: Vec::new(),
+        };
+        block_on(s.pool.propose(turn.physical_session_id, title, &new))
+    };
+    let led = suggest("led", &[&first]).unwrap();
+    let asked = suggest("asked", &[&first]).unwrap();
+    let new = NewFinding {
+        replaces: Some(first.clone()),
+        ..noted("second")
+    };
+    let second = s.finds(&finds.session, &new).unwrap().result;
+    let takes = |task: WorkItemId| {
+        let uses = vec![second.clone()];
+        block_on((s.pool).choose_results(turn.physical_session_id, task, uses))
+    };
+    assert!(why(takes(led)).contains("has not let you"));
+    let allowed = BotChange::AllowDispatch {
+        project_id: s.a,
+        max_open: 3,
+        days: 1,
+    };
+    s.change("allow", bot, allowed).unwrap();
+    // The user said yes to exactly that version.
+    s.approve(asked).unwrap();
+    assert!(why(takes(asked)).contains("the user chose the version"));
+    let theirs = s.add(&task(&s, "theirs"));
+    assert!(why(takes(theirs)).contains("lead no such Task"));
+    takes(led).unwrap();
+    assert_eq!(s.inputs(led), [(second.clone(), "current".into(), None)]);
+
+    // What the user chooses is given also where agents may not look for it. What a Bot chose is not.
+    s.approve(led).unwrap();
+    s.shares(None, Some(false));
+    assert_eq!(s.inputs(led)[0].1, "not_readable");
+    assert!(why(s.run(led, "l1")).contains("may not be read"));
+    assert!(why(suggest("more", &[&second])).contains("not let you"));
+    s.set("mine", led, works_from(&[&second], &[])).unwrap();
+    s.run(led, "l2").unwrap();
+}
+
+#[test]
+fn a_grave_doubt_holds_up_only_what_cannot_be_taken_back() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let (_, finds) = s.at_work(&task(&s, "finds"));
+    let first = s.finds(&finds.session, &noted("first")).unwrap().result;
+    let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+    let done = s.suggests(bot, "k", true, Some(s.a), &[(s.a, "led")]);
+    let led = done.ready.unwrap();
+    s.set("use", led, works_from(&[&first], &[])).unwrap();
+    let quiet = s.add(&WorkItemDraft {
+        uses: vec![first.clone()],
+        no_review: true,
+        ..task(&s, "quiet")
+    });
+    let turn = s.turn(bot, "k2", true);
+    let doubts = |result: &str, reason: Option<&str>| {
+        let reason = reason.map(str::to_owned);
+        block_on((s.pool).doubt_result(turn.physical_session_id, result.into(), reason))
+    };
+    let other = s.finds(&finds.session, &noted("other")).unwrap().result;
+    assert!(why(doubts(&other, Some("no"))).contains("no Task that you lead"));
+
+    let action = "git:origin:push:refs/heads/x";
+    let list = vec![action.to_string().try_into().unwrap()];
+    block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, list)).unwrap();
+    let run = s.run(led, "l1").unwrap();
+    let effect = EffectIntent {
+        operation_id: "push".into(),
+        agent_id: run.session.session_id,
+        task_id: Some(led),
+        run_id: Some(run.run_id.clone()),
+        action: action.into(),
+        destination: "https://host/x".into(),
+        payload: json!({}),
+        grant_ref: "project".into(),
+    };
+    block_on(s.pool.intend(&effect)).unwrap();
+    let sends = || {
+        let claimed = block_on(s.pool.claim_effect("push")).unwrap();
+        matches!(claimed, EffectClaim::Send(_))
+    };
+    doubts(&first, Some("it was measured on another machine")).unwrap();
+    doubts(&first, Some("said twice")).unwrap();
+    let card = s.cards().into_iter().find(|card| card.kind == "doubt");
+    let card = card.unwrap();
+    assert_eq!((card.card_id.as_str(), card.blocks), (&*first, 2));
+    assert_eq!(card.details["reason"], "it was measured on another machine");
+    assert!(!sends());
+    // All other work goes on, also what is based on it, and the user may accept it.
+    s.ran(run, Outcome::Cancelled);
+    s.passes(led, "l2", || ());
+    s.set("good", led, WorkItemChange::Complete).unwrap();
+    assert!(why(block_on(s.pool.deliverable(led))).contains("may be wrong"));
+    s.runs(quiet, "q1", Outcome::Succeeded);
+    assert_ne!(s.is(quiet), "completed");
+
+    doubts(&first, None).unwrap();
+    assert!(s.cards().iter().all(|card| card.kind != "doubt"));
+    block_on(s.pool.deliverable(led)).unwrap();
+    // What corrected it is not asked about, so it stays whatever the user says.
+    let new = NewFinding {
+        replaces: Some(first.clone()),
+        ..noted("corrected")
+    };
+    let newer = s.finds(&finds.session, &new).unwrap().result;
+    doubts(&first, Some("again")).unwrap();
+    s.judges(&first, true);
+    block_on(s.pool.deliverable(led)).unwrap();
+    s.set("ok", quiet, WorkItemChange::Complete).unwrap();
+
+    // Now it is known to be wrong, and also what was accepted before goes no further.
+    let down = s.add(&WorkItemDraft {
+        depends_on: vec![quiet],
+        ..task(&s, "down")
+    });
+    let late = s.add(&WorkItemDraft {
+        uses: vec![first.clone()],
+        ..task(&s, "late")
+    });
+    s.runs(late, "t1", Outcome::Succeeded);
+    doubts(&first, Some("now it is sure")).unwrap();
+    s.judges(&first, false);
+    assert_eq!(
+        s.inputs(late),
+        [(first.clone(), "rejected".into(), Some(newer.clone()))]
+    );
+    assert!(why(s.run(down, "d1")).contains("worked from"));
+    assert!(why(block_on(s.pool.deliverable(led))).contains("rejected a result"));
+    assert!(why(s.set("no", late, WorkItemChange::Complete)).contains("rejected a result"));
+    assert!(!sends());
+    assert!(why(s.run(late, "t2")).contains("rejected a result"));
+    s.set("newer", late, works_from(&[&newer], &[])).unwrap();
+    s.run(late, "t3").unwrap();
+}
+
+#[test]
+fn an_erased_result_goes_also_where_it_was_worked_from() {
+    let s = space();
+    let (_, finds) = s.at_work(&task(&s, "finds"));
+    let secret = NewFinding {
+        title: "about the zebra".into(),
+        ..noted("zebra")
+    };
+    let result = s.finds(&finds.session, &secret).unwrap().result;
+    s.says(&finds.session, "it said so here");
+    let session = finds.session.session_id;
+    s.ran(finds, Outcome::Succeeded);
+    let user = s.add(&WorkItemDraft {
+        uses: vec![result.clone()],
+        ..checked(&s, "user")
+    });
+    let run = s.run_in(user, "r1", s.sandbox()).unwrap();
+    assert!(run.prompt.contains("zebra"));
+    let reader = run.session.session_id;
+    // It hands in what it made of that, and somebody works from that in turn.
+    let onward = s.finds(&run.session, &noted("onward")).unwrap().result;
+    s.ran(run, Outcome::Succeeded);
+    let last = s.add(&WorkItemDraft {
+        uses: vec![onward],
+        ..task(&s, "last")
+    });
+    let run = s.run(last, "o1").unwrap();
+    let far = run.session.session_id;
+    s.ran(run, Outcome::Succeeded);
+
+    let target = PurgeTarget::Session {
+        session,
+        shared: false,
+    };
+    let few = s.erases_of(&[session], target.clone()).unwrap_err();
+    assert_eq!(few.code, ErrorCode::ScopeForbidden);
+    let near = s.erases_of(&[session, reader], target.clone()).unwrap_err();
+    assert_eq!(near.code, ErrorCode::ScopeForbidden);
+    s.erases_of(&[session, reader, far], target).unwrap();
+    for gone in ["zebra", "onward: "] {
+        assert_eq!(s.holds(gone), Vec::<String>::new());
+    }
+    let left = view_of(&s, user).inputs.remove(0);
+    assert_eq!((left.state.as_str(), left.title), ("erased", None));
+    assert!(why(s.run(user, "r2")).contains("erased"));
+    s.set("without", user, works_from(&[], &[&result])).unwrap();
+    s.run(user, "r3").unwrap();
 }

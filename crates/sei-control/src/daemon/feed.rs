@@ -225,6 +225,13 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         let became = requests::settle(&view, id, choice == "arrived").await?;
         return Ok(json!(became));
     }
+    if card.kind == "doubt" {
+        use sei_types::store::{ResultStore, StoreCaller};
+        let store = acting(view, &card, false).await?.store;
+        let holds = choice == "holds";
+        store.judge_result(&StoreCaller::Host, id, holds).await?;
+        return Ok(json!({ "result": id, "holds": holds }));
+    }
     if card.kind == "delivery" {
         if choice == "deliver" {
             let store = match device(view) {
@@ -267,6 +274,7 @@ fn more(card: &FeedCard, choice: &str) -> Option<&'static str> {
     let hears = card.details["schedule"]["hears"][0].as_str();
     match choice {
         "deliver" => Some("work_item.deliver"),
+        "holds" | "wrong" if card.kind == "doubt" => Some("result.judge"),
         "resume" if hears.is_some() && hears != card.project_id.as_deref() => {
             Some("work_item.schedule")
         }

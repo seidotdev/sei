@@ -352,6 +352,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             "proposal" => super::patrols::refused_before(db, &row.id)?,
             _ => None,
         };
+        let inputs = super::inputs::of(db, &row.id)?;
         cards.push(versioned(FeedCard {
             card_id: row.id.clone(),
             kind: kind.into(),
@@ -363,7 +364,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             session_id: row.session,
             lead: row.lead,
             options,
-            details: json!({ "objective": row.objective, "done_when": row.done_when,
+            details: json!({ "objective": row.objective, "done_when": row.done_when, "inputs": inputs,
                 "reworded": reworded, "evidence": shown, "proof": proof, "unchecked": unchecked, "refused_before": refused, "follows": row.follows, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
@@ -528,6 +529,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
         .chain(tools::cards(db)?)
         .chain(super::flows::cards(db)?)
         .chain(super::requests::cards(db)?)
+        .chain(super::results::cards(db)?)
         .chain(super::calls::cards(db)?)
         .chain(super::patrols::cards(db)?);
     for card in others {

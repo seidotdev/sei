@@ -1,8 +1,8 @@
 //! Owner-confirmed permanent purge. Each purge first publishes an immutable out-of-database
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, failures, gates, origins, project, race,
-    review, segment, session, steps,
+    Result, StoreError, StorePool, authorization, branch, failures, gates, inputs, origins,
+    project, race, review, segment, session, steps,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -144,6 +144,55 @@ fn readers_of(tx: &Transaction<'_>, segment: &str, stream_seq: i64) -> Result<Ve
     id.map_or_else(|| Ok(Vec::new()), |id| readers(tx, id, stream_seq))
 }
 
+/// All that repeats what goes, wherever it was passed on to: `ids`, and what agents were given that
+/// `writer` handed in in this turn or in all of them, and so on from there.
+fn passed_on(
+    tx: &Transaction<'_>,
+    writer: &str,
+    turn: Option<&str>,
+    ids: Vec<String>,
+) -> Result<Vec<PurgedInput>> {
+    let mut ids = ids;
+    ids.extend(inputs::copies(tx, writer, turn)?);
+    let mut found: Vec<PurgedInput> = Vec::new();
+    while let Some(id) = ids.pop() {
+        if (found.iter()).any(|one| one.event_id.to_string() == id) {
+            continue;
+        }
+        type Row = (String, String, i64, i64, bool, Option<String>);
+        let row: Option<Row> = tx
+            .query_row(
+                "SELECT e.agent_id,g.segment_uuid,e.stream_seq,e.seq,EXISTS(SELECT 1 FROM session_seals l
+                   WHERE l.segment_id=e.segment_id AND e.seq BETWEEN l.first_seq AND l.last_seq AND l.purged_at IS NULL),
+                   iif(e.kind='tool.call',NULL,e.physical_session_id)
+                 FROM timeline_events e JOIN segments g ON g.segment_id=e.segment_id WHERE e.id=? AND e.codec<>254",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((agent, segment, stream_seq, seq, archived, turn)) = row else {
+            continue;
+        };
+        if archived {
+            return Err(StoreError::Refused(format!(
+                "the archived Session {agent} was given what this says; purge that Session first"
+            )));
+        }
+        if let Some(turn) = turn {
+            ids.extend(inputs::copies(tx, &agent, Some(&turn))?);
+        }
+        found.push(PurgedInput {
+            event_id: id.parse().map_err(|_| StoreError::Reconcile)?,
+            writer: parse(agent)?,
+            segment,
+            stream_seq,
+            seq,
+        });
+    }
+    found.sort_by_key(|one| one.seq);
+    Ok(found)
+}
+
 fn add(all: &mut Vec<AgentId>, more: Vec<AgentId>) {
     all.extend(more);
     all.sort_by_key(ToString::to_string);
@@ -249,8 +298,13 @@ fn whole(tx: &Transaction<'_>, session: AgentId, shared: bool) -> Result<PurgeSc
     }
     blobs.sort();
     blobs.dedup();
+    let copies = passed_on(tx, &me, None, Vec::new())?;
+    for copy in &copies {
+        add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
+    }
     Ok(PurgeScope::Session {
         agent: session,
+        copies,
         ranges,
         seals,
         kept_for: kept,
@@ -300,7 +354,16 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             if sealed {
                 return Err(StoreError::SealedEvent);
             }
-            let copies = origins::copies(tx, &event.to_string())?;
+            let turn: Option<String> = tx.query_row(
+                "SELECT physical_session_id FROM timeline_events WHERE id=?",
+                [event.to_string()],
+                |r| r.get(0),
+            )?;
+            let quoted = origins::copies(tx, &event.to_string())?;
+            let copies = match &turn {
+                Some(turn) => passed_on(tx, &writer, Some(turn), quoted)?,
+                None => passed_on(tx, &writer, Some(""), quoted)?,
+            };
             let mut all = readers(tx, segment_id, stream_seq)?;
             for copy in &copies {
                 add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
@@ -325,9 +388,15 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
                 .query_row(&format!("{SEAL} WHERE s.seal_id=?"), [seal_id], seal_row)
                 .optional()?
                 .ok_or(StoreError::Forbidden)?;
+            let copies = passed_on(tx, &agent, None, Vec::new())?;
+            let mut all = readers(tx, segment, 1)?;
+            for copy in &copies {
+                add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
+            }
             Ok(PurgeScope::Seal {
                 agent: parse(agent)?,
-                readers: readers(tx, segment, 1)?,
+                copies,
+                readers: all,
                 blobs: seal_blobs(tx, seal_id)?,
                 seal,
             })
@@ -343,16 +412,14 @@ fn present_readers(tx: &Transaction<'_>, scope: &PurgeScope) -> Result<Vec<Agent
         .iter()
         .map(|seal| (&seal.segment, 1))
         .collect();
+    let copies = scope.copies().iter();
+    places.extend(copies.map(|copy| (&copy.segment, copy.stream_seq)));
     match scope {
         PurgeScope::Event {
             segment,
             stream_seq,
-            copies,
             ..
-        } => {
-            places.push((segment, *stream_seq));
-            places.extend(copies.iter().map(|copy| (&copy.segment, copy.stream_seq)));
-        }
+        } => places.push((segment, *stream_seq)),
         PurgeScope::Seal { .. } => {}
         PurgeScope::Session { ranges, .. } => {
             places.extend(ranges.iter().map(|range| (&range.segment, range.from)));
@@ -392,10 +459,8 @@ fn review(tx: &Transaction<'_>, caller: &StoreCaller, target: &PurgeTarget) -> R
     }
     let scope = resolve(tx, target)?;
     authorize(tx, caller, scope.readers())?;
-    let mut events = match &scope {
-        PurgeScope::Event { copies, .. } => 1 + copies.len() as u64,
-        _ => 0,
-    };
+    let mut events = scope.copies().len() as u64;
+    events += u64::from(matches!(scope, PurgeScope::Event { .. }));
     if let PurgeScope::Session { ranges, .. } = &scope {
         for PurgedRange {
             segment,
@@ -801,6 +866,29 @@ fn empty_event(
     Ok(affected)
 }
 
+fn empty_copies(
+    tx: &Transaction<'_>,
+    copies: &[PurgedInput],
+    confirmed: &[AgentId],
+) -> Result<Vec<AgentId>> {
+    let mut affected = Vec::new();
+    for copy in copies {
+        let (id, writer) = (&copy.event_id, &copy.writer);
+        let at = copy.stream_seq;
+        affected.extend(empty_event(
+            tx,
+            id,
+            writer,
+            &copy.segment,
+            at,
+            confirmed,
+            true,
+        )?);
+        leave_trace(tx, writer, &format!("event_erased {id}"))?;
+    }
+    Ok(affected)
+}
+
 /// Apply a durable manifest. Recovery applies it even if the requesting device is now revoked.
 fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
     for snapshot in snapshots(tx, &manifest.scope)? {
@@ -831,36 +919,20 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
                 false,
             )?);
             origins::forget(tx, &event_id.to_string())?;
-            for copy in copies {
-                let PurgedInput {
-                    event_id,
-                    writer,
-                    segment,
-                    stream_seq,
-                    ..
-                } = copy;
-                affected.extend(empty_event(
-                    tx,
-                    event_id,
-                    writer,
-                    segment,
-                    *stream_seq,
-                    confirmed,
-                    true,
-                )?);
-                leave_trace(tx, writer, &format!("event_erased {event_id}"))?;
-            }
+            affected.extend(empty_copies(tx, copies, confirmed)?);
             invalidate_bindings(tx, &affected)?;
         }
         PurgeScope::Seal {
             agent,
             seal,
+            copies,
             readers: confirmed,
             ..
         } => {
             forget_archive(tx, *agent, seal)?;
+            let mut affected = empty_copies(tx, copies, confirmed)?;
             forget_session(tx, *agent)?;
-            let mut affected = confirmed.clone();
+            affected.extend_from_slice(confirmed);
             affected.push(*agent);
             invalidate_bindings(tx, &affected)?;
         }
@@ -868,16 +940,21 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             agent,
             ranges,
             seals,
+            copies,
             readers,
             ..
         } => {
             for seal in seals {
                 forget_archive(tx, *agent, seal)?;
             }
+            let more = empty_copies(tx, copies, readers)?;
             // Most of a long history is empty by now.
             while empty_some(tx, ranges)? {}
             forget_session(tx, *agent)?;
-            for reader in readers {
+            invalidate_bindings(tx, &more)?;
+            // Who was only given something to work from has a title of its own.
+            let given = |id: &AgentId| copies.iter().any(|copy| copy.writer == *id && id != agent);
+            for reader in readers.iter().filter(|id| !given(id)) {
                 // A title is the first words of a prompt, and a fork has its source's.
                 tx.execute(
                     "UPDATE workspaces SET title='(purged)' WHERE EXISTS(SELECT 1 FROM agents a

@@ -136,6 +136,31 @@ pub async fn answer(
             Ok(json!({ "work_item_id": task, "state": "added",
                 "note": "It counts from the Task's next run on. A run under way does not know of it, and nothing starts because of it." }))
         }
+        Some("sei_use_result") => {
+            let task = asked["task"].as_str().and_then(|id| id.parse().ok());
+            let task = task.ok_or_else(|| invalid("name the Task by its ID"))?;
+            let uses = texts(asked, "results")?;
+            if uses.is_empty() {
+                return Err(invalid("name each result with its version"));
+            }
+            store
+                .choose_results(session.physical_session_id, task, uses)
+                .await?;
+            Ok(json!({ "work_item_id": task, "state": "chosen",
+                "note": "The Task works from it from its next run on, and what it did before was not made with it. Nothing starts because of this." }))
+        }
+        Some("sei_doubt_result") => {
+            let result = asked["result"].as_str().unwrap_or_default().to_owned();
+            let why = asked["why"].as_str().map(|why| redactor.all(why).text);
+            let on = why.is_some();
+            let turn = session.physical_session_id;
+            store.doubt_result(turn, result, why).await?;
+            Ok(match on {
+                true => json!({ "state": "doubted",
+                    "note": "Until the user says whether it holds, nothing based on it is delivered, sent out or accepted by itself. All other work goes on." }),
+                false => json!({ "state": "taken back" }),
+            })
+        }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
         Some("sei_remember") => {
             let project = match asked["project"].as_str().map(str::trim) {
@@ -408,7 +433,9 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             "state": task.lifecycle, "plan": task.plan_status, "waits_for": task.held_back,
             "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
                 "outcome": run.outcome, "ended_at": run.ended_at })),
-            "last_report": said, "checked": report.check })
+            "last_report": said, "checked": report.check,
+            "works_from": task.inputs.iter().map(|one| json!({ "result": one.result,
+                "state": one.state, "newer": one.newer })).collect::<Vec<_>>() })
     });
     Ok(json!({
         "projects": projects.iter().map(|(p, title)| json!({ "id": p.project_id, "name": title,
@@ -419,9 +446,13 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
 
 /// What the Bot says that the user said. The Space looks whether that is so.
 fn quotes(asked: &Value) -> Result<Vec<String>, SeiError> {
-    let all = asked["quotes"].as_array().into_iter().flatten();
+    texts(asked, "quotes")
+}
+
+fn texts(asked: &Value, name: &str) -> Result<Vec<String>, SeiError> {
+    let all = asked[name].as_array().into_iter().flatten();
     let all: Option<Vec<_>> = all.map(|one| Some(one.as_str()?.to_owned())).collect();
-    all.ok_or_else(|| invalid("quotes is a list of texts"))
+    all.ok_or_else(|| invalid(format!("{name} is a list of texts")))
 }
 
 async fn propose(
@@ -470,6 +501,7 @@ async fn propose(
             .map_err(|_| invalid("max_usd and max_tokens are numbers above zero"))?,
         },
         quotes: quotes(asked)?,
+        uses: texts(asked, "uses")?,
     };
     // The same suggestion twice in one turn is one: a harness may ask again after a lost answer.
     let same = serde_json::to_vec(&proposal).map_err(|e| invalid(e.to_string()))?;

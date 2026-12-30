@@ -23,6 +23,10 @@ pub enum Tasks {
         /// A Task that has to be completed first, of any project. Repeat for each.
         #[arg(long, value_name = "TASK")]
         depends_on: Vec<String>,
+        /// Work from this result, in exactly this version, such as `art_…@2`; `sei results list`
+        /// shows them. Repeat for each.
+        #[arg(long = "use", value_name = "RESULT")]
+        uses: Vec<String>,
         /// Only propose it. It takes no place among the open Tasks of its Goal until you approve it.
         #[arg(long)]
         draft: bool,
@@ -135,6 +139,13 @@ pub enum Tasks {
         /// It no longer waits for this Task. Repeat for each.
         #[arg(long, value_name = "TASK")]
         not_depends_on: Vec<String>,
+        /// From its next run on, work from this result, in exactly this version, also instead of
+        /// another version of it. Repeat for each.
+        #[arg(long = "use", value_name = "RESULT")]
+        uses: Vec<String>,
+        /// It no longer works from this result. Repeat for each.
+        #[arg(long = "not-use", value_name = "RESULT")]
+        not_uses: Vec<String>,
         /// Let the Task, with its parts and Sessions, work towards this Goal, for good.
         #[arg(long)]
         goal: Option<String>,
@@ -479,6 +490,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             parent,
             goal,
             depends_on,
+            uses,
             draft,
             from_task,
             objective,
@@ -495,7 +507,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         } => {
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
                 "goal_id": goal, "title": title, "objective": objective, "read": read, "done_when": done_when,
-                "depends_on": depends_on, "draft": draft, "from_task_id": from_task,
+                "depends_on": depends_on, "uses": uses, "draft": draft, "from_task_id": from_task,
                 "budget": budget(budget_usd, budget_tokens), "no_review": no_review, "review": review, "notify": notify, "ongoing": ongoing,
                 "verify": verify.command, "repair_attempts": verify.repair_attempts });
             let sent = send(home, "work_item.create", params, Some(new_key())).await;
@@ -652,6 +664,8 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             id,
             depends_on,
             not_depends_on,
+            uses,
+            not_uses,
             goal,
             max_open,
             max_drafts,
@@ -672,7 +686,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 false => budget(budget_usd, budget_tokens),
             };
             let params = json!({ "work_item_id": id, "depends_on": depends_on,
-                "not_depends_on": not_depends_on, "goal_id": goal, "max_open": max_open,
+                "not_depends_on": not_depends_on, "uses": uses, "not_uses": not_uses, "goal_id": goal, "max_open": max_open,
                 "max_drafts": max_drafts, "budget": budget, "share_results": share_results });
             change(home, "work_item.update", params).await
         }

@@ -45,6 +45,8 @@ Steps 2 and 3 need somebody at a terminal of this machine who types what the com
 
 If a Bot repeated the event in a [Task](./feed-and-tasks.md#what-a-task-goes-back-to), word for word, the copies go too: in the text of the Task, in the Bot's own request, and in what the agent of the Task was given, together with the results of that turn. The command counts them, and names the Sessions that they are in. If such a Session is archived, purge that one first.
 
+The same holds for a [result](./feed-and-tasks.md#work-from-exact-versions) that goes with what you purge: where another Task worked from it, what its agent was given goes too, and so on from there.
+
 Forks share history with their source. Without `--shared`, what a fork still reads stays, and the command names those forks. A Session that is working is never purged; stop it first.
 
 The snapshots of the code that the Session made go with it, except those that belong to a part a fork still reads. Your files, commits and branches stay as they are. In a Git repository, Sei removes its own references, and Git removes the content at its next cleanup. A snapshot in a repository that is not at its place then, such as on a disk that is not attached, stays there.

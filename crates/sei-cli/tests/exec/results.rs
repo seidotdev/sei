@@ -65,3 +65,97 @@ fn a_finding_reaches_another_task_until_the_user_rejects_it() {
         "{page}"
     );
 }
+
+#[test]
+fn work_is_based_on_the_version_that_was_named_until_a_doubt_about_it_is_settled() {
+    let (dir, project, log, _up) = ready();
+    let dir = dir.path();
+    let good = |args: &[&str]| -> String {
+        let out = sei(dir, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    good(&[
+        "project", "results", &project, "--share", "on", "--read", "on",
+    ]);
+    good(&[
+        "bot",
+        "create",
+        "lead",
+        "--specialty",
+        "Leads.",
+        "--projects",
+        &project,
+        "--harness",
+        "codex",
+    ]);
+    let bot = good(&["bot", "status", "lead", "--json"]);
+    let bot: Value = serde_json::from_str(&bot).unwrap();
+    let place = dir.join("space/bots").join(bot["id"].as_str().unwrap());
+    let answer = |log: &Path| -> Value {
+        let got = fs::read(log.with_extension("log.diary")).unwrap();
+        let got: Value = serde_json::from_slice(&got).unwrap();
+        let told = got["contentItems"][0]["text"].as_str().unwrap().to_owned();
+        assert_eq!(got["success"], true, "{told}");
+        serde_json::from_str(&told).unwrap()
+    };
+    let found = json!({ "title": "Retries", "summary": "Wait 40 ms and 80 ms." });
+    let objective = format!("fake:diary sei_share_finding {found}");
+    let task = create(dir, &project, &["--objective", &objective, "finds"]);
+    assert_eq!(run(dir, &task, &[]).0, 0);
+    let result = answer(&log)["result"].as_str().unwrap().to_owned();
+
+    let new = json!({ "project": project, "title": "Build it", "objective": "Build the retry. fake:edit",
+        "uses": [result] });
+    // The fake does what the last one of these says, so this one is hidden from it for now.
+    let new = new.to_string().replace("fake:", "fake\\u003a");
+    good(&[
+        "bot",
+        "send",
+        "lead",
+        &format!("Please. fake:diary sei_propose_task {new}"),
+    ]);
+    let its = place.join("turns.log");
+    let built = answer(&its)["work_item_id"].as_str().unwrap().to_owned();
+    let feed = || good(&["feed", "list"]);
+    assert!(
+        feed().contains(&format!("works from {result}: Retries")),
+        "{}",
+        feed()
+    );
+    good(&["tasks", "approve", &built]);
+    assert_eq!(run(dir, &built, &[]).0, 0);
+    let sent = || fs::read_to_string(log.with_extension("log.sent")).unwrap();
+    assert!(
+        sent().contains("Work from exactly these results"),
+        "{}",
+        sent()
+    );
+    assert!(sent().contains("> Wait 40 ms"), "{}", sent());
+
+    let doubt = json!({ "result": result, "why": "The server counts in seconds." });
+    good(&[
+        "bot",
+        "send",
+        "lead",
+        &format!("Look again. fake:diary sei_doubt_result {doubt}"),
+    ]);
+    assert_eq!(answer(&its)["state"], "doubted");
+    let shown = feed();
+    for part in [
+        "may be wrong",
+        "counts in seconds",
+        "> Wait 40 ms",
+        "Build it",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    let cards: Value = serde_json::from_str(&good(&["feed", "list", "--json"])).unwrap();
+    let mut cards = cards["cards"].as_array().unwrap().iter();
+    let card = cards.find(|card| card["kind"] == "doubt").unwrap();
+    let seen = &card["version"].as_str().unwrap()[..8];
+    good(&["feed", "respond", &result, "wrong", "--seen", seen]);
+    let (code, _, said) = run(dir, &built, &[]);
+    assert!(code != 0 && said.contains("rejected a result"), "{said}");
+    good(&["tasks", "update", &built, "--not-use", &result]);
+}

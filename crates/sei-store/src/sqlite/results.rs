@@ -1,18 +1,18 @@
 //! What Tasks found and delivered, for other work in the same project. It is kept with the Task it
 //! came of. Another one sees it only while the user shares it and lets this project's agents read;
 //! the search index only suggests what may match, and every answer is made from the rows here.
-use super::{Result, StoreError, StorePool, bots::IN_SCOPE, project::NOW};
+use super::{Result, StoreError, StorePool, bots, bots::IN_SCOPE, feed, inputs, project::NOW};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{PhysicalSessionId, ProjectId},
     sanitize::canonical_content_sha256,
     store::{
-        Cited, NewFinding, OwnedResult, ResultPage, ResultStore, Shared, SharedResult, Sharing,
-        StoreCaller, StoreResult,
+        Cited, FeedCard, NewFinding, OwnedResult, ResultPage, ResultStore, Shared, SharedResult,
+        Sharing, StoreCaller, StoreResult,
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Longest title and summary, in bytes.
@@ -23,7 +23,7 @@ const VERSIONS: usize = 50;
 const CITED: usize = 20;
 const PAGE: usize = 10;
 /// Whether a project's agents may read what is shared in it, in the project's `meta_json`.
-const READ: &str = "coalesce(p.meta_json->>'$.read_results',0)=1";
+pub(super) const READ: &str = "coalesce(p.meta_json->>'$.read_results',0)=1";
 /// `w` or something above it was made of what somebody outside wrote.
 pub(super) const OUTSIDE: &str = "EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
       UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL)
@@ -33,7 +33,7 @@ pub(super) const HEARD: &str = "EXISTS(SELECT 1 FROM agent_queue_items q
     JOIN work_items o ON o.bound_agent_id=replace(q.sender_ref,'/answer','')
     WHERE q.agent_id=a.id AND q.origin_host=1 AND o.origin_role<>'owner')";
 /// `w` and all that it is a part of or for are shared, and so is its project `p`.
-const OPEN: &str = "p.deleted_at IS NULL AND p.default_visibility='project_shared'
+pub(super) const OPEN: &str = "p.deleted_at IS NULL AND p.default_visibility='project_shared'
     AND NOT EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
       UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL
       UNION SELECT x.goal_id FROM up JOIN work_items x ON x.id=up.id WHERE x.goal_id IS NOT NULL)
@@ -58,7 +58,11 @@ pub(super) fn gone(db: &Connection, id: &str) -> Result<Vec<(String, String)>> {
            json_each(w.artifacts_json) x WHERE (x.value->>'$.state'='rejected' OR x.value->>'$.gone' IS NOT NULL) ORDER BY 1",
     )?;
     let gone = query.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(gone.collect::<rusqlite::Result<_>>()?)
+    let mut gone = gone.collect::<rusqlite::Result<Vec<_>>>()?;
+    gone.extend(inputs::gone(db, id)?);
+    gone.sort();
+    gone.dedup();
+    Ok(gone)
 }
 
 const NONE: StoreError = StoreError::CannotRun("there is no such result that you may read");
@@ -79,6 +83,9 @@ pub(super) struct Entry {
     /// newer one of it may have been erased.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gone: Option<String>,
+    /// The Bot `by` that leads work based on it has reason to think that it is wrong, and `why`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doubt: Option<Value>,
     /// As it was where it was handed in, so that moving its Task opens nothing.
     visibility: String,
     /// The turn it came of. It goes when anything of that turn is erased.
@@ -111,6 +118,7 @@ impl Entry {
             _ if self.state == "rejected" => "rejected",
             Some("erased") => "erased",
             Some(_) => "unknown",
+            None if self.doubt.is_some() => "doubted",
             None => &self.state,
         }
     }
@@ -228,6 +236,7 @@ impl Board {
             title: entry.title.clone(),
             summary: entry.summary.clone(),
             checked: entry.state == "verified",
+            doubted: entry.doubt.is_some(),
             digest: entry.digest.clone(),
             based_on: seen(&entry.based_on),
             disputes: seen(&entry.disputes),
@@ -396,6 +405,7 @@ fn add(
         digest,
         state: "submitted".into(),
         gone: None,
+        doubt: None,
         visibility: if shared {
             "project_shared"
         } else {
@@ -563,6 +573,7 @@ pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
                     _ => "submitted".into(),
                 },
                 gone: Some("erased".into()),
+                doubt: None,
                 visibility: "restricted".into(),
                 turn: String::new(),
                 based_on: Vec::new(),
@@ -605,7 +616,10 @@ fn judge(tx: &Transaction<'_>, caller: &StoreCaller, result: &str, holds: bool) 
     if !entries.iter().any(|e| e.reference() == result) {
         return Err(gone());
     }
-    if holds && !current_any(&entries).any(|e| e.reference() == result) {
+    // One that work goes by may be an older one.
+    let asked = (entries.iter()).find(|e| e.reference() == result && e.doubt.is_some());
+    let asked = asked.map(|e| e.version);
+    if holds && asked.is_none() && !current_any(&entries).any(|e| e.reference() == result) {
         return Err(StoreError::CannotRun("there is a newer version of it"));
     }
     if !(entries.iter()).any(|e| e.reference() == result && e.gone.is_none()) {
@@ -618,12 +632,168 @@ fn judge(tx: &Transaction<'_>, caller: &StoreCaller, result: &str, holds: bool) 
         .filter(|e| e.artifact_id == id && e.gone.is_none())
     {
         if !holds {
-            entry.state = "rejected".into();
+            // Nobody asked about what corrected it since.
+            if asked.is_some_and(|asked| entry.version > asked) {
+                continue;
+            }
+            (entry.state, entry.doubt) = ("rejected".into(), None);
         } else if entry.reference() == result {
-            entry.state = "verified".into();
+            (entry.state, entry.doubt) = ("verified".into(), None);
         }
     }
     save(tx, &task, &entries)
+}
+
+/// This version, with the Task it is of, if it still counts. What came of a stranger's message is
+/// no more given to other work by name than it is found there.
+fn standing(db: &Connection, project: &str, result: &str) -> Result<Option<(String, Entry)>> {
+    let id = result.split('@').next().unwrap_or_default();
+    let of: Option<(String, Option<String>)> = db
+        .prepare_cached(&format!(
+            "SELECT w.id,w.artifacts_json FROM work_items w,json_each(w.artifacts_json) e
+             WHERE w.project_id=? AND e.value->>'$.artifact_id'=? AND NOT {OUTSIDE} LIMIT 1"
+        ))?
+        .query_row([project, id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((task, kept)) = of else {
+        return Ok(None);
+    };
+    let found = (parse(kept)?.into_iter()).find(|e| e.reference() == result && e.stands());
+    Ok(found.map(|entry| (task, entry)))
+}
+
+/// Where this version is from, and its digest.
+pub(super) fn source(
+    db: &Connection,
+    project: &str,
+    result: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(standing(db, project, result)?.map(|(task, entry)| (task, entry.digest)))
+}
+
+/// The title and the summary of this version, if they are still what the digest is of.
+pub(super) fn said(
+    db: &Connection,
+    project: &str,
+    result: &str,
+    digest: &str,
+) -> Result<Option<(String, String)>> {
+    let found = standing(db, project, result)?.filter(|(_, entry)| entry.digest == digest);
+    Ok(found.map(|(_, entry)| (entry.title, entry.summary)))
+}
+
+/// Refuse a version that this turn cannot open.
+pub(super) fn may_open(
+    db: &Connection,
+    turn: PhysicalSessionId,
+    project: &str,
+    result: &str,
+) -> Result<()> {
+    let id = project.parse().map_err(|_| StoreError::Reconcile)?;
+    readable(db, turn, Some(id))?;
+    let board = Board::load(db, project)?;
+    board.find(result).map(drop).ok_or(NONE)
+}
+
+/// The Bot thinks that this version is wrong, which work that it leads is based on, or does not
+/// think so any more. Only the user can say that it holds, or that it is wrong.
+fn doubt(
+    tx: &Transaction<'_>,
+    turn: PhysicalSessionId,
+    result: &str,
+    why: Option<&str>,
+) -> Result<()> {
+    let bot = bots::speaking(tx, &turn.to_string())?;
+    let of: Option<(String, String)> = tx
+        .query_row(
+            "SELECT i.from_id,w.project_id FROM work_inputs i JOIN work_items w ON w.id=i.work_item_id
+             WHERE i.artifact_id||'@'||i.version=? AND w.owner_agent_id=? AND w.lifecycle<>'archived' LIMIT 1",
+            (result, &bot),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (task, project) = of.ok_or(StoreError::CannotRun(
+        "no Task that you lead works from exactly that; say what speaks against it in your answer",
+    ))?;
+    if !bots::allows(tx, &bot, &project)? {
+        return Err(StoreError::CannotRun(
+            "this Bot does not work in that project",
+        ));
+    }
+    let why = why.map(str::trim);
+    if why.is_some_and(|why| why.is_empty() || why.len() > SUMMARY) {
+        return Err(StoreError::CannotRun(
+            "say in up to 2000 bytes what shows that it is wrong",
+        ));
+    }
+    let mut entries = load(tx, &task)?;
+    let entry = (entries.iter_mut()).find(|e| e.reference() == result && e.stands());
+    let entry = entry.ok_or(NONE)?;
+    let by = (entry.doubt.as_ref()).map(|doubt| doubt["by"].as_str() == Some(&bot));
+    match (why, by) {
+        // The first one stays, so that the user is asked once.
+        (Some(_), Some(_)) | (None, None) => return Ok(()),
+        (Some(why), None) => entry.doubt = Some(json!({ "by": bot, "why": why })),
+        (None, Some(true)) => entry.doubt = None,
+        (None, Some(false)) => {
+            return Err(StoreError::CannotRun(
+                "another Bot said so; only the user can settle it",
+            ));
+        }
+    }
+    save(tx, &task, &entries)
+}
+
+/// Results that may be wrong and that work is based on, until the user says which it is.
+pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
+    let mut query = db.prepare(
+        "SELECT s.project_id,e.value,s.updated_at,(SELECT json_group_array(json_object('work_item_id',w.id,'title',w.title))
+           FROM work_inputs i JOIN work_items w ON w.id=i.work_item_id AND w.lifecycle<>'archived'
+           WHERE i.from_id=s.id AND i.artifact_id=e.value->>'$.artifact_id' AND i.version=e.value->>'$.version')
+         FROM work_items s,json_each(s.artifacts_json) e
+         WHERE s.artifacts_json IS NOT NULL AND e.value->>'$.doubt' IS NOT NULL",
+    )?;
+    let rows = query.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get::<_, String>(1)?,
+            r.get(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut cards = Vec::new();
+    for row in rows {
+        let (project_id, entry, created_at, tasks) = row?;
+        let (entry, tasks): (Entry, Value) =
+            (serde_json::from_str(&entry)?, serde_json::from_str(&tasks)?);
+        let many = tasks.as_array().map_or(0, Vec::len);
+        if many == 0 {
+            continue;
+        }
+        let doubt = entry.doubt.clone().unwrap_or_default();
+        cards.push(FeedCard {
+            card_id: entry.reference(),
+            kind: "doubt".into(),
+            version: String::new(),
+            needs_you: true,
+            title: format!(
+                "This may be wrong, and work is based on it: {}",
+                entry.title
+            ),
+            project_id,
+            work_item_id: None,
+            session_id: None,
+            lead: doubt["by"].as_str().map(str::to_owned),
+            options: vec![
+                feed::option("holds", "It holds", None),
+                feed::option("wrong", "It is wrong", None),
+            ],
+            details: json!({ "summary": entry.summary, "reason": doubt["why"], "tasks": tasks }),
+            blocks: i64::try_from(many).unwrap_or(i64::MAX),
+            created_at,
+        });
+    }
+    Ok(cards)
 }
 
 /// All results of a project, for the user, newest first.
@@ -723,6 +893,18 @@ fn page(
         items,
         has_more: found.next().is_some(),
     })
+}
+
+impl StorePool {
+    pub(super) async fn doubted(
+        &self,
+        turn: PhysicalSessionId,
+        result: String,
+        why: Option<String>,
+    ) -> StoreResult<()> {
+        self.queued(move |tx| doubt(tx, turn, &result, why.as_deref()))
+            .await
+    }
 }
 
 impl ResultStore for StorePool {

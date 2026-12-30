@@ -5,7 +5,7 @@ use super::{Result, StoreError, bots, project::NOW, wording};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{EventId, PhysicalSessionId, WorkItemId},
-    store::{Origin, PurgedInput, Wording},
+    store::{Origin, Wording},
 };
 
 /// Longest single quotation in bytes, and how many one call names.
@@ -316,7 +316,7 @@ fn quoted(tx: &Transaction<'_>, event: &str) -> Result<Vec<(String, String)>> {
 
 /// The events that hold a quotation of this one: what agents were given to work on, and how the Bot
 /// passed it on.
-pub(super) fn copies(tx: &Transaction<'_>, event: &str) -> Result<Vec<PurgedInput>> {
+pub(super) fn copies(tx: &Transaction<'_>, event: &str) -> Result<Vec<String>> {
     let mut ids = Vec::<String>::new();
     for (item, quote) in quoted(tx, event)? {
         ids.extend(
@@ -346,38 +346,7 @@ pub(super) fn copies(tx: &Transaction<'_>, event: &str) -> Result<Vec<PurgedInpu
             .collect::<rusqlite::Result<Vec<_>>>()?,
         );
     }
-    ids.sort_unstable();
-    ids.dedup();
-    let mut found = Vec::new();
-    for id in ids {
-        type Row = (String, String, i64, i64, bool);
-        let row: Option<Row> = tx
-            .query_row(
-                "SELECT e.agent_id,g.segment_uuid,e.stream_seq,e.seq,EXISTS(SELECT 1 FROM session_seals l
-                   WHERE l.segment_id=e.segment_id AND e.seq BETWEEN l.first_seq AND l.last_seq AND l.purged_at IS NULL)
-                 FROM timeline_events e JOIN segments g ON g.segment_id=e.segment_id WHERE e.id=? AND e.codec<>254",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-        let Some((writer, segment, stream_seq, seq, archived)) = row else {
-            continue;
-        };
-        if archived {
-            return Err(StoreError::Refused(format!(
-                "the archived Session {writer} was given what this message says; purge that Session first"
-            )));
-        }
-        let own = |_| StoreError::Reconcile;
-        found.push(PurgedInput {
-            event_id: id.parse().map_err(|_| StoreError::Reconcile)?,
-            writer: writer.parse().map_err(own)?,
-            segment,
-            stream_seq,
-            seq,
-        });
-    }
-    Ok(found)
+    Ok(ids)
 }
 
 /// The message is erased. What repeats it loses those words, and goes on only once somebody said

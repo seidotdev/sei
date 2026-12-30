@@ -266,6 +266,7 @@ fn begin(
             verify: (command.as_ref())
                 .map(|command| json!({ "command": command, "repair_attempts": start.repairs })),
             depends_on: Vec::new(),
+            uses: Vec::new(),
             draft: false,
             from_task: None,
             budget: None,

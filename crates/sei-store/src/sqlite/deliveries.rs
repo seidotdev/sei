@@ -1,7 +1,7 @@
 //! What was delivered to the lines of a project, in the same ledger as every other action whose
 //! end could be missed. The line itself is in Git and moves outside of any transaction.
 use super::{
-    Result, StoreError, StorePool, estop, evidence, feed, graph, project::NOW, results,
+    Result, StoreError, StorePool, estop, evidence, feed, graph, inputs, project::NOW, results,
     runs::against, session,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
@@ -57,6 +57,7 @@ fn one(db: &Connection, id: &str) -> Result<Option<DeliveryView>> {
 fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
     let id = task.to_string();
     let (unmet, rejected) = (graph::unmet("w.id"), results::rejected("w"));
+    let (wrong, doubted) = (inputs::wrong("w"), inputs::doubted("w"));
     let refused = against(
         db,
         &id,
@@ -85,6 +86,8 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
             (feed::HELD.0, feed::HELD.1),
             (&unmet, graph::UNMET),
             (&rejected, "the user rejected what this Task delivered"),
+            (&wrong, inputs::WRONG),
+            (&doubted, inputs::DOUBTED),
         ],
     )?;
     if let Some(why) = refused {

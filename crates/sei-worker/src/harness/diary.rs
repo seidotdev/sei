@@ -205,6 +205,10 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                             "description": "What the user said in this conversation that asks for this, or \
                                 limits it, word for word, and only the part that matters. First what \
                                 asked for it, also if that was said some turns ago. The agent gets to see it" },
+                        "uses": { "type": "array", "items": { "type": "string" }, "maxItems": 10,
+                            "description": "The results from sei_find_results that the work is to be based \
+                                on, each with its version, such as `art_…@2`. The agent is given exactly \
+                                these, also if newer ones come" },
                         "check": text("Only if sei_board named several checks in `waiting`: the \
                             ID of the one that this came of"),
                         "object": text("Only for what a check found, together with `version` and \
@@ -234,6 +238,35 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                             "description": "What they said about it, word for word" },
                     }),
                     &["task", "quotes"],
+                ),
+            },
+            Tool {
+                name: "sei_use_result",
+                description: "Let a Task that you lead work from other versions of results, from its \
+                    next run on. A newer version is never used by itself: read it first, and look \
+                    whether it still fits what the user asked for. You can do this only where you may \
+                    start Tasks without asking, and not for a version that the user chose.",
+                schema: schema(
+                    json!({
+                        "task": text("The Task's ID"),
+                        "results": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 10,
+                            "description": "Each with its version, such as `art_…@3`" },
+                    }),
+                    &["task", "results"],
+                ),
+            },
+            Tool {
+                name: "sei_doubt_result",
+                description: "Say that a result which Tasks of yours work from is probably wrong, and \
+                    that this would do harm. Look at the evidence first: that somebody disagrees is not \
+                    enough. What cannot be undone then waits until the user has decided. Without \
+                    `why`, takes back what you said.",
+                schema: schema(
+                    json!({
+                        "result": text("With its version, such as `art_…@2`"),
+                        "why": text("What shows it, and what would go wrong"),
+                    }),
+                    &["result"],
                 ),
             },
             Tool {

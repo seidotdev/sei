@@ -103,6 +103,26 @@ Results are claims, not facts. Each says whether you confirmed it, and nobody el
 
 Seeing a result opens nothing else. It gives no right to the history or files of the Task it came of, wakes nobody, and approves nothing.
 
+### Work from exact versions
+
+A Task can build on what others handed in, such as a design or a measurement. Name each result with its version:
+
+```bash
+sei tasks create --project <project-id> --use <result>@2 "Implement the retry"
+sei tasks update <task-id> --use <result>@3      # another version, from the next run on
+sei tasks update <task-id> --not-use <result>    # go on without it
+```
+
+The agent is given exactly these. A newer version changes nothing by itself, also not after a restart or when a run is tried again. Parts of the Task and candidates of a race work from the same.
+
+- **A Bot can name them too** when it suggests a Task, and you see them on the card before you approve. It can choose a newer version later only for Tasks that it leads, only where it [may start Tasks by itself](./bots-and-sessions.md), and never instead of a version that you chose or approved.
+- **Another version is other work.** What the last run did was made with the old one, so the Task no longer closes by itself on the strength of it.
+- **You reject one.** Tasks that work from it do not start and cannot be accepted or delivered, Tasks that depend on them do not start, and what they were about to send out is held back. What was sent already stays sent. Choose another version, or go on without it.
+- **One was erased,** or a Bot chose it and agents may not read it any more. The Task does not start again before you choose. What was done with it before still counts.
+- **A Bot that leads such work has reason to think that one is wrong.** Then nothing based on it is delivered, sent out or closed by itself until you say on the card in `sei feed list` whether it holds. Runs go on, and you can still accept the work. That an agent merely disagrees holds up nothing.
+
+Results that were only looked up, or named in a report, hold up nothing either. A file in your repository that agents read, such as a design in Markdown, is not fixed this way: an agent that is to build on it as it is now has to hand it in as a finding, which can hold 2,000 bytes.
+
 ### When work comes back to a Bot
 
 A Bot hears when the Tasks that it sent out are done, when a run fails, and when you change or hand back a Task. Each of these stays open until one of these things is a fact, and Sei checks which:

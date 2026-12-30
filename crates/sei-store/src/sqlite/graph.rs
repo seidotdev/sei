@@ -1,6 +1,6 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, budget, duties, effects, evidence, feed, patrols,
+    Result, StoreError, StorePool, budget, duties, effects, evidence, feed, inputs, patrols,
     project::NOW,
     queue, race, results, review,
     runs::{self, against},
@@ -47,16 +47,16 @@ fn line(task: &str, holds: &str) -> String {
 /// Whether something `task` needs is not delivered, or is no good after all. What a Task needs, all
 /// of its parts need.
 pub(super) fn unmet(task: &str) -> String {
-    let rejected = results::rejected("d");
+    let (rejected, wrong) = (results::rejected("d"), inputs::wrong("d"));
     line(
         task,
         &format!(
             "EXISTS(SELECT 1 FROM work_item_edges e JOIN work_items d ON d.id=e.depends_on_id
-               WHERE e.task_id=p.id AND (d.lifecycle<>'completed' OR {rejected}))"
+               WHERE e.task_id=p.id AND (d.lifecycle<>'completed' OR {rejected} OR {wrong}))"
         ),
     )
 }
-pub(super) const UNMET: &str = "a Task it depends on is not completed, or the user rejected what it delivered; `sei results verify` takes that back, and `sei tasks update --not-depends-on` drops it";
+pub(super) const UNMET: &str = "a Task it depends on is not completed, or the user rejected what it delivered or worked from; `sei results verify` takes that back, and `sei tasks update --not-depends-on` drops it";
 
 /// Whether something `task` needs will never be delivered.
 pub(super) fn given_up(task: &str) -> String {
@@ -607,6 +607,7 @@ pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static
             ),
             (&given_up, GIVEN_UP),
             (&unmet, UNMET),
+            (&inputs::wrong("w"), inputs::WRONG),
             (effects::UNSETTLED, effects::UNSETTLED_WHY),
         ],
     )?;
@@ -662,7 +663,7 @@ fn complete(tx: &Transaction<'_>, id: &str, seen: bool) -> Result<()> {
 pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let (may, split, parts): (bool, bool, bool) = tx.query_row(
         &format!(
-            "SELECT w.review=0 AND NOT {} AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
+            "SELECT w.review=0 AND NOT {} AND NOT {} AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
                AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id),
                EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id),
                -- Nothing holds the parts together against a check of its own.
@@ -670,6 +671,7 @@ pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
                  AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND {})
              FROM work_items w WHERE w.id=?",
             super::schedule::GOES_ON,
+            inputs::doubted("w"),
             feed::HELD.0,
             results::rejected("c")
         ),
@@ -834,6 +836,7 @@ pub(super) fn change(
                     refuse(against(tx, &id, &[(&grows, why)])?)?;
                 }
                 approve(tx, &id)?;
+                inputs::approved(tx, &id)?;
             }
             WorkItemChange::Complete => complete(tx, &id, seen.is_some())?,
             WorkItemChange::Cancel => {
@@ -876,6 +879,8 @@ pub(super) fn change(
             WorkItemChange::Update {
                 depends_on,
                 not_depends_on,
+                uses,
+                not_uses,
                 goal_id,
                 max_open,
                 max_drafts,
@@ -893,6 +898,7 @@ pub(super) fn change(
                 for on in depends_on {
                     depend(tx, &id, &on.to_string())?;
                 }
+                inputs::update(tx, &id, uses, not_uses)?;
                 if let Some(goal) = goal_id {
                     link(tx, &id, &goal.to_string())?;
                 }

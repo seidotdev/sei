@@ -14,6 +14,14 @@ use sei_types::{
 };
 use std::time::SystemTime;
 
+fn results(params: &Value, name: &str) -> Result<Vec<String>, SeiError> {
+    match &params[name] {
+        Value::Null => Ok(Vec::new()),
+        given => serde_json::from_value(given.clone())
+            .map_err(|_| invalid(format!("{name} is a list of results"))),
+    }
+}
+
 fn items(params: &Value, name: &str) -> Result<Vec<WorkItemId>, SeiError> {
     let given = match &params[name] {
         Value::Null => return Ok(Vec::new()),
@@ -86,6 +94,7 @@ async fn make(
         done_when,
         verify: gate.as_ref().map(Gate::request),
         depends_on: items(params, "depends_on")?,
+        uses: results(params, "uses")?,
         draft: params["draft"].as_bool().unwrap_or(false),
         from_task: item(params, "from_task_id")?,
         budget: budget(params)?,
@@ -279,6 +288,8 @@ pub(super) async fn change(
         _ => WorkItemChange::Update {
             depends_on: items(params, "depends_on")?,
             not_depends_on: items(params, "not_depends_on")?,
+            uses: results(params, "uses")?,
+            not_uses: results(params, "not_uses")?,
             goal_id: item(params, "goal_id")?,
             max_open: limit("max_open")?,
             max_drafts: limit("max_drafts")?,

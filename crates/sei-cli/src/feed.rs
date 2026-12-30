@@ -294,11 +294,34 @@ fn show(found: &Value) {
         if let Some(why) = details["reason"].as_str() {
             println!("    {}", line(why));
         }
+        for one in details["inputs"].as_array().into_iter().flatten() {
+            let state = match text(one, "state").as_str() {
+                "current" => String::new(),
+                other => format!(" ({})", other.replace('_', " ")),
+            };
+            let newer = one["newer"].as_str();
+            let newer = newer.map_or(String::new(), |id| format!(", and there is {}", line(id)));
+            println!(
+                "    works from {}{state}: {}{newer}",
+                text(one, "result"),
+                text(one, "title")
+            );
+        }
+        if card["kind"] == "doubt" {
+            quote(details["summary"].as_str().unwrap_or_default());
+            for task in details["tasks"].as_array().into_iter().flatten() {
+                println!(
+                    "    {} works from it: {}",
+                    text(task, "work_item_id"),
+                    text(task, "title")
+                );
+            }
+        }
         for of in details["follows"].as_array().into_iter().flatten() {
             println!("    follows up on: {}", line(&text(of, "title")));
         }
         if details["reworded"] == true {
-            println!("    its text was changed after this run began");
+            println!("    its text, or what it works from, was changed after this run began");
         }
         match details["evidence"]["check"].as_str() {
             Some("passed") if details["reworded"] == true => {

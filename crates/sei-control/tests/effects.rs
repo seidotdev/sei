@@ -132,6 +132,7 @@ impl Remote for Loopback {
 
 fn release(key: &str) -> WorkItemDraft {
     WorkItemDraft {
+        uses: vec![],
         no_review: false,
         independent_review: false,
         notify: false,
@@ -441,6 +442,8 @@ async fn late_prerequisite_blocks_delivery() {
         }
         let store = reopen(&space).await;
         let late = WorkItemChange::Update {
+            uses: vec![],
+            not_uses: vec![],
             share_results: None,
             depends_on: vec![first],
             not_depends_on: vec![],

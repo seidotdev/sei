@@ -1,7 +1,7 @@
 //! Actions towards the outside. Each is stored before it is sent, and sent by whoever claimed it,
 //! once. What a crash leaves open is settled by what the other side knows, never by sending.
 use super::{
-    Result, StoreError, StorePool, estop,
+    Result, StoreError, StorePool, estop, inputs,
     project::{self, NOW},
     requests, runs,
 };
@@ -92,6 +92,10 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
     if let Some(task) = task {
         let task: WorkItemId = task.parse().map_err(|_| StoreError::Reconcile)?;
         runs::refused(tx, task, runs::Check::Act)?;
+        let doubted = [(&*inputs::doubted("w"), inputs::DOUBTED)];
+        if let Some(why) = runs::against(tx, &task.to_string(), &doubted)? {
+            return Err(StoreError::CannotRun(why));
+        }
     }
     if !granted {
         return Err(StoreError::CannotRun("nothing allows it any more"));
