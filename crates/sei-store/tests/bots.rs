@@ -4016,7 +4016,7 @@ impl Space {
         self.db()
             .execute(
                 "INSERT INTO paired_devices(id,host_id,member_id,label,device_kind,endpoint_id,role,scopes_json,paired_via,created_at)
-                 SELECT ?,id,'owner','d','cli','key','owner',?,'local_approval','now' FROM hosts",
+                 SELECT ?1,id,'owner','d','cli',?1,'owner',?2,'local_approval','now' FROM hosts",
                 (&device, grant.to_string()),
             )
             .unwrap();
@@ -4027,7 +4027,7 @@ impl Space {
         let review = block_on(self.pool.purge_preview(&caller, &target)).unwrap();
         let request = PurgeRequest {
             target,
-            idempotency_key: "erase".into(),
+            idempotency_key: format!("erase-{}", ulid::Ulid::generate()),
             confirmed_scope_sha256: review.scope_sha256,
             grant: None,
             vendor_copies: false,
@@ -4440,6 +4440,226 @@ fn failed_task_finding_remains_versioned_evidence() {
     assert!(why(s.open(&reads.session, &v1.result)).contains("no such result"));
     let turn = s.turn(session, "after", true);
     assert!(why(s.finds(&turn, &noted("late"))).contains("closed"));
+}
+
+/// What this Task handed in, by reference, with its state and title.
+fn versions(s: &Space, task: WorkItemId) -> Vec<(String, String, String)> {
+    let all = block_on(s.pool.results(s.a)).unwrap();
+    let mut own: Vec<_> = (all.into_iter())
+        .filter(|r| r.task == task.to_string())
+        .map(|r| (r.result, r.state, r.title))
+        .collect();
+    own.sort();
+    own
+}
+
+#[test]
+fn a_correction_must_name_the_newest_version() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let (task_id, own) = s.at_work(&task(&s, "own"));
+    let turn = &own.session;
+    let corrects = |old: &str, title: &str| {
+        let new = NewFinding {
+            replaces: Some(old.into()),
+            ..noted(title)
+        };
+        s.finds(turn, &new)
+    };
+    let v1 = s.finds(turn, &noted("one")).unwrap().result;
+    let id = v1.strip_suffix("@1").unwrap();
+    let at = |n: u32| format!("{id}@{n}");
+    assert_eq!(corrects(&v1, "two").unwrap().result, at(2));
+    // Its answer was lost. Even after a third version, it hears what it was told before.
+    assert_eq!(corrects(&v1, "two").unwrap().result, at(2));
+    assert_eq!(corrects(&at(2), "three").unwrap().result, at(3));
+    assert_eq!(corrects(&v1, "two").unwrap().result, at(2));
+    // Something else made of an old version would lose what came after it.
+    for (old, title) in [(at(1), "other"), (at(2), "two"), (at(4), "other")] {
+        assert!(why(corrects(&old, title)).contains(&at(3)), "{old}");
+    }
+    assert!(
+        corrects(id, "four").is_err(),
+        "it does not say what it read"
+    );
+    assert_eq!(versions(&s, task_id).len(), 3);
+
+    // A Task can read what it corrects also when nobody else may, and only its own.
+    let (_, reads) = s.at_work(&task(&s, "reads"));
+    let other = s.finds(&reads.session, &noted("not its own")).unwrap();
+    s.shares(None, Some(false));
+    assert_eq!(s.open(turn, &at(3)).unwrap().title, "three");
+    assert!(s.open(turn, &other.result).is_err());
+    assert!(s.open(&reads.session, &at(3)).is_err());
+}
+
+#[test]
+fn an_erased_version_keeps_its_number_and_brings_no_older_one_back() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let index = SearchDb::open(&s.pool, "UTC").unwrap();
+    let (_, reads) = s.at_work(&task(&s, "reads"));
+    let (task_id, run) = s.at_work(&task(&s, "own"));
+    let session = run.session.session_id;
+    let first = s.finds(&run.session, &noted("MARK1")).unwrap().result;
+    let id = first.strip_suffix("@1").unwrap().to_owned();
+    s.says(&run.session, "it said so here");
+    let mut turns = vec![run.session.clone()];
+    s.ran(run, Outcome::Succeeded);
+    let corrects = |turn: &DelegatedSession, n: u32, title: &str| {
+        let new = NewFinding {
+            replaces: Some(format!("{id}@{n}")),
+            ..noted(title)
+        };
+        s.finds(turn, &new)
+    };
+    for n in 1..=2 {
+        let turn = s.turn(session, &format!("turn {n}"), true);
+        corrects(&turn, n, &format!("MARK{}", n + 1)).unwrap();
+        s.says(&turn, "it said so here");
+        s.end(&turn, Outcome::Succeeded);
+        turns.push(turn);
+    }
+    let shown = || -> Vec<(String, String)> {
+        let all = versions(&s, task_id).into_iter();
+        all.map(|(_, state, title)| (state, title)).collect()
+    };
+    let is = |state: &str, title: &str| (state.to_owned(), title.to_owned());
+
+    // Not what the host noted at its end: without that nobody knows how the turn ended.
+    let erase = |turn: &DelegatedSession| {
+        let sql = "SELECT id FROM timeline_events WHERE physical_session_id=? AND kind='message.assistant'";
+        let said: String = (s.db())
+            .query_row(sql, [turn.physical_session_id.to_string()], |r| r.get(0))
+            .unwrap();
+        let event = said.parse().unwrap();
+        s.erases(
+            session,
+            PurgeTarget::Event {
+                agent: session,
+                event,
+            },
+        );
+    };
+    // One in the middle goes, and the newest stays the newest.
+    erase(&turns[1]);
+    assert_eq!(
+        shown(),
+        [
+            is("submitted", "MARK1"),
+            is("erased", ""),
+            is("submitted", "MARK3")
+        ]
+    );
+    block_on(index.flush()).unwrap();
+    let found = s.looks(&reads.session, &index, None).unwrap();
+    assert_eq!(names(&found), ["MARK3"]);
+    // The newest goes. The first one is not taken for the newest again, also in a new index.
+    erase(&turns[2]);
+    let gone = [is("submitted", "MARK1"), is("erased", ""), is("erased", "")];
+    assert_eq!(shown(), gone);
+    for step in ["behind", "caught up", "made anew"] {
+        match step {
+            "caught up" => block_on(index.flush()).unwrap(),
+            "made anew" => block_on(index.rebuild()).unwrap(),
+            _ => (),
+        }
+        let found = s.looks(&reads.session, &index, None).unwrap();
+        assert!(found.items.is_empty(), "{step}");
+    }
+    let kept: String = (s.db())
+        .query_row(
+            "SELECT artifacts_json FROM work_items WHERE id=?",
+            [task_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!kept.contains("MARK2") && !kept.contains("MARK3"));
+
+    let judge = |n: u32, holds| {
+        block_on((s.pool).judge_result(&StoreCaller::Host, &format!("{id}@{n}"), holds))
+    };
+    assert!(judge(1, true).is_err() && judge(3, true).is_err() && judge(3, false).is_err());
+    assert_eq!(shown(), gone);
+    // Said again after a lost answer, what was erased does not come back.
+    let last = s.run_in(task_id, "last", s.sandbox()).unwrap();
+    let turn = last.session.clone();
+    assert!(why(corrects(&turn, 2, "MARK3")).contains(&format!("{id}@3")));
+    let next = corrects(&turn, 3, "right").unwrap();
+    assert_eq!(next.result, format!("{id}@4"));
+    s.ran(last, Outcome::Succeeded);
+
+    // All that the Session wrote goes, and the names stay.
+    let target = PurgeTarget::Session {
+        session,
+        shared: false,
+    };
+    s.erases(session, target);
+    let left = versions(&s, task_id);
+    assert_eq!(left.len(), 4);
+    assert!((left.iter()).all(|(_, state, title)| state == "erased" && title.is_empty()));
+}
+
+/// A Space from before names were kept cannot tell whether a newer version was erased.
+#[test]
+fn results_beside_something_erased_are_open_to_doubt_after_the_upgrade() {
+    let s = space();
+    s.shares(Some(true), Some(true));
+    let mut kept = Vec::new();
+    for name in ["erased", "whole"] {
+        let (task_id, run) = s.at_work(&task(&s, name));
+        let no = s.finds(&run.session, &noted("wrong")).unwrap().result;
+        block_on((s.pool).judge_result(&StoreCaller::Host, &no, false)).unwrap();
+        s.says(&run.session, "it said so here");
+        s.ran(run.clone(), Outcome::Succeeded);
+        let later = s.turn(run.session.session_id, &format!("{name} later"), true);
+        let is = s.finds(&later, &noted("stays")).unwrap().result;
+        s.end(&later, Outcome::Succeeded);
+        kept.push((task_id, run.session, is));
+    }
+    // Only its last thing goes, which is not what the finding came of.
+    let before = |task_id: WorkItemId| -> String {
+        let of = "SELECT artifacts_json FROM work_items WHERE id=?";
+        s.db()
+            .query_row(of, [task_id.to_string()], |r| r.get(0))
+            .unwrap()
+    };
+    let old = before(kept[0].0);
+    s.erase(&kept[0].1);
+    // Such a Space has the rows as they were, without the name that is kept now.
+    s.db()
+        .execute(
+            "UPDATE work_items SET artifacts_json=? WHERE id=?",
+            (old, kept[0].0.to_string()),
+        )
+        .unwrap();
+    let whole = before(kept[1].0);
+    s.db()
+        .execute_batch(include_str!("../migrations/0037_result_versions.sql"))
+        .unwrap();
+    assert_eq!(before(kept[1].0), whole);
+    let mut states: Vec<_> = versions(&s, kept[0].0)
+        .into_iter()
+        .map(|(_, state, title)| (title, state))
+        .collect();
+    states.sort();
+    let is = |title: &str, state: &str| (title.to_owned(), state.to_owned());
+    assert_eq!(states, [is("stays", "unknown"), is("wrong", "rejected")]);
+
+    let (_, reads) = s.at_work(&task(&s, "reads"));
+    assert!(s.open(&reads.session, &kept[1].2).is_ok());
+    assert!(s.open(&reads.session, &kept[0].2).is_err());
+    let judged = block_on((s.pool).judge_result(&StoreCaller::Host, &kept[0].2, true));
+    assert!(judged.is_err());
+    // It is no base for a correction. A finding of its own begins anew.
+    let turn = s.run_in(kept[0].0, "again", s.sandbox()).unwrap().session;
+    let new = NewFinding {
+        replaces: Some(kept[0].2.clone()),
+        ..noted("corrected")
+    };
+    assert!(why(s.finds(&turn, &new)).contains("nobody can tell"));
+    let anew = s.finds(&turn, &noted("stays")).unwrap();
+    assert!(anew.shared && anew.result.ends_with("@1") && anew.result != kept[0].2);
 }
 
 #[test]

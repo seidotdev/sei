@@ -4463,7 +4463,8 @@ pub trait ResultStore {
 pub struct NewFinding {
     pub title: String,
     pub summary: String,
-    /// The finding of the same Task that this is a new version of.
+    /// The finding of the same Task that this is a new version of: exactly its newest version, so
+    /// that nobody corrects one that they have not read.
     pub replaces: Option<String>,
     /// The shared results that it builds on, and those it speaks against, by reference.
     pub based_on: Vec<String>,

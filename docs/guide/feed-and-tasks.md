@@ -89,7 +89,7 @@ What is shared is short: a finding that an agent hands in while it works, and th
 - **One project at a time.** A Bot that works in several names the one it looks in, and needs each one's permission.
 - **Taking it back works at once.** Turn a switch off, reject a result, or [erase](./security.md#purging) what it came of, and the next look no longer shows it, nor that something is missing. An agent that read it before still knows it.
 
-Results are claims, not facts. Each says whether you confirmed it, and nobody else can: `sei results list <project-id>` shows them, `sei results verify` and `sei results reject` decide. An agent that disagrees hands in its own finding, and both then name each other. A finding can be corrected, which makes a new version. A Task that relies on a result names the exact version in its report, and that version can still be opened after a newer one came.
+Results are claims, not facts. Each says whether you confirmed it, and nobody else can: `sei results list <project-id>` shows them, `sei results verify` and `sei results reject` decide. An agent that disagrees hands in its own finding, and both then name each other. A finding can be corrected, which makes a new version. The agent must name the newest version, so a correction made from an old one is refused and nothing is overwritten. If you erase a version, its text goes and its number stays: `sei results list` shows it as `erased`, and no older version takes its place. A Task that relies on a result names the exact version in its report, and that version can still be opened after a newer one came.
 
 Seeing a result opens nothing else. It gives no right to the history or files of the Task it came of, wakes nobody, and approves nothing.
 

@@ -92,7 +92,7 @@ pub fn tools(delegates: bool) -> Vec<Tool> {
                 json!({
                     "title": text("What it is, in one line"),
                     "summary": text("What you found and the evidence for it, up to 2000 bytes"),
-                    "replaces": text("An earlier `result` of this Task that this corrects"),
+                    "replaces": text("The newest `result` of this Task that this corrects, with its version, such as `art_…@1`. If there is a newer one, nothing is kept and you are told which"),
                     "based_on": list("Each `result` of others that this builds on"),
                     "disputes": list("Each `result` of others that this speaks against"),
                 }),

@@ -40,7 +40,8 @@ const OPEN: &str = "p.deleted_at IS NULL AND p.default_visibility='project_share
     SELECT 1 FROM up JOIN work_items x ON x.id=up.id WHERE x.visibility<>'project_shared' OR x.origin_role<>'owner')";
 const NONE: StoreError = StoreError::CannotRun("there is no such result that you may read");
 
-/// One version of a result. Nothing but its state and who may see it ever changes.
+/// One version of a result. Nothing but its state and who may see it ever changes, until it is
+/// erased: then only its name stays, so that no other version is ever taken for it.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
     artifact_id: String,
@@ -49,6 +50,8 @@ pub(super) struct Entry {
     pub title: String,
     pub summary: String,
     digest: String,
+    /// `submitted`, `verified`, `rejected` or `erased`. `unknown` is one from before erased
+    /// versions left their name behind, when a newer one of it may have been erased.
     state: String,
     /// As it was where it was handed in, so that moving its Task opens nothing.
     visibility: String,
@@ -72,8 +75,12 @@ impl Entry {
         }
     }
 
+    fn stands(&self) -> bool {
+        matches!(self.state.as_str(), "submitted" | "verified")
+    }
+
     fn open(&self) -> bool {
-        self.visibility == "project_shared" && self.state != "rejected"
+        self.visibility == "project_shared" && self.stands()
     }
 }
 
@@ -121,6 +128,7 @@ pub(super) fn holders(db: &Connection, project: Option<&str>) -> Result<Vec<Hold
 }
 
 /// All that may be seen in one project now.
+#[derive(Default)]
 struct Board {
     /// By result, the newest version with its Task.
     current: BTreeMap<String, (String, Entry)>,
@@ -132,11 +140,7 @@ struct Board {
 
 impl Board {
     fn load(db: &Connection, project: &str) -> Result<Self> {
-        let mut board = Self {
-            current: BTreeMap::new(),
-            before: BTreeMap::new(),
-            against: BTreeMap::new(),
-        };
+        let mut board = Self::default();
         for holder in holders(db, Some(project))? {
             let seen: BTreeSet<String> = (current(&holder.entries))
                 .map(|(_, e)| e.reference())
@@ -314,14 +318,22 @@ fn add(
     };
     // Asked again after a lost answer, or with nothing new to say.
     let same = |e: &&Entry| {
-        e.digest == digest
-            && e.state != "rejected"
-            && e.based_on == based_on
-            && e.disputes == disputes
+        e.digest == digest && e.stands() && e.based_on == based_on && e.disputes == disputes
     };
-    let again = match before {
-        Some(before) => Some(before).filter(same),
-        None => current_any(&entries).filter(|e| e.kind == kind).find(same),
+    let again = match (before, replaces) {
+        (Some(newest), Some(old)) => {
+            // Each version is corrected once: what was made of `old` is the version after it.
+            let next = (entries.iter()).find(|e| {
+                e.artifact_id == newest.artifact_id
+                    && format!("{}@{}", e.artifact_id, e.version - 1) == old
+            });
+            let again = next.or(Some(newest)).filter(same);
+            if again.is_none() {
+                corrects(newest, old)?;
+            }
+            again
+        }
+        _ => current_any(&entries).filter(|e| e.kind == kind).find(same),
     };
     if let Some(again) = again {
         return Ok(Shared {
@@ -360,6 +372,27 @@ fn add(
     entries.push(entry);
     save(tx, task, &entries)?;
     Ok(Shared { result, shared })
+}
+
+/// Refuse a correction of anything but the newest version, and say which one that is.
+fn corrects(newest: &Entry, old: &str) -> Result<()> {
+    let is = newest.reference();
+    Err(StoreError::Refused(match newest.state.as_str() {
+        "unknown" => {
+            "nobody can tell any more whether a newer version of it was erased; hand this in as a \
+             finding of its own, without `replaces`"
+                .into()
+        }
+        _ if is == old => return Ok(()),
+        "erased" => format!(
+            "{is} came after {old} and was erased, so do not say again what it said; to correct it \
+             with something else, name {is} in `replaces`"
+        ),
+        _ => format!(
+            "the newest version is {is}, not {old}; open it, bring both together, and name {is} in \
+             `replaces`"
+        ),
+    }))
 }
 
 /// The newest version of each, whoever may see it.
@@ -451,7 +484,7 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
     }
     let cut = |text: &str, most: usize| text[..text.floor_char_boundary(most)].trim().to_owned();
     let entries = load(tx, task)?;
-    let before = (entries.iter().rev()).find(|e| e.kind == "report");
+    let before = (entries.iter().rev()).find(|e| e.kind == "report" && e.state != "unknown");
     let before = before.map(Entry::reference);
     if entries.len() >= VERSIONS {
         return Ok(());
@@ -468,15 +501,31 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
     Ok(())
 }
 
-/// Something of the turn was erased, and what it handed in may quote that.
-pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<()> {
+/// Something of the turn, or of all turns, was erased, and what was handed in may quote that.
+pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> Result<()> {
     let tasks: Vec<String> = tx
-        .prepare("SELECT id FROM work_items WHERE bound_agent_id=? AND instr(artifacts_json,?)>0")?
-        .query_map([agent, turn], |r| r.get(0))?
+        .prepare(
+            "SELECT id FROM work_items WHERE bound_agent_id=? AND instr(artifacts_json,coalesce(?,''))>0",
+        )?
+        .query_map((agent, turn), |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for task in tasks {
         let mut entries = load(tx, &task)?;
-        entries.retain(|e| e.turn != turn);
+        for entry in (entries.iter_mut()).filter(|e| turn.is_none_or(|turn| e.turn == turn)) {
+            *entry = Entry {
+                artifact_id: std::mem::take(&mut entry.artifact_id),
+                version: entry.version,
+                kind: std::mem::take(&mut entry.kind),
+                title: String::new(),
+                summary: String::new(),
+                digest: String::new(),
+                state: "erased".into(),
+                visibility: "restricted".into(),
+                turn: String::new(),
+                based_on: Vec::new(),
+                disputes: Vec::new(),
+            };
+        }
         save(tx, &task, &entries)?;
     }
     Ok(())
@@ -516,7 +565,13 @@ fn judge(tx: &Transaction<'_>, caller: &StoreCaller, result: &str, holds: bool) 
     if holds && !current_any(&entries).any(|e| e.reference() == result) {
         return Err(StoreError::CannotRun("there is a newer version of it"));
     }
-    for entry in entries.iter_mut().filter(|e| e.artifact_id == id) {
+    if !(entries.iter()).any(|e| e.reference() == result && (e.stands() || e.state == "rejected")) {
+        return Err(StoreError::CannotRun(
+            "that version was erased, or a newer one of it may have been",
+        ));
+    }
+    let kept = |e: &&mut Entry| !matches!(e.state.as_str(), "erased" | "unknown");
+    for entry in (entries.iter_mut().filter(|e| e.artifact_id == id)).filter(kept) {
         if !holds {
             entry.state = "rejected".into();
         } else if entry.reference() == result {
@@ -553,6 +608,36 @@ fn all(db: &Connection, project: &str) -> Result<Vec<OwnedResult>> {
     }
     all.sort_by(|a, b| b.result.cmp(&a.result));
     Ok(all)
+}
+
+/// Exactly this version. What a Task handed in itself it can always read, to correct it.
+fn one(
+    db: &Connection,
+    turn: PhysicalSessionId,
+    project: Option<ProjectId>,
+    result: &str,
+) -> Result<SharedResult> {
+    let shared = readable(db, turn, project)
+        .and_then(|project| Board::load(db, &project.to_string()))
+        .and_then(|board| {
+            board
+                .find(result)
+                .map(|found| board.show(found))
+                .ok_or(NONE)
+        });
+    let Err(refused) = shared else {
+        return shared;
+    };
+    let Some((task, _)) = worker(db, &turn.to_string())? else {
+        return Err(refused);
+    };
+    let own = load(db, &task)?;
+    let own = (own.into_iter()).find(|e| e.reference() == result && e.state != "erased");
+    match own {
+        // It names no other result, because those may not be read here.
+        Some(own) => Ok(Board::default().show(&(task, own))),
+        None => Err(refused),
+    }
 }
 
 fn sharing(db: &Connection, project: &str) -> Result<Sharing> {
@@ -637,13 +722,8 @@ impl ResultStore for StorePool {
         project: Option<ProjectId>,
         result: String,
     ) -> StoreResult<SharedResult> {
-        self.reading(move |db| {
-            let project = readable(db, turn, project)?.to_string();
-            let board = Board::load(db, &project)?;
-            let found = board.find(&result).ok_or(NONE)?;
-            Ok(board.show(found))
-        })
-        .await
+        self.reading(move |db| one(db, turn, project, &result))
+            .await
     }
 
     async fn results(&self, project: ProjectId) -> StoreResult<Vec<OwnedResult>> {
