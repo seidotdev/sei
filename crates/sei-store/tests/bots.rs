@@ -3018,16 +3018,18 @@ fn no_channel_can_be_given_to_sei_itself() {
     let s = space();
     let all = block_on(s.pool.bots(None)).unwrap();
     let id = |role| all.iter().find(|bot| bot.role == role).unwrap().id;
-    let connect = |bot_id| {
+    let connect_in = |project_id, bot_id| {
         block_on(s.pool.connect_channel(&ChannelDraft {
             kind: "telegram".into(),
             credential: "chat".into(),
-            project_id: s.a,
+            project_id,
             bot_id,
             allow: Vec::new(),
         }))
     };
-    let sei = Some(id(BotRole::SpaceCoordinator));
+    let connect = |bot_id| connect_in(s.a, bot_id);
+    let sei_id = id(BotRole::SpaceCoordinator);
+    let sei = Some(sei_id);
     assert!(why(connect(sei)).contains("@sei"));
     assert!(block_on(s.pool.channels()).unwrap().is_empty());
 
@@ -3036,6 +3038,57 @@ fn no_channel_can_be_given_to_sei_itself() {
     assert!(bot.is_some() && bot != sei);
     assert!(why(connect(sei)).contains("@sei"));
     assert_eq!(block_on(s.pool.channels()).unwrap()[0].bot_id, bot);
+
+    // One that was given to it before stops, and says why. Nothing of it is lost.
+    let now = || block_on(s.pool.channels()).unwrap().remove(0);
+    let id: ConnectorId = now().channel_id.parse().unwrap();
+    let take = |n, text| block_on(s.pool.intake(id, &message(n, "42", text))).unwrap();
+    let old = take("1", "first").unwrap();
+    let thread = block_on(s.pool.threads()).unwrap().remove(0).thread_id;
+    let thread = thread.parse().unwrap();
+    block_on(s.pool.reply("before", thread, "approved")).unwrap();
+    let db = rusqlite::Connection::open(s._dir.path().join("space/sei.db")).unwrap();
+    for sql in [
+        "UPDATE connectors SET owner_bot_id=?",
+        "UPDATE work_items SET owner_agent_id=? WHERE event_match_key IS NOT NULL",
+    ] {
+        db.execute(sql, [sei_id.to_string()]).unwrap();
+    }
+    let stopped = now();
+    assert!(!stopped.on && stopped.status == "error" && stopped.waiting == 1);
+    assert!(stopped.error.unwrap().contains("add it again"));
+    assert_eq!(take("2", "second"), None);
+    assert_eq!(now().cursor.as_deref(), Some("1"), "it is asked for again");
+    assert_eq!(s.part(id), NextPart::None, "what was approved waits");
+    assert!(why(block_on(s.pool.reply("k", thread, "yes"))).contains("stopped"));
+
+    // Another Bot starts afresh: what @sei was given stays as it was.
+    assert!(connect(None).unwrap().on);
+    assert_eq!(s.sends(id).1, "approved");
+    let new = take("2", "second").unwrap();
+    assert_eq!(take("3", "third"), Some(new), "the same Bot goes on");
+    // So does the next Bot of the same project, and the same Bot in another project.
+    let desk = s.create(&draft("desk", &[s.a, s.b])).unwrap().id;
+    connect(Some(desk)).unwrap();
+    let desks = take("4", "fourth").unwrap();
+    connect_in(s.b, Some(desk)).unwrap();
+    let moved = take("5", "fifth").unwrap();
+    let is = |task: WorkItemId, bot: AgentId, project: ProjectId, said: &[&str]| {
+        let sql = "SELECT owner_agent_id,project_id,objective_md FROM work_items WHERE id=?";
+        let (owner, of, text): (String, String, String) = db
+            .query_row(sql, [task.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((owner, of), (bot.to_string(), project.to_string()));
+        for word in ["first", "second", "third", "fourth", "fifth"] {
+            assert_eq!(text.contains(word), said.contains(&word), "{word}: {text}");
+        }
+    };
+    is(old, sei_id, s.a, &["first"]);
+    is(new, bot.unwrap(), s.a, &["second", "third"]);
+    is(desks, desk, s.a, &["fourth"]);
+    is(moved, desk, s.b, &["fifth"]);
 }
 
 #[test]

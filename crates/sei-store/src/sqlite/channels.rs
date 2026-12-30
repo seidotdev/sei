@@ -83,12 +83,18 @@ pub(super) fn short(text: &str, most: usize) -> &str {
 
 const VIEW: &str = "c.id,c.kind,c.auth_ref,c.owner_bot_id,c.status,c.last_event_at,c.filter_config_json,
   (SELECT count(*) FROM work_items w JOIN channel_bindings b ON b.id=w.event_match_key WHERE b.connector_id=c.id
-    AND w.plan_status='draft' AND w.lifecycle='open')";
+    AND w.plan_status='draft' AND w.lifecycle='open'),
+  EXISTS(SELECT 1 FROM agents a WHERE a.id=c.owner_bot_id AND a.bot_role='space_coordinator')";
+
+/// A channel could be given to it once. That takes in nothing more until a person names another Bot.
+const NOT_SEI: &str = "@sei takes in no channel; add it again, with another Bot of that project or none for its coordinator";
 
 fn view(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelView> {
     let config: String = r.get(6)?;
     let config: Value = serde_json::from_str(&config).unwrap_or_default();
     let id = |text: Option<String>| text.and_then(|id| id.parse().ok());
+    let off = config["off"] == true;
+    let stopped = !off && r.get(8)?;
     Ok(ChannelView {
         channel_id: r.get(0)?,
         kind: r.get(1)?,
@@ -96,9 +102,15 @@ fn view(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelView> {
         bot_id: id(r.get(3)?),
         project_id: config["project"].as_str().and_then(|id| id.parse().ok()),
         allow: serde_json::from_value(config["allow"].clone()).unwrap_or_default(),
-        on: config["off"] != true,
-        status: r.get(4)?,
-        error: config["error"].as_str().map(str::to_owned),
+        on: !off && !stopped,
+        status: match stopped {
+            true => "error".into(),
+            false => r.get(4)?,
+        },
+        error: match stopped {
+            true => Some(NOT_SEI.into()),
+            false => config["error"].as_str().map(str::to_owned),
+        },
         cursor: config["cursor"].as_str().map(str::to_owned),
         waiting: r.get(7)?,
         dropped: config["dropped"].as_u64().unwrap_or_default(),
@@ -145,9 +157,7 @@ fn connect(tx: &Transaction<'_>, new: &ChannelDraft) -> Result<ChannelView> {
     // It may work everywhere, so its scope would let it through.
     let everywhere = "SELECT 1 FROM agents WHERE id=? AND bot_role='space_coordinator'";
     if tx.prepare_cached(everywhere)?.exists([&bot])? {
-        return Err(StoreError::CannotRun(
-            "@sei takes in no channel; name another Bot of that project, or none for its coordinator",
-        ));
+        return Err(StoreError::CannotRun(NOT_SEI));
     }
     let bot = match bot {
         Some(bot) if bots::allows(tx, &bot, &project)? => Some(bot),
@@ -418,12 +428,13 @@ fn intake(tx: &Transaction<'_>, id: ConnectorId, new: &Incoming) -> Result<Optio
         short(&new.sender, 200),
         new.at,
     );
-    // One who may not be trusted never adds to what a trusted one wrote.
+    // One who may not be trusted never adds to what a trusted one wrote, and nobody to what
+    // another Bot was given before the channel changed hands.
     let waiting: Option<(String, String)> = tx
         .query_row(
             "SELECT id,objective_md FROM work_items WHERE event_match_key=? AND origin_role=? AND plan_status='draft'
-             AND lifecycle='open' AND cancel_at IS NULL ORDER BY rowid DESC LIMIT 1",
-            (&thread, role),
+             AND lifecycle='open' AND cancel_at IS NULL AND owner_agent_id=? AND project_id=? ORDER BY rowid DESC LIMIT 1",
+            (&thread, role, bot.to_string(), project.to_string()),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -471,13 +482,12 @@ type Thread = (String, String, bool);
 
 /// The connector of a thread, its kind, and whether something can be sent there.
 fn thread(db: &Connection, id: &str) -> Result<Thread> {
-    db.query_row(
-        "SELECT c.id,c.kind,coalesce(c.filter_config_json->>'$.off',0)=0 FROM channel_bindings b JOIN connectors c ON c.id=b.connector_id WHERE b.id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()?
-    .ok_or(StoreError::CannotRun("there is no such thread"))
+    let sql = format!(
+        "SELECT {VIEW} FROM channel_bindings b JOIN connectors c ON c.id=b.connector_id WHERE b.id=?"
+    );
+    let channel = (db.query_row(&sql, [id], view).optional()?)
+        .ok_or(StoreError::CannotRun("there is no such thread"))?;
+    Ok((channel.channel_id, channel.kind, channel.on))
 }
 
 /// `grant` is the approved gate, or who wrote it: a device, or a `person` at the host.
@@ -486,7 +496,7 @@ fn queue(tx: &Transaction<'_>, to: &str, text: &str, grant: &str) -> Result<Stri
     if !on || kind == "webhook" {
         return Err(StoreError::CannotRun(match on {
             true => "a webhook takes no answer",
-            false => "the channel was removed",
+            false => "the channel was removed or stopped; see `sei channel list`",
         }));
     }
     if text.trim().is_empty() || text.len() > ANSWER {
@@ -551,7 +561,7 @@ fn draft(tx: &Transaction<'_>, turn: PhysicalSessionId, text: &str) -> Result<Ga
     if !on || text.trim().is_empty() || text.len() > ANSWER {
         return Err(StoreError::CannotRun(match on {
             true => "an answer has 1 byte to 64 KB of text",
-            false => "the channel was removed",
+            false => "the channel was removed or stopped; see `sei channel list`",
         }));
     }
     let payload = json!({ "text": text });

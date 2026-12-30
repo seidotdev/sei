@@ -127,7 +127,7 @@ pub async fn run(home: &Path, action: Channel) -> Result<(), (u8, String)> {
                 return Ok(());
             }
             for channel in all(&found["channels"]) {
-                let state = match channel["on"] == true {
+                let state = match channel["on"] == true || channel["status"] == "error" {
                     true => text(channel, "status"),
                     false => "removed".into(),
                 };
