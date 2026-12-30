@@ -245,7 +245,11 @@ mod system {
                     || (entry.sid()).is_some_and(|who| *who == *us || *who == *system)
             })
         });
-        Ok(allows_nobody_else && about.owner() == Some(&us))
+        // They own what an elevated process makes, also what SQLite makes there by itself. That lets in
+        // nobody more: only an elevated process counts as one of them, and none is kept out anyway.
+        let administrators: LocalBox<Sid> = "S-1-5-32-544".parse()?;
+        let is_owned = (about.owner()).is_some_and(|who| *who == *us || *who == *administrators);
+        Ok(allows_nobody_else && is_owned)
     }
 
     /// Also a socket, which cannot be opened to read it.

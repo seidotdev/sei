@@ -357,7 +357,7 @@ fn a_script_in_place_of_codex_is_not_even_asked_for_its_version() {
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && said.contains("not a script"),
-            "{said}"
+            "told: {told}, {out:?}"
         );
         assert!(!ran.exists());
         space.run(&["daemon", "stop"]);
@@ -369,7 +369,9 @@ fn a_stop_and_an_emergency_stop_end_all_of_it() {
     let space = Space::new();
     let (session, all) = space.busy();
     space.done(&["stop", &session]);
-    assert!(all[..2].iter().all(|pid| !is_there(*pid)));
+    wait_for("the end of it", || {
+        all[..2].iter().all(|pid| !is_there(*pid))
+    });
 
     let (_, all) = space.busy();
     space.done(&["estop"]);

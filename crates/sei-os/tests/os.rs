@@ -74,6 +74,9 @@ fn a_home_and_all_in_it_are_for_one_user() {
     assert!(!is_private_folder(&key).unwrap());
     new.write_all(b"secret").unwrap();
     assert!(is_private_file(&new).unwrap());
+    // So is what SQLite makes there, which knows nothing of owners.
+    #[cfg(windows)]
+    assert!(is_private_file(&File::create(inner.join("log")).unwrap()).unwrap());
     let listener = blocking::UnixListener::bind(at.join("s")).unwrap();
     // While somebody listens in it, Windows lets nobody put another folder in its place.
     let moved = fs::rename(&at, dir.path().join("moved"));
@@ -95,6 +98,27 @@ fn a_home_and_all_in_it_are_for_one_user() {
     // It is not taken over in silence.
     home(&at).unwrap();
     assert!(!is_private(&at).unwrap());
+}
+
+/// Two processes of one Space may start at the same time.
+#[test]
+fn a_file_is_private_to_whoever_sees_it_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("space");
+    home(&at).unwrap();
+    for n in 0..300 {
+        let file = at.join(n.to_string());
+        std::thread::scope(|both| {
+            both.spawn(|| create(&file).unwrap());
+            let seen = loop {
+                match File::open(&file) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    seen => break seen.unwrap(),
+                }
+            };
+            assert!(is_private_file(&seen).unwrap(), "{n}");
+        });
+    }
 }
 
 /// Such as a copy that somebody keeps on another disk.
