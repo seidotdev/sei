@@ -1,6 +1,7 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, budget, duties, effects, evidence, feed, inputs, patrols,
+    Result, StoreError, StorePool, budget, duties, effects, evidence, feed, handed, inputs,
+    patrols,
     project::NOW,
     queue, race, results, review,
     runs::{self, against},
@@ -725,15 +726,31 @@ pub(super) fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
         &format!("UPDATE work_items SET cancel_at=coalesce(cancel_at,{NOW}) WHERE id=?"),
         [id],
     )?;
+    handed::cancelled(tx, id)?;
     cancel_some(tx, id)?;
     duties::given_up(tx, id)
+}
+
+/// Go on with every cancelled Task that a turn, or this daemon, was in the way of.
+pub(super) fn finish_cancelled(tx: &Transaction<'_>) -> Result<()> {
+    let rows: Vec<String> = tx
+        .prepare_cached(&format!(
+            "SELECT w.id FROM work_items w WHERE w.cancel_at IS NOT NULL AND {UNDONE}"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in rows {
+        cancel_some(tx, &id)?;
+    }
+    Ok(())
 }
 
 /// Close the innermost Tasks of what is being cancelled. One whose turn has not ended stays open.
 fn cancel_some(tx: &Transaction<'_>, root: &str) -> Result<CancelProgress> {
     const TREE: &str = "WITH RECURSIVE tree(id) AS (
         SELECT id FROM work_items WHERE id=? AND cancel_at IS NOT NULL
-        UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id)";
+        UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id
+        UNION SELECT d.work_item_id FROM delegations d JOIN tree ON d.by_work=tree.id)";
     let open = "SELECT r.agent_id FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL";
     let running =
         "SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id AND s.phase='running' AND s.ended_at IS NULL
@@ -786,6 +803,7 @@ pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
     )?;
     duties::closed(tx, id)?;
     super::followup::closed(tx, id)?;
+    handed::closed(tx, id)?;
     if how.starts_with("lifecycle='completed'") {
         patrols::fared(tx, id, patrols::Fate::Good)?;
         super::told::done(tx, id)?;
@@ -849,6 +867,7 @@ pub(super) fn change(
                     refuse(against(tx, &id, &[(&grows, why)])?)?;
                 }
                 approve(tx, &id)?;
+                handed::approved(tx, &id)?;
                 inputs::approved(tx, &id)?;
                 patrols::fared(tx, &id, patrols::Fate::Approved)?;
             }
@@ -919,6 +938,7 @@ pub(super) fn change(
                         "DELETE FROM work_item_edges WHERE task_id=? AND depends_on_id=?",
                         (&id, on.to_string()),
                     )?;
+                    handed::dropped(tx, &id, &on.to_string())?;
                 }
                 for on in depends_on {
                     depend(tx, &id, &on.to_string())?;

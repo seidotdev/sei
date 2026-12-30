@@ -390,9 +390,10 @@ def told(result):
     send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1", "item": call}})
     if asks:
         return ask_host()
-    if a_bot:
+    says = "It says: " + result["contentItems"][0]["text"] if name == "sei_code" else "Noted." if a_bot else None
+    if says:
         send({"method": "item/completed", "params": {"threadId": thread, "turnId": "u1",
-              "item": {"type": "agentMessage", "id": "m1", "text": "Noted."}}})
+              "item": {"type": "agentMessage", "id": "m1", "text": says}}})
     finish("completed")
 
 def leave():
@@ -556,6 +557,8 @@ for line in sys.stdin:
             mode = "edit"
         if prompt.startswith("The usage limit"):
             mode = state("later") or "edit"
+        if prompt.startswith("You ended your turn to wait"):
+            mode = "edit"
         if prompt.startswith("The user has approved"):
             mode = "ask"
         wanted = prompt.partition("fake:ask ")[2] or state("ask") or "touch ran.txt"

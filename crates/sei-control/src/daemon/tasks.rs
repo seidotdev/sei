@@ -706,6 +706,15 @@ async fn accept(
 
 /// The commit that the next run of a Task begins at which only looks into something.
 async fn begins(shared: &Shared, project: ProjectId, id: WorkItemId) -> Result<String, SeiError> {
+    use sei_types::store::StartsFrom;
+    let given = match shared.store.starts_from(id).await? {
+        Some(StartsFrom::Commit(commit)) => Some(commit),
+        Some(StartsFrom::Work(by, of)) => Some(deliveries::as_left(shared, by, *of).await?),
+        None => None,
+    };
+    if let Some(commit) = given {
+        return shared.store.begins_at(id, &commit).await;
+    }
     let root = std::path::PathBuf::from(shared.store.project(project).await?.root_path);
     let head = race::disk(move || {
         sei_worker::delivery::commit_at(&root, "HEAD")?

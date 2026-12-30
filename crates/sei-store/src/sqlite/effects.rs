@@ -131,6 +131,14 @@ fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    if let Some((task, run)) = &run
+        && super::handed::unsettled(tx, (task, run), &wish.action, &wish.destination)?
+    {
+        return Ok(Permit::No(
+            "it is not known yet what the same action did in an earlier run of this, or in work that \
+             belongs together with it; a person has to look at that first",
+        ));
+    }
     let go = |grant_ref: String| -> Result<Permit> {
         let task = run.as_ref().map(|(task, _)| task.parse()).transpose();
         Ok(Permit::Go(Box::new(EffectIntent {

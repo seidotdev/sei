@@ -1,8 +1,8 @@
 //! Bots: who they are, where they may work, and the Tasks they suggest. A Bot starts nothing by
 //! itself unless rules that the model has no say in allow exactly that.
 use super::{
-    Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handoff,
-    inputs, memory, origins, patrols,
+    Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handed,
+    handoff, inputs, memory, origins, patrols,
     project::{NOW, new_id, root_segment},
     race, session, upkeep, ways,
 };
@@ -132,6 +132,7 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
                     choice: choice(db, &id)?,
                     dispatch: grants(db, &id, START)?,
                     plugin_retry: grants(db, &id, RETRY)?,
+                    delegation: grants(db, &id, handed::SCOPE)?,
                     restart: upkeep::permission(db, &id)?,
                     proposals: proposals(db, &id)?,
                     reads: reads(db, &id)?,
@@ -156,13 +157,13 @@ pub(super) fn view(db: &Connection, id: &str) -> Result<BotView> {
 /// The latest say about each project, also when it holds no longer.
 fn grants(db: &Connection, bot: &str, what: &str) -> Result<Vec<DispatchGrant>> {
     let mut query = db.prepare_cached(&format!(
-        "SELECT id,project_id,model,policy_json->>'$.max_open',expires_at,
+        "SELECT id,project_id,model,policy_json,expires_at,
            coalesce(revoked_reason,CASE WHEN expires_at<={NOW} THEN 'expired' WHEN suspended_at IS NOT NULL THEN 'suspended' END)
          FROM standing_grants g WHERE bot_id=? AND grant_kind='auto_dispatch' AND scope=? AND rowid=(SELECT max(rowid)
            FROM standing_grants o WHERE o.bot_id=g.bot_id AND o.project_id=g.project_id AND o.grant_kind='auto_dispatch' AND o.scope=g.scope)
          ORDER BY project_id"
     ))?;
-    type Row = (String, String, String, Option<u32>, String, Option<String>);
+    type Row = (String, String, String, String, String, Option<String>);
     let rows: Vec<Row> = query
         .query_map([bot, what], |r| {
             Ok((
@@ -176,18 +177,19 @@ fn grants(db: &Connection, bot: &str, what: &str) -> Result<Vec<DispatchGrant>> 
         })?
         .collect::<rusqlite::Result<_>>()?;
     rows.into_iter()
-        .map(
-            |(id, project, model, max_open, expires_at, revoked_reason)| {
-                Ok(DispatchGrant {
-                    id,
-                    project_id: project.parse().map_err(|_| StoreError::Reconcile)?,
-                    model,
-                    max_open,
-                    expires_at,
-                    revoked_reason,
-                })
-            },
-        )
+        .map(|(id, project, model, policy, expires_at, revoked_reason)| {
+            let policy: Value = serde_json::from_str(&policy)?;
+            Ok(DispatchGrant {
+                id,
+                project_id: project.parse().map_err(|_| StoreError::Reconcile)?,
+                model,
+                max_open: serde_json::from_value(policy["max_open"].clone())?,
+                tries: policy["tries"].as_bool(),
+                budget: serde_json::from_value(policy["budget"].clone())?,
+                expires_at,
+                revoked_reason,
+            })
+        })
         .collect()
 }
 
@@ -492,8 +494,30 @@ pub(super) fn change(
         BotChange::AllowPluginRetry { project_id, days } => {
             grant(tx, device, &before, project_id, *days, (RETRY, json!({})))?;
         }
+        BotChange::AllowDelegation {
+            project_id,
+            max_open,
+            tries,
+            budget,
+            days,
+        } => {
+            if *max_open == 0 || budget.max_usd_per_task_estimated.is_none() {
+                return Err(StoreError::CannotRun(
+                    "say how many may be open at once, and what each may use",
+                ));
+            }
+            let policy = json!({ "max_open": max_open, "tries": tries, "budget": budget });
+            grant(
+                tx,
+                device,
+                &before,
+                project_id,
+                *days,
+                (handed::SCOPE, policy),
+            )?;
+        }
         BotChange::ProposeFirst { project_id } => {
-            for what in [START, RETRY] {
+            for what in [START, RETRY, handed::SCOPE] {
                 revoke(tx, &id, &project_id.to_string(), what, "withdrawn")?;
             }
         }
@@ -748,18 +772,31 @@ fn propose(
 
 /// The user let the Bot start Tasks in this project without asking, on the model that it has now.
 fn granted(tx: &Transaction<'_>, bot: &str, project: &str, and: &str) -> Result<bool> {
+    Ok(granted_by(tx, bot, project, START, and)?.is_some())
+}
+
+/// The permission of this kind that holds now, if one does, and what it says.
+pub(super) fn granted_by(
+    tx: &Transaction<'_>,
+    bot: &str,
+    project: &str,
+    what: &str,
+    and: &str,
+) -> Result<Option<(String, String)>> {
     let Some(choice) = choice(tx, bot)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(tx.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM standing_grants g WHERE g.bot_id=?1 AND g.project_id=?2
-               AND g.grant_kind='auto_dispatch' AND g.scope='leaf_task' AND g.model=?3
-               AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW} AND {and})"
-        ),
-        (bot, project, runs_on(&choice)),
-        |r| r.get(0),
-    )?)
+    Ok(tx
+        .query_row(
+            &format!(
+                "SELECT g.id,g.policy_json FROM standing_grants g WHERE g.bot_id=?1 AND g.project_id=?2
+                   AND g.grant_kind='auto_dispatch' AND g.scope=?4 AND g.model=?3
+                   AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW} AND {and} LIMIT 1"
+            ),
+            (bot, project, runs_on(&choice), what),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
 pub(super) fn may_dispatch(tx: &Transaction<'_>, bot: &str, project: &str) -> Result<bool> {

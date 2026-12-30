@@ -12786,3 +12786,493 @@ mod going_on {
         assert_eq!(view_of(&s, tasks[9]).session_id, None);
     }
 }
+
+/// Work that one who works on a Task has others do.
+mod handed {
+    use super::*;
+    use sei_types::{
+        policy::Budget,
+        store::{Delegated, Delegation, RunState, StartsFrom},
+    };
+
+    fn look(title: &str) -> Delegation {
+        Delegation {
+            title: title.into(),
+            objective: format!("Find out about {title}."),
+            done_when: None,
+            tries: false,
+            hours: 1,
+        }
+    }
+
+    fn waits_for(on: &[WorkItemId], not: &[WorkItemId]) -> WorkItemChange {
+        WorkItemChange::Update {
+            uses: vec![],
+            not_uses: vec![],
+            share_results: None,
+            depends_on: on.to_vec(),
+            not_depends_on: not.to_vec(),
+            goal_id: None,
+            max_open: None,
+            max_drafts: None,
+            budget: None,
+        }
+    }
+
+    fn at_most(usd: f64) -> Budget {
+        Budget {
+            max_usd_per_task_estimated: Some(usd.try_into().unwrap()),
+            ..Budget::default()
+        }
+    }
+
+    impl Space {
+        fn asks_for(&self, turn: &DelegatedSession, title: &str) -> Answer<Delegated> {
+            block_on(
+                self.pool
+                    .delegate(turn.physical_session_id, title, &look(title)),
+            )
+        }
+
+        /// The turn ends as `outcome`, and what its files were then is kept.
+        fn stops(&self, turn: &DelegatedSession, key: &str, outcome: Outcome) -> RunState {
+            block_on(self.pool.claim_step(turn, "d")).unwrap();
+            self.db()
+                .execute(
+                    "INSERT INTO checkpoints(id,workspace_id,agent_id,turn_id,ordinal,kind,refs_json,status,captured_at)
+                     SELECT ?1,workspace_id,id,?2,(SELECT count(*) FROM checkpoints),'turn_end','[]','ready','2020-01-01T00:00:00.000Z' FROM agents WHERE id=?3",
+                    [&format!("cpk_{}", ulid::Ulid::generate()), key, &turn.session_id.to_string()],
+                )
+                .unwrap();
+            let end = TurnSettlement {
+                outcome,
+                reason: "test".into(),
+                native_thread_id: Some("t1".into()),
+                turn_id: Some(key.into()),
+                model: None,
+                verification: None,
+                usage: None,
+                cause: None,
+            };
+            block_on(self.pool.finish_step(turn, end, None))
+                .unwrap()
+                .unwrap()
+        }
+
+        /// The Tasks that would be started now, in this order.
+        fn starts(&self) -> Vec<WorkItemId> {
+            let due = block_on(self.pool.due_schedules(ANY)).unwrap();
+            due.into_iter().map(|due| due.task_id).collect()
+        }
+
+        /// It goes on, and this is what it is told.
+        fn goes_on(&self, session: AgentId) -> (DelegatedSession, String) {
+            assert_eq!(self.due(), 1);
+            block_on(self.pool.open_step(session)).unwrap()
+        }
+
+        fn lets_others(&self, bot: AgentId, max_open: u32, usd: f64) {
+            let to = BotChange::AllowDelegation {
+                project_id: self.a,
+                max_open,
+                tries: false,
+                budget: at_most(usd),
+                days: 1,
+            };
+            self.change(&format!("others {max_open} {usd}"), bot, to)
+                .unwrap();
+        }
+
+        /// A Task of this Bot's, under way.
+        fn led(&self, bot: AgentId, key: &str) -> (WorkItemId, RunStarted) {
+            let id = self.add(&task(self, key));
+            let seen = block_on(self.pool.led_by(id, bot)).unwrap().seen;
+            let lead = WorkItemChange::Lead { to: bot, seen };
+            self.set(&format!("lead {key}"), id, lead).unwrap();
+            (id, self.run_in(id, key, self.sandbox()).unwrap())
+        }
+
+        fn uses(&self, session: AgentId, task: WorkItemId, microusd: i64) {
+            self.db()
+                .execute(
+                    "INSERT INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,usage_status,cost_microusd,occurred_at)
+                     VALUES(?1,?2,?3,'codex','m','reported',?4,'2026-01-01T00:00:00.000Z')",
+                    (
+                        format!("use_{}", ulid::Ulid::generate()),
+                        session.to_string(),
+                        task.to_string(),
+                        microusd,
+                    ),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn each_waits_for_the_next_without_a_turn_and_goes_on_with_what_it_found() {
+        let s = space();
+        let (a, first) = s.at_work(&task(&s, "a"));
+        let one = first.session.session_id;
+        let b = s.asks_for(&first.session, "b").unwrap();
+        // Said twice in one turn, it is one thing. A person decides, and its card says who waits.
+        assert_eq!(s.asks_for(&first.session, "b").unwrap(), b);
+        assert!(!b.approved);
+        let b = b.work_item_id;
+        let card = s.card(b);
+        assert_eq!((card.kind.as_str(), card.needs_you), ("proposal", true));
+        assert_eq!(card.details["delegated"]["work_item_id"], a.to_string());
+        s.approve(b).unwrap();
+        // Not before that turn has ended, or there is nothing yet to look at.
+        assert!(s.starts().is_empty());
+        assert!(why(s.run_in(b, "early", s.sandbox())).contains("still at work"));
+
+        let state = s.stops(&first.session, "a1", Outcome::Succeeded);
+        assert_eq!(state.outcome, None);
+        assert_eq!(s.due(), 0, "it waits");
+        // Who is waited for goes before what came earlier.
+        let other = s.add(&task(&s, "other"));
+        block_on(
+            s.pool
+                .has_room(other, Most { per_bot: 0, ..ANY }, &json!({})),
+        )
+        .unwrap();
+        assert_eq!(s.starts()[0], b);
+        let from = block_on(s.pool.starts_from(b)).unwrap();
+        assert!(matches!(from, Some(StartsFrom::Work(by, _)) if by == a));
+
+        let second = s.run_in(b, "b", s.sandbox()).unwrap();
+        let two = second.session.session_id;
+        let c = s.asks_for(&second.session, "c").unwrap().work_item_id;
+        s.approve(c).unwrap();
+        s.stops(&second.session, "b1", Outcome::Succeeded);
+        let third = s.run_in(c, "c", s.sandbox()).unwrap();
+        // All three are Tasks of their own. Nobody is a part of another.
+        assert!(
+            [a, b, c]
+                .iter()
+                .all(|id| view_of(&s, *id).parent_id.is_none())
+        );
+        assert!(why(s.set("ring", c, waits_for(&[a], &[]))).contains("wait"));
+        s.says(&third.session, "The lock is held for too long.");
+        s.stops(&third.session, "c1", Outcome::Succeeded);
+        assert_eq!(s.is(c), "completed");
+
+        let (turn, told) = s.goes_on(two);
+        assert!(
+            told.contains("held for too long") && told.contains("is done"),
+            "{told}"
+        );
+        s.says(&turn, "Release it earlier.");
+        s.stops(&turn, "b2", Outcome::Succeeded);
+        let (turn, told) = s.goes_on(one);
+        assert!(told.contains("Release it earlier"), "{told}");
+        assert!(!told.contains("held for too long"), "{told}");
+        // The project shares nothing. Who asked for it may read it all the same, and nobody else.
+        assert!(s.open(&turn, &s.report(b)).is_ok());
+        assert!(s.open(&turn, &s.report(c)).is_err());
+        let state = s.stops(&turn, "a2", Outcome::Succeeded);
+        assert_eq!(state.outcome.as_deref(), Some("completed"));
+        assert_eq!(view_of(&s, a).runs.len(), 1);
+        assert_eq!(s.cards().len(), 1, "only the review of a");
+    }
+
+    #[test]
+    fn whoever_waits_goes_on_without_a_result_too_and_is_told_why() {
+        let s = space();
+        let (a, run) = s.at_work(&task(&s, "a"));
+        let session = run.session.session_id;
+        let asks =
+            |turn: &DelegatedSession, title: &str| s.asks_for(turn, title).unwrap().work_item_id;
+        let all = ["fails", "refused", "late", "dropped", "slow"].map(|t| asks(&run.session, t));
+        let [fails, refused, late, dropped, slow] = all;
+        assert!(why(s.asks_for(&run.session, "one more")).contains("5 others"));
+        // It would wait for something that no place is left for.
+        let goal = s.goal("full");
+        let full = WorkItemChange::Update {
+            uses: vec![],
+            not_uses: vec![],
+            share_results: None,
+            depends_on: vec![],
+            not_depends_on: vec![],
+            goal_id: None,
+            max_open: Some(1),
+            max_drafts: None,
+            budget: None,
+        };
+        s.set("one place", goal, full).unwrap();
+        let (_, last) = s.at_work(&WorkItemDraft {
+            goal_id: Some(goal),
+            ..task(&s, "last place")
+        });
+        let no_place = why(s.asks_for(&last.session, "no place"));
+        assert!(no_place.contains("--max-open"), "{no_place}");
+        for id in [fails, dropped, slow] {
+            s.approve(id).unwrap();
+        }
+        s.stops(&run.session, "a1", Outcome::Succeeded);
+        let failing = s.run_in(fails, "f", s.sandbox()).unwrap();
+        s.stops(&failing.session, "f1", Outcome::Failed);
+        s.set("refuse", refused, WorkItemChange::Cancel).unwrap();
+        s.set("without", a, waits_for(&[], &[dropped])).unwrap();
+        let running = s.run_in(slow, "s", s.sandbox()).unwrap();
+        assert_eq!(s.due(), 0);
+        for id in [late, slow] {
+            force(
+                &s,
+                "UPDATE delegations SET until_at='2026-01-01T00:00:00.000Z' WHERE work_item_id=?",
+                &id.to_string(),
+            );
+        }
+        // What did not start is not needed any more. What runs goes on.
+        let (turn, told) = s.goes_on(session);
+        for (id, how) in [
+            (fails, "failed"),
+            (refused, "turned it down"),
+            (late, "longer than you gave it"),
+            (dropped, "without it"),
+            (slow, "longer than you gave it"),
+        ] {
+            let line = told.lines().find(|line| line.contains(&id.to_string()));
+            assert!(line.unwrap().contains(how), "{told}");
+        }
+        assert_eq!(view_of(&s, late).plan_status, "rejected");
+        assert_eq!(s.is(slow), "open");
+        // It is told once, and a late answer wakes nobody.
+        s.stops(&running.session, "s1", Outcome::Succeeded);
+        assert_eq!(s.is(slow), "completed");
+        let state = s.stops(&turn, "a2", Outcome::Succeeded);
+        assert_eq!(state.outcome.as_deref(), Some("completed"));
+        assert_eq!(s.due(), 0);
+    }
+
+    #[test]
+    fn a_right_to_have_others_do_it_is_its_own_and_ends_with_the_first() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let old = BotChange::AllowDispatch {
+            project_id: s.a,
+            max_open: 9,
+            days: 1,
+        };
+        s.change("old", bot, old).unwrap();
+        let (a, run) = s.led(bot, "a");
+        assert!(!s.asks_for(&run.session, "before").unwrap().approved);
+        let free = BotChange::AllowDelegation {
+            project_id: s.a,
+            max_open: 1,
+            tries: false,
+            budget: Budget::default(),
+            days: 1,
+        };
+        assert!(why(s.change("no limit", bot, free)).contains("each may use"));
+        s.lets_others(bot, 1, 2.0);
+        // It has to run something, and that was not allowed.
+        let runs = Delegation {
+            tries: true,
+            ..look("runs")
+        };
+        let asked = s
+            .pool
+            .delegate(run.session.physical_session_id, "runs", &runs);
+        assert!(!block_on(asked).unwrap().approved);
+        let b = s.asks_for(&run.session, "b").unwrap();
+        assert!(b.approved);
+        assert!(!s.asks_for(&run.session, "second").unwrap().approved);
+        let b = b.work_item_id;
+        let of = view_of(&s, b);
+        assert_eq!(
+            (of.bot_id, of.delegated.unwrap().work_item_id),
+            (Some(bot), a.to_string())
+        );
+        let limit = of.budget.unwrap().limit_microusd;
+        assert_eq!(limit, Some(2_000_000));
+
+        s.stops(&run.session, "a1", Outcome::Succeeded);
+        let second = s.run_in(b, "b", s.sandbox()).unwrap();
+        s.lets_others(bot, 9, 2.0);
+        assert!(!s.asks_for(&second.session, "c").unwrap().approved);
+        let ask = BotChange::ProposeFirst { project_id: s.a };
+        s.change("ask", bot, ask).unwrap();
+        let held = s.view(bot).delegation.pop().unwrap().revoked_reason;
+        assert_eq!(held.as_deref(), Some("withdrawn"));
+    }
+
+    #[test]
+    fn what_others_use_counts_for_whoever_asked_them() {
+        let s = space();
+        let (_, run) = s.at_work(&WorkItemDraft {
+            budget: Some(at_most(1.0)),
+            ..task(&s, "a")
+        });
+        let b = s.asks_for(&run.session, "b").unwrap().work_item_id;
+        s.approve(b).unwrap();
+        s.stops(&run.session, "a1", Outcome::Succeeded);
+        let second = s.run_in(b, "b", s.sandbox()).unwrap();
+        let c = s.asks_for(&second.session, "c").unwrap().work_item_id;
+        s.approve(c).unwrap();
+        s.uses(second.session.session_id, b, 1_000_000);
+        s.stops(&second.session, "b1", Outcome::Succeeded);
+        // Nobody below may go on either.
+        assert!(why(s.run_in(c, "c", s.sandbox())).contains("Task that asked for this"));
+    }
+
+    #[test]
+    fn calling_it_off_reaches_all_that_was_asked_for_and_nothing_else() {
+        let s = space();
+        let (a, run) = s.at_work(&task(&s, "a"));
+        let asks = |turn: &DelegatedSession, title: &str| {
+            let id = s.asks_for(turn, title).unwrap().work_item_id;
+            s.approve(id).unwrap();
+            id
+        };
+        let [done, runs, waits] = ["done", "runs", "waits"].map(|t| asks(&run.session, t));
+        s.stops(&run.session, "a1", Outcome::Succeeded);
+        let first = s.run_in(done, "d", s.sandbox()).unwrap();
+        s.stops(&first.session, "d1", Outcome::Succeeded);
+        let second = s.run_in(runs, "r", s.sandbox()).unwrap();
+        let below = asks(&second.session, "below");
+        block_on(s.pool.claim_step(&second.session, "d")).unwrap();
+        // It only needs what A does.
+        let apart = s.add(&WorkItemDraft {
+            depends_on: vec![a],
+            ..task(&s, "apart")
+        });
+        s.set("off", a, WorkItemChange::Cancel).unwrap();
+        let left = block_on(s.pool.cancel_task(a)).unwrap();
+        // The turn that runs is named until somebody saw it end.
+        assert_eq!(
+            left.running,
+            [(runs.to_string(), second.session.session_id)]
+        );
+        assert_eq!(
+            [s.is(done), s.is(waits), s.is(below)],
+            ["completed", "archived", "archived"]
+        );
+        assert!(why(s.asks_for(&second.session, "more")).contains("cancelled"));
+        let end = TurnSettlement {
+            outcome: Outcome::Interrupted,
+            reason: "stopped".into(),
+            native_thread_id: Some("t1".into()),
+            turn_id: Some("r1".into()),
+            model: None,
+            verification: None,
+            usage: None,
+            cause: None,
+        };
+        block_on(s.pool.finish_step(&second.session, end, None)).unwrap();
+        // A daemon that starts now finishes it, whoever asked for it.
+        block_on(s.pool.due_steps(true)).unwrap();
+        assert_eq!(
+            [s.is(runs), s.is(a), s.is(apart)],
+            ["archived", "archived", "open"]
+        );
+    }
+
+    #[test]
+    fn a_failure_calls_nothing_off_and_an_erased_session_does() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let (_, run) = s.led(bot, "a");
+        let b = s.asks_for(&run.session, "b").unwrap().work_item_id;
+        s.approve(b).unwrap();
+        let state = s.stops(&run.session, "a1", Outcome::Failed);
+        assert_eq!(state.outcome.as_deref(), Some("failed"));
+        // Nobody waits for it, so its Bot is the one who has to know how it ends.
+        assert_eq!(s.starts(), [b]);
+        let second = s.run_in(b, "b", s.sandbox()).unwrap();
+        s.stops(&second.session, "b1", Outcome::Failed);
+        let owed = "SELECT count(*) FROM coordination_duties WHERE work_item_id=? AND status='awaiting_fulfillment'";
+        let owed: i64 = (s.db())
+            .query_row(owed, [b.to_string()], |r| r.get(0))
+            .unwrap();
+        assert!(owed > 0);
+
+        let (_, run) = s.at_work(&task(&s, "erased"));
+        let c = s.asks_for(&run.session, "c").unwrap().work_item_id;
+        s.approve(c).unwrap();
+        s.stops(&run.session, "e1", Outcome::Succeeded);
+        let session = run.session.session_id;
+        let target = PurgeTarget::Session {
+            session,
+            shared: false,
+        };
+        s.erases(session, target);
+        assert_eq!(s.is(c), "archived");
+    }
+
+    #[test]
+    fn what_is_erased_goes_from_whoever_was_told_it_too() {
+        let s = space();
+        let (_, run) = s.at_work(&task(&s, "a"));
+        let one = run.session.session_id;
+        let b = s.asks_for(&run.session, "b").unwrap().work_item_id;
+        s.approve(b).unwrap();
+        s.stops(&run.session, "a1", Outcome::Succeeded);
+        let second = s.run_in(b, "b", s.sandbox()).unwrap();
+        s.says(&second.session, "The zebra did it.");
+        s.stops(&second.session, "b1", Outcome::Succeeded);
+        let (turn, told) = s.goes_on(one);
+        assert!(told.contains("zebra"));
+        s.stops(&turn, "a2", Outcome::Succeeded);
+        let session = second.session.session_id;
+        let target = PurgeTarget::Session {
+            session,
+            shared: false,
+        };
+        assert!(s.erases_of(&[session], target.clone()).is_err());
+        s.erases_of(&[session, one], target).unwrap();
+        assert_eq!(s.holds("zebra"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_nobody_knows_the_end_of_is_not_done_again_by_others() {
+        let s = space();
+        let action = "http:tracker:POST";
+        let list = vec![action.to_string().try_into().unwrap()];
+        block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, list)).unwrap();
+        let (a, run) = s.at_work(&task(&s, "a"));
+        let wish =
+            |turn: &DelegatedSession, id: &str, text: &str, to: &str| sei_types::store::Wish {
+                project_id: s.a,
+                agent_id: turn.session_id,
+                operation_id: id.into(),
+                action: action.into(),
+                destination: to.into(),
+                payload: json!({ "text": text }),
+                what: "tell the tracker".into(),
+            };
+        let asks = |wish| block_on(s.pool.permit(&wish)).unwrap();
+        let go = |wish| match asks(wish) {
+            sei_types::store::Permit::Go(intent) => intent,
+            no => panic!("{no:?}"),
+        };
+        let first = go(wish(&run.session, "op1", "hello", "tracker/1"));
+        block_on(s.pool.intend(&first)).unwrap();
+        block_on(s.pool.claim_effect("op1")).unwrap();
+        let tries = Delegation {
+            tries: true,
+            ..look("b")
+        };
+        let asked = s
+            .pool
+            .delegate(run.session.physical_session_id, "b", &tries);
+        let b = block_on(asked).unwrap().work_item_id;
+        s.approve(b).unwrap();
+        s.stops(&run.session, "a1", Outcome::Failed);
+        assert!(why(s.run_in(a, "again", s.sandbox())).contains("not known yet"));
+        let second = s.run_in(b, "b", s.sandbox()).unwrap();
+        for text in ["hello", "hello again"] {
+            let no = asks(wish(&second.session, "op2", text, "tracker/1"));
+            assert!(matches!(no, sei_types::store::Permit::No(_)), "{no:?}");
+        }
+        let other = asks(wish(&second.session, "op3", "hello", "tracker/2"));
+        assert!(matches!(other, sei_types::store::Permit::Ask(_)));
+        let (_, stranger) = s.at_work(&task(&s, "stranger"));
+        go(wish(
+            &stranger.session,
+            "op4",
+            "something else",
+            "tracker/1",
+        ));
+    }
+}

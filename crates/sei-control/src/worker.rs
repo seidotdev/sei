@@ -1518,6 +1518,11 @@ impl<'a> TurnHost<'a> {
                                 self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
                             crate::results::share(self.store, turn, clean, asked).await
                         }
+                        None if tool == Some("sei_delegate") => {
+                            let clean =
+                                self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
+                            crate::ways::delegate(self.store, turn, clean, asked).await
+                        }
                         None if tool == Some("sei_reply") => {
                             use sei_store::ChannelStore;
                             let clean =

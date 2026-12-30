@@ -32,6 +32,7 @@ mod attachments;
 mod checkpoints;
 mod graph;
 mod group_commit;
+mod handed;
 mod handoff;
 mod hosts;
 mod inputs;

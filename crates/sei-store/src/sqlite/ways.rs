@@ -262,7 +262,7 @@ pub(super) fn needs(db: &Connection, task: &str) -> Result<Vec<Need>> {
     rows.map(|need| {
         let mut need = need?;
         if need.state == "done" {
-            need.result = results::handed_in(db, &need.work_item_id)?;
+            need.result = results::handed_in(db, task, &need.work_item_id)?;
         }
         Ok(need)
     })

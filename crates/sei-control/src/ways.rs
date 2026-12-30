@@ -79,6 +79,42 @@ pub fn reader(harness: &str) -> Result<(), SeiError> {
     }
 }
 
+/// Have somebody else look into something for the Task of this turn.
+pub async fn delegate(
+    store: &sei_store::sqlite::StorePool,
+    turn: sei_types::id::PhysicalSessionId,
+    clean: &Arc<Redactor>,
+    asked: &Value,
+) -> Result<Value, SeiError> {
+    use sei_store::TaskStore;
+    let text = |name: &str| clean.all(asked[name].as_str().unwrap_or_default()).text;
+    let hours = match &asked["hours"] {
+        Value::Null => Some(24),
+        hours => hours.as_u64().and_then(|n| u32::try_from(n).ok()),
+    };
+    let new = sei_types::store::Delegation {
+        title: text("title"),
+        objective: text("objective"),
+        done_when: Some(text("done_when")).filter(|text| !text.trim().is_empty()),
+        tries: asked["runs"] == true,
+        hours: hours
+            .filter(|n| (1..=168).contains(n))
+            .ok_or_else(|| invalid("hours is a whole number from 1 to 168"))?,
+    };
+    // The same twice in one turn is one thing.
+    let key = sei_types::sanitize::canonical_content_sha256(asked)
+        .map_err(|_| invalid("the arguments cannot be read"))?;
+    let done = store.delegate(turn, &key, &new).await?;
+    let note = match done.approved {
+        true => "It starts once your turn has ended.",
+        false => "The user was asked, and it starts once they agree and your turn has ended.",
+    };
+    Ok(
+        json!({ "task": done.work_item_id, "approved": done.approved, "note": format!("{note} \
+        End your turn now. You go on with the result, or with why there is none.") }),
+    )
+}
+
 /// Refuse to give it anything of the user's.
 pub fn alone(params: &Value) -> Result<(), SeiError> {
     match params["pass_env"].as_array().is_none_or(Vec::is_empty) {

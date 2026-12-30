@@ -187,16 +187,27 @@ pub enum Policy {
         #[arg(
             long,
             conflicts_with = "propose_first",
-            required_unless_present_any = ["propose_first", "allow_plugin_retry"]
+            required_unless_present_any = ["propose_first", "allow_plugin_retry", "allow_delegation"]
         )]
         allow_dispatch: bool,
         /// Have paused work of a plugin tried again without asking, each once.
         #[arg(long, conflicts_with = "propose_first")]
         allow_plugin_retry: bool,
-        /// Withdraw both permissions for this project.
+        /// Let the Sessions that work for it have others look into something while they wait. Those
+        /// others may not do the same again without asking.
+        #[arg(long, conflicts_with = "propose_first", requires = "budget_usd")]
+        allow_delegation: bool,
+        /// With `--allow-delegation`: they may also run things, in a sandbox.
+        #[arg(long, requires = "allow_delegation")]
+        with_commands: bool,
+        /// What each of these may use, in US dollars as estimated. It counts for the Task that asked
+        /// as well.
+        #[arg(long, value_name = "USD", requires = "allow_delegation")]
+        budget_usd: Option<f64>,
+        /// Withdraw all permissions for this project.
         #[arg(long)]
         propose_first: bool,
-        /// How many of its Tasks may be open there at once, with `--allow-dispatch`.
+        /// How many may be open there at once, with `--allow-dispatch` or `--allow-delegation`.
         #[arg(long, value_name = "N", default_value_t = 1)]
         max_open: u32,
         /// How long this holds.
@@ -490,6 +501,9 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 project,
                 allow_dispatch,
                 allow_plugin_retry,
+                allow_delegation,
+                with_commands,
+                budget_usd,
                 propose_first,
                 max_open,
                 days,
@@ -503,6 +517,7 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                     for (kind, what) in [
                         ("dispatch", "starting Tasks"),
                         ("plugin_retry", "having paused work tried again"),
+                        ("delegation", "having others do something for its Tasks"),
                     ] {
                         let held = all(&before[kind]).filter(|grant| {
                             grant["project_id"] == project.as_str()
@@ -522,6 +537,15 @@ pub async fn run(home: &Path, action: Bot) -> Done {
                 if allow_dispatch {
                     let params = json!({ "change": "allow_dispatch", "project_id": project,
                         "max_open": max_open, "days": days });
+                    let done = change(home, &bot, params).await?;
+                    if !allow_plugin_retry && !allow_delegation {
+                        dispatch(&done);
+                    }
+                }
+                if allow_delegation {
+                    let params = json!({ "change": "allow_delegation", "project_id": project,
+                        "max_open": max_open, "days": days, "runs": with_commands,
+                        "budget": { "maxUsdPerTaskEstimated": budget_usd } });
                     let done = change(home, &bot, params).await?;
                     if !allow_plugin_retry {
                         dispatch(&done);
@@ -744,6 +768,28 @@ fn dispatch(bot: &Value) {
             },
         };
         println!("  {}  {may}", project.as_str().unwrap_or_default());
+        let asks = all(&bot["delegation"]).find(|g| g["project_id"] == *project);
+        if let Some(asks) = asks {
+            let id = line(text(asks, "id"));
+            match asks["revoked_reason"].as_str() {
+                None => println!(
+                    "    its Sessions have others {} by themselves on {}, {} open at most and up to ${} each, until {}: {id}",
+                    if asks["tries"] == true {
+                        "read and run things"
+                    } else {
+                        "read"
+                    },
+                    line(text(asks, "model")),
+                    asks["max_open"],
+                    asks["budget"]["maxUsdPerTaskEstimated"],
+                    text(asks, "expires_at")
+                ),
+                Some("suspended") => println!(
+                    "    an emergency stop suspended {id}, by which its Sessions had others do something"
+                ),
+                Some(_) => {}
+            }
+        }
         let retry = all(&bot["plugin_retry"]).find(|g| g["project_id"] == *project);
         if let Some(retry) = retry {
             let id = line(text(retry, "id"));

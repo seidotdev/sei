@@ -66,7 +66,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
-| `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `context_reset_seq` is where its conversation last started over, 0 if never. `choice` is what it runs on, `dispatch` where it may start Tasks by itself, `plugin_retry` where it may have paused work of plugins tried again |
+| `bot.list` | query | `workspace.read` * | `bot?` | All Bots, or one. `context_reset_seq` is where its conversation last started over, 0 if never. `choice` is what it runs on, `dispatch` where it may start Tasks by itself, `plugin_retry` where it may have paused work of plugins tried again, `delegation` where its Sessions may have others look into something |
 | `bot.create` | command | `automation.manage` * | `slug`, `specialty`, `title?`, `harness?`, `model?`, `projects?` | Make a specialist. `projects` are IDs |
 | `bot.change` | command | `automation.manage` * | `bot`, `change`, … | `change` is one of the rows below |
 | `bot.reset_context` | command | `automation.manage` * | `bot`, `reason`, `previous_seq` | Start its conversation over. `previous_seq` is the `context_reset_seq` you saw. `CONFLICT` while a turn is open or if it was started over meanwhile |
@@ -82,7 +82,8 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `projects` | `bind?`, `unbind?` | The projects that it works for |
 | `allow_dispatch` | `project_id`, `max_open`, `days` | Let it start Tasks there by itself, at most so many at a time and for so long |
 | `allow_plugin_retry` | `project_id`, `days` | Let it have each paused work of a plugin there tried again once, for so long |
-| `propose_first` | `project_id` | Withdraw both. It only suggests again |
+| `allow_delegation` | `project_id`, `max_open`, `budget`, `runs?`, `days` | Let the Sessions that work for it there have others look into something while they wait, so many at once and each within this budget. With `runs` these may also run things, in a sandbox |
+| `propose_first` | `project_id` | Withdraw all three. It only suggests again |
 | `read_task` | `task_id`, `allow` | Whether it may read the history of this Task |
 | `restore` | `grant_id` | Give back what an emergency stop suspended |
 | `pause`, `resume` | | Stop all that it leads, or go on |

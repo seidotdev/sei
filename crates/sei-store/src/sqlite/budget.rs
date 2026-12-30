@@ -1,6 +1,6 @@
 //! What Tasks, Goals and paid accounts may use, and what holds a Session whose model keeps taking
 //! too long. Nothing is reserved: a turn that started goes on, and the next one is not sent.
-use super::{Result, StoreError, StorePool, attention, project::NOW, race, runs, session};
+use super::{Result, StoreError, StorePool, attention, handed, project::NOW, race, runs, session};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     policy::{Budget, SpendingLimit},
@@ -103,7 +103,7 @@ pub(super) fn recount(tx: &Transaction<'_>, goal: &str) -> Result<()> {
 
 /// The limits of a Task or a Goal and what counts against them, if it has any.
 pub(super) fn of(db: &Connection, id: &str) -> Result<Option<BudgetView>> {
-    Ok(db
+    let budget = db
         .query_row(
             "SELECT b.limit_microusd,b.spent_microusd,b.has_unknown,w.budget_json->>'$.maxTokensPerTask',
                (SELECT coalesce(sum(coalesce(u.input_tokens,0)+coalesce(u.output_tokens,0)),0) FROM usage_attempts u
@@ -124,7 +124,15 @@ pub(super) fn of(db: &Connection, id: &str) -> Result<Option<BudgetView>> {
                 })
             },
         )
-        .optional()?)
+        .optional()?;
+    let Some(mut budget) = budget else {
+        return Ok(None);
+    };
+    // To have others do it is no way around a limit.
+    let (cost, tokens) = handed::spent(db, id)?;
+    budget.spent_microusd = budget.spent_microusd.map(|spent| spent + cost);
+    budget.tokens += tokens;
+    Ok(Some(budget))
 }
 
 /// What a Goal has left that none of its open Tasks may use up, if it has a limit.
@@ -171,11 +179,14 @@ pub(super) fn leaves(
             r.get(0)
         })?;
     let race = race::of(db, task)?;
-    for (whose, id) in [
+    let above = handed::above(db, task)?;
+    let own = [
         ("Task", Some(task)),
         ("race", race.as_deref()),
         ("Goal", goal.as_deref()),
-    ] {
+    ];
+    let above = (above.iter()).map(|id| ("Task that asked for this", Some(id.as_str())));
+    for (whose, id) in own.into_iter().chain(above) {
         let Some(id) = id else { continue };
         let Some(budget) = of(db, id)? else { continue };
         let used = if let (Some(limit), Some(spent)) =

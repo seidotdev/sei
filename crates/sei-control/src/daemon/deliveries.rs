@@ -59,6 +59,10 @@ struct Work {
 impl Work {
     async fn of(shared: &Shared, task: WorkItemId) -> Result<Self, SeiError> {
         let of = shared.store.deliverable(task).await?;
+        Self::kept(shared, task, of).await
+    }
+
+    async fn kept(shared: &Shared, task: WorkItemId, of: Deliverable) -> Result<Self, SeiError> {
         let (snapshot, _) = shared.checkpoints.commit_of(of.snapshot).await?;
         let key = format!("{task}/{}", of.snapshot);
         let dir = kept(&shared.path, of.project.0);
@@ -105,6 +109,18 @@ pub(super) async fn early(
     let (lines, at, key) = (work.lines.clone(), work.project(), work.key.clone());
     let commit = git(move || lines.show_work(&at, &key)).await?;
     Ok((commit, work.sandboxed()))
+}
+
+/// The commit of what the files of a Task were at the end of a turn, finished or not.
+pub(super) async fn as_left(
+    shared: &Shared,
+    task: WorkItemId,
+    of: Deliverable,
+) -> Result<String, SeiError> {
+    let _used = LINES.read().await;
+    let work = Work::kept(shared, task, of).await?;
+    let (lines, at, key) = (work.lines.clone(), work.project(), work.key.clone());
+    git(move || lines.show_work(&at, &key)).await
 }
 
 fn told(view: &DeliveryView, output: Option<String>, files: Vec<Change>) -> Value {

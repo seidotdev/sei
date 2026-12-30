@@ -736,6 +736,8 @@ fn forget_archive(tx: &Transaction<'_>, agent: AgentId, seal: &PurgedSeal) -> Re
 /// What else holds text of the Session: approvals, results, what its runs were given, what
 /// waits and what was to be sent.
 fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
+    // Nobody can go on with what this one waited for.
+    super::handed::cancel(tx, "by_agent", &agent.to_string())?;
     let agent = agent.to_string();
     gates::forget(tx, &agent, None)?;
     steps::abandon(tx, &agent, "failed", FORGOTTEN)?;

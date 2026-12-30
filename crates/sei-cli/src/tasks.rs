@@ -531,6 +531,25 @@ pub fn how(of: &Value, say: impl Fn(String)) {
     }
 }
 
+/// Which other work had this one done, and whether that waits.
+pub fn delegated(of: &Value, say: impl Fn(String)) {
+    let Some(by) = of["work_item_id"].as_str() else {
+        return;
+    };
+    let waits = match of["why"].as_str() {
+        _ if of["waits"] == true => {
+            format!("which waits for it until {}", text(of, "until"))
+        }
+        Some("done") => "which has the result".into(),
+        Some("late") => "which went on without it, because it took too long".into(),
+        Some("dropped") => "which goes on without it, as you said".into(),
+        _ => "which waits for it no longer".into(),
+    };
+    say(line(&format!(
+        "the agent at work on {by} asked for this, {waits}"
+    )));
+}
+
 pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
     match action {
         Tasks::Create {
@@ -592,6 +611,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     println!("    {why}");
                 }
                 how(item, |told| println!("    {told}"));
+                delegated(&item["delegated"], |told| println!("    {told}"));
                 scheduled(&item["schedule"], |told| println!("    {told}"));
                 looked(&item["check"], |told| println!("    {told}"));
                 if let Some(times) = item["noticed"]["times"].as_u64().filter(|n| *n > 1) {

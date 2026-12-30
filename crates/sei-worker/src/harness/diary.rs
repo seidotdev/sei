@@ -104,6 +104,28 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
             ),
         });
     }
+    if !delegates {
+        tools.push(Tool {
+            name: "sei_delegate",
+            description: "Have another agent look into something for your Task while you wait, such \
+                as a review of what you did or evidence that you need. It works on its own copy of \
+                your files as they are when your turn ends, sees nothing of this conversation, and \
+                hands in what it found; it changes nothing of yours. The user decides unless they \
+                allowed it before. After this, finish what you are at and end your turn: you go on \
+                by yourself with the result, or with why there is none. Not for what you can do \
+                yourself, and not to have code written: your Bot arranges that.",
+            schema: schema(
+                json!({
+                    "title": text("What it is, in one line"),
+                    "objective": text("All that it has to know, and what exactly to find out"),
+                    "done_when": text("What its answer has to contain"),
+                    "runs": { "type": "boolean", "description": "It has to run something, such as tests, in a sandbox. Otherwise it only reads" },
+                    "hours": number("How long you wait at most, 1 to 168, or 24 if you do not say. After that you go on without it"),
+                }),
+                &["title", "objective"],
+            ),
+        });
+    }
     if reads {
         tools.push(Tool {
             name: CODE,

@@ -380,7 +380,7 @@ fn due(tx: &Transaction<'_>, most: Most, accounts: &Accounts) -> Result<Vec<DueR
             "SELECT id,next_run_at,trigger_config_json,bound_agent_id IS NOT NULL,execution_mode='wake_bot',
                CASE execution_mode WHEN 'wake_bot' THEN owner_agent_id ELSE bound_agent_id END,project_id FROM work_items
              WHERE lifecycle='open' AND next_run_at<={NOW} AND {FREE}
-             ORDER BY ({}),next_run_at,id",
+             ORDER BY id NOT IN (SELECT work_item_id FROM delegations),({}),next_run_at,id",
             attention::at_work("work_items.owner_agent_id")
         ))?
         .query_map([], |r| r.try_into())?

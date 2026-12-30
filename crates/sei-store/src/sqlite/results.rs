@@ -270,7 +270,7 @@ impl Board {
 
 /// The Task whose Session takes this turn, and its project. None for one that holds what somebody
 /// outside wrote, or that heard from such a one.
-fn worker(db: &Connection, turn: &str) -> Result<Option<(String, String)>> {
+pub(super) fn worker(db: &Connection, turn: &str) -> Result<Option<(String, String)>> {
     Ok(db
         .prepare_cached(&format!(
             "SELECT w.id,w.project_id FROM agents a JOIN physical_sessions s ON s.id=a.active_physical_session_id
@@ -700,11 +700,35 @@ pub(super) fn said(
     Ok(found.map(|(_, entry)| (entry.title, entry.summary)))
 }
 
-/// What the Task handed in last, by its last run.
-pub(super) fn handed_in(db: &Connection, task: &str) -> Result<Option<String>> {
+/// What the Task handed in last, by its last run, as far as work on `reader` may know of it.
+pub(super) fn handed_in(db: &Connection, reader: &str, task: &str) -> Result<Option<String>> {
     let entries = load(db, task)?;
     let last = current(&entries).filter(|(_, e)| e.kind == "report").last();
-    Ok(last.map(|(_, entry)| entry.reference()))
+    if let Some((_, last)) = last {
+        return Ok(Some(last.reference()));
+    }
+    let last =
+        (entries.iter().rev()).find(|e| e.kind == "report" && e.gone.as_deref() != Some("unsure"));
+    let Some(last) = last.map(Entry::reference) else {
+        return Ok(None);
+    };
+    Ok(asked_for(db, reader, &last)?.map(|_| last))
+}
+
+/// This version, if `task` had others do the work that it is from. It is theirs to read, whatever
+/// the project shares.
+fn asked_for(db: &Connection, task: &str, result: &str) -> Result<Option<(String, Entry)>> {
+    let mut query =
+        db.prepare_cached("SELECT work_item_id FROM delegations WHERE by_work=? ORDER BY rowid")?;
+    let others = query.query_map([task], |r| r.get::<_, String>(0))?;
+    for other in others {
+        let other = other?;
+        let mut entries = load(db, &other)?.into_iter();
+        if let Some(entry) = entries.find(|e| e.reference() == result && e.stands()) {
+            return Ok(Some((other, entry)));
+        }
+    }
+    Ok(None)
 }
 
 /// The digest of this version, if work on `task` may read it.
@@ -714,6 +738,9 @@ pub(super) fn readable_by(
     project: &str,
     result: &str,
 ) -> Result<Option<String>> {
+    if let Some((_, entry)) = asked_for(db, task, result)? {
+        return Ok(Some(entry.digest));
+    }
     if !sharing(db, project)?.read {
         return Ok(None);
     }
@@ -874,7 +901,8 @@ fn all(db: &Connection, project: &str) -> Result<Vec<OwnedResult>> {
     Ok(all)
 }
 
-/// Exactly this version. What a Task handed in itself it can always read, to correct it.
+/// Exactly this version. What a Task handed in itself it can always read, to correct it, and so it
+/// can what it had others do.
 fn one(
     db: &Connection,
     turn: PhysicalSessionId,
@@ -897,11 +925,14 @@ fn one(
     };
     let own = load(db, &task)?;
     let own = (own.into_iter()).find(|e| e.reference() == result && e.state != "erased");
-    match own {
-        // It names no other result, because those may not be read here.
-        Some(own) => Ok(Board::default().show(&(task, own))),
-        None => Err(refused),
-    }
+    let found = match own {
+        Some(own) => Some((task, own)),
+        None => asked_for(db, &task, result)?,
+    };
+    // It names no other result, because those may not be read here.
+    found
+        .map(|found| Board::default().show(&found))
+        .ok_or(refused)
 }
 
 fn sharing(db: &Connection, project: &str) -> Result<Sharing> {

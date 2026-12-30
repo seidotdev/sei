@@ -118,7 +118,7 @@ impl TryFrom<String> for AuthRef {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Budget {
     pub max_usd_per_day: Option<SpendingLimit>,
@@ -127,7 +127,7 @@ pub struct Budget {
     pub on_exceed: Option<BudgetAction>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetAction {
     PauseAndGate,

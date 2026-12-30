@@ -242,6 +242,18 @@ Changes that you have not committed are in neither of them.
 
 A Bot can suggest all of this. If it names somebody, or suggests more than one Task at once, it waits for your approval.
 
+### Let an agent ask another one
+
+An agent at work on a Task can find that it needs a second opinion, or evidence that it cannot get itself. It then asks Sei to have somebody else look into that, and ends its turn. You see a card that says who asks and how long it waits.
+
+- **You decide each time**, or you allow it for the Sessions of one Bot in one project: `sei bot policy set @api --project <project-id> --allow-delegation --budget-usd 2`. That the Bot may start Tasks by itself does not include this. Whoever was asked this way cannot ask others in turn without you.
+- **The other one works on its own copy** of the files as they were when the turn ended, also of what is not committed yet. It only reads, or with `--with-commands` runs things in a sandbox. It delivers nothing: what it found is given to whoever asked, even if the project shares no results.
+- **Waiting costs nothing.** The run takes no place and no tokens meanwhile, and what it waits for is started before other work. It goes on by itself with the result. It also goes on when the other one failed, when you said no, or when the time is up, and is told which of these it was. To have it go on at once, use `sei tasks update <task-id> --not-depends-on <other-id>`.
+- **It is no way around a budget.** What the others use counts for the Task that asked, and for whoever asked for that one.
+- **Cancelling goes along.** Cancel a Task, and all that it had others do and that is not done stops too. What is done stays. A Task that only needs its result is not cancelled. A run that fails cancels nothing.
+
+`sei tasks board` shows for each such Task who asked for it. The Bot in charge stays the same for all of them. An agent can wait for five others at once, and a Task in a Goal takes one of the places of that Goal.
+
 ### Let another model look at it
 
 A check only finds what it looks for. For work that matters more, let a model that had no part in it look too:

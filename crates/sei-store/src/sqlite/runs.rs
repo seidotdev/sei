@@ -1,7 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
-    estop, failures, feed, followup, graph, handoff, inputs, origins, patrols,
+    estop, failures, feed, followup, graph, handed, handoff, inputs, origins, patrols,
     project::{NOW, new_id},
     race, review, schedule, seal, session, steps, ways,
 };
@@ -11,10 +11,11 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::{ActorKind, WorkItemKind},
     store::{
-        AttemptView, CancelProgress, DelegatedSession, DispatchTask, DueRun, DueStep, GateAnswer,
-        GateAnswered, GateView, GoalView, GoesOn, HandOver, LedTo, Most, MutualWait, NextStep,
-        RunRequest, RunStarted, RunState, RunView, StepView, StoreCaller, StoreResult, TaskStore,
-        TurnSettlement, Way, WorkItemChange, WorkItemDraft, WorkItemView,
+        AttemptView, CancelProgress, Delegated, DelegatedSession, Delegation, DispatchTask, DueRun,
+        DueStep, GateAnswer, GateAnswered, GateView, GoalView, GoesOn, HandOver, LedTo, Most,
+        MutualWait, NextStep, RunRequest, RunStarted, RunState, RunView, StartsFrom, StepView,
+        StoreCaller, StoreResult, TaskStore, TurnSettlement, Way, WorkItemChange, WorkItemDraft,
+        WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -384,7 +385,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
     let (wrong, fallen) = (inputs::wrong("w"), inputs::fallen("w"));
-    let all: [(Check, &str, &'static str); 24] = [
+    let all: [(Check, &str, &'static str); 25] = [
         (
             Start,
             "w.kind<>'task'",
@@ -425,6 +426,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         (Start, bots::UNBOUND.0, bots::UNBOUND.1),
         (Act, origins::GONE.0, origins::GONE.1),
         (Act, &not_ready, "the Task is not ready"),
+        (Start, handed::TOO_EARLY.0, handed::TOO_EARLY.1),
         (
             Start,
             "EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.payload_json->>'$.duty_id' IS NULL AND (q.work_item_id IN (w.id,w.goal_id) OR q.agent_id=w.bound_agent_id))",
@@ -651,6 +653,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             duties::expects(tx, batch, &id)?;
             Some(batch.clone())
         }
+        // Whoever asked for it and waits is told, and settles what went wrong.
+        None if handed::of(tx, &id)?.is_some_and(|by| by.waits) => None,
         None if req.for_lead && req.retry.is_none() => Some(duties::sent_out(tx, &id, &run_id)?),
         None => None,
     };
@@ -860,12 +864,14 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
          WHERE agent_id=? AND target_task_id=? AND status IN ('pending','paused')"),
         (&agent, &task),
     )?;
+    handed::ending(tx, run, &task)?;
     duties::ended(tx, run, outcome)?;
     race::ended(tx, &task)?;
     if outcome == "failed" && failures::confirmed(tx, &task)? {
         patrols::fared(tx, &task, patrols::Fate::Wrong)?;
     }
     graph::settle(tx, &task)?;
+    handed::ended(tx, run, &task, outcome)?;
     Ok(RunState {
         run_id: run.to_owned(),
         outcome: Some(outcome.to_owned()),
@@ -975,6 +981,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             apart: false,
             needs: Vec::new(),
             led_to: Vec::new(),
+            delegated: None,
             waits: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
@@ -994,6 +1001,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         (view.way, view.worker, view.apart) = ways::of(db, &view.id)?;
         view.needs = ways::needs(db, &view.id)?;
         view.led_to = followup::led_to(db, &view.id)?;
+        view.delegated = handed::of(db, &view.id)?;
         view.waits = duties::waits(db, &view.id)?;
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
@@ -1028,6 +1036,19 @@ impl TaskStore for StorePool {
         apart: Option<String>,
     ) -> StoreResult<GoesOn> {
         self.planned(from, goal, apart).await
+    }
+
+    async fn delegate(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        asked: &Delegation,
+    ) -> StoreResult<Delegated> {
+        self.delegated(turn, key, asked).await
+    }
+
+    async fn starts_from(&self, task: WorkItemId) -> StoreResult<Option<StartsFrom>> {
+        self.starts_at(task).await
     }
 
     async fn led_to(&self, session: AgentId) -> StoreResult<Vec<LedTo>> {

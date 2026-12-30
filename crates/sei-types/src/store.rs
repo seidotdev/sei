@@ -2009,6 +2009,49 @@ impl How {
     }
 }
 
+/// What somebody at work on a Task wants others to do while it waits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegation {
+    pub title: String,
+    pub objective: String,
+    pub done_when: Option<String>,
+    /// It has to run something, in a sandbox. Otherwise it only reads.
+    pub tries: bool,
+    /// For how long it is waited for.
+    pub hours: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegated {
+    pub work_item_id: crate::id::WorkItemId,
+    /// It starts once the turn has ended. Otherwise a person decides first.
+    pub approved: bool,
+}
+
+/// Who had a Task done, which is not who is in charge of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DelegatedBy {
+    pub work_item_id: String,
+    pub session_id: AgentId,
+    /// It goes on without the result then.
+    pub until: String,
+    pub waits: bool,
+    /// How the wait ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The permission it goes by, if no person decided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+/// The code that delegated work starts from.
+#[derive(Clone, Debug)]
+pub enum StartsFrom {
+    Commit(String),
+    /// What this Task had in its files when it asked.
+    Work(crate::id::WorkItemId, Box<Deliverable>),
+}
+
 /// Another Task that one waits for, or would like to know from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Need {
@@ -3066,6 +3109,8 @@ pub struct WorkItemView {
     pub needs: Vec<Need>,
     /// What goes on from it.
     pub led_to: Vec<LedTo>,
+    /// Another agent had it done.
+    pub delegated: Option<DelegatedBy>,
     /// What Sei waits for on its behalf, or on that of a Goal's Tasks.
     pub waits: Vec<WaitView>,
 }
@@ -3543,6 +3588,16 @@ pub trait TaskStore {
     async fn begins_at(&self, task: crate::id::WorkItemId, head: &str) -> StoreResult<String>;
     /// What the Task of this Session is for, if it is no ordinary work, and at which commit.
     async fn way(&self, session: AgentId) -> StoreResult<Option<(Way, Option<String>)>>;
+    /// Have others do something for the Task that this turn works on. The run goes on once that is
+    /// over.
+    async fn delegate(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        asked: &Delegation,
+    ) -> StoreResult<Delegated>;
+    /// What a delegated Task starts from, if it is one.
+    async fn starts_from(&self, task: crate::id::WorkItemId) -> StoreResult<Option<StartsFrom>>;
     /// Where something new for `goal` would go on from this Task or Session. Without a Goal it is that
     /// of the Task. `apart` says why it is to be in another Session.
     async fn goes_on_from(
@@ -5258,7 +5313,17 @@ pub enum BotChange {
         project_id: crate::id::ProjectId,
         days: u32,
     },
-    /// Ends both.
+    /// The Sessions that work for it in this project may have others look into something, each
+    /// within this budget, while they wait. Those may not do so again.
+    AllowDelegation {
+        project_id: crate::id::ProjectId,
+        max_open: u32,
+        /// Also run something, in a sandbox.
+        tries: bool,
+        budget: crate::policy::Budget,
+        days: u32,
+    },
+    /// Ends all of these.
     ProposeFirst {
         project_id: crate::id::ProjectId,
     },
@@ -5289,6 +5354,11 @@ pub struct DispatchGrant {
     /// Only for starting Tasks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_open: Option<u32>,
+    /// Only for delegation: whether that may run something, and what each may use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tries: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<crate::policy::Budget>,
     pub expires_at: String,
     /// Why it no longer holds, if it does not.
     pub revoked_reason: Option<String>,
@@ -5337,6 +5407,7 @@ pub struct BotView {
     pub dispatch: Vec<DispatchGrant>,
     /// Where it may have paused work of plugins tried again.
     pub plugin_retry: Vec<DispatchGrant>,
+    pub delegation: Vec<DispatchGrant>,
     /// Whether it may be started over by itself.
     pub restart: Option<RestartGrant>,
     /// Tasks it proposed that wait for an answer.

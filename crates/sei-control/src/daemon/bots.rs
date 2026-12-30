@@ -164,6 +164,14 @@ pub(super) async fn change(
             project_id: project_id(params)?,
             days: number("days")?,
         },
+        Some("allow_delegation") => BotChange::AllowDelegation {
+            project_id: project_id(params)?,
+            max_open: number("max_open")?,
+            tries: params["runs"] == true,
+            budget: serde_json::from_value(params["budget"].clone())
+                .map_err(|_| invalid("budget says what each may use"))?,
+            days: number("days")?,
+        },
         Some("propose_first") => BotChange::ProposeFirst {
             project_id: project_id(params)?,
         },

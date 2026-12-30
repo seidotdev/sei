@@ -310,6 +310,7 @@ fn show(found: &Value) {
             println!("    {}", line(why));
         }
         crate::tasks::how(&details["how"], |told| println!("    {told}"));
+        crate::tasks::delegated(&details["delegated"], |told| println!("    {told}"));
         for one in details["inputs"].as_array().into_iter().flatten() {
             let state = match text(one, "state").as_str() {
                 "current" => String::new(),

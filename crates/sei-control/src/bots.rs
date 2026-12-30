@@ -488,7 +488,7 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             "last_run": last.map(|run| json!({ "running": run.outcome.is_none(),
                 "outcome": run.outcome, "ended_at": run.ended_at })),
             "last_report": said, "checked": report.check, "owner_said_there": told,
-            "way": task.way, "apart": task.apart, "with": task.worker,
+            "way": task.way, "apart": task.apart, "with": task.worker, "asked_for_by": task.delegated,
             "needs": task.needs.iter().map(|need| json!({ "task": need.work_item_id,
                 "needed": need.needed, "state": need.state, "result": need.result })).collect::<Vec<_>>(),
             "works_from": task.inputs.iter().map(|one| json!({ "result": one.result,

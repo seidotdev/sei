@@ -346,3 +346,54 @@ fn work_that_only_reads_sees_the_code_of_one_commit_and_can_do_nothing_else() {
     ));
     assert_eq!(option["found"], "");
 }
+
+#[test]
+fn who_waits_for_another_opinion_sleeps_and_goes_on_with_it() {
+    let (dir, project, log, _up) = ready();
+    let dir = dir.path();
+    // What nobody committed yet is what the other one is to look at.
+    fs::write(dir.join("demo/lock.rs"), "fn wide_lock_unsaved() {}\n").unwrap();
+    // Written like this, the first one does not take it for its own.
+    let looks = r#"fake\u003adiary sei_code {\"path\":\"lock.rs\"}"#;
+    let asks =
+        format!(r#"fake:diary sei_delegate {{"title":"Look at the lock","objective":"{looks}"}}"#);
+    let first = create(dir, &project, &["--objective", &asks, "Narrow the lock"]);
+    let (code, _, said) = run(dir, &first, &["--no-wait"]);
+    assert_eq!(code, 0, "{said}");
+    let start = std::time::Instant::now();
+    let until = |what: &str, is: &dyn Fn() -> Option<Value>| -> Value {
+        loop {
+            if let Some(found) = is() {
+                return found;
+            }
+            let (_, all, _) = tasks(dir, &["board", "--json"]);
+            assert!(start.elapsed() < Duration::from_secs(90), "{what}: {all}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    let find = |is: &dyn Fn(&Value) -> bool| -> Option<Value> {
+        let (_, all, _) = tasks(dir, &["board", "--json"]);
+        all.as_array()?.iter().find(|one| is(one)).cloned()
+    };
+    let other = until("asked", &|| find(&|one| one["delegated"].is_object()));
+    let other = other["id"].as_str().unwrap().to_owned();
+    // Only then does the user decide.
+    until("waits", &|| {
+        find(&|one| one["id"] == json!(first) && one["held_back"].is_string())
+    });
+    let out = sei(dir, "hang", &["feed", "list"]);
+    let feed = text(&out.stdout);
+    let who = format!("the agent at work on {first} asked for this, which waits for it until");
+    assert!(feed.contains(&who), "{feed}");
+    let (code, _, said) = tasks(dir, &["approve", &other]);
+    assert_eq!(code, 0, "{said}");
+    let done = until("goes on", &|| {
+        find(&|one| one["id"] == json!(first) && one["runs"][0]["outcome"] == "completed")
+    });
+    assert_eq!(done["runs"].as_array().unwrap().len(), 1, "{done}");
+    let sent = fs::read_to_string(log.with_extension("log.sent")).unwrap();
+    assert!(
+        sent.contains("You ended your turn to wait") && sent.contains("wide_lock_unsaved"),
+        "{sent}"
+    );
+}

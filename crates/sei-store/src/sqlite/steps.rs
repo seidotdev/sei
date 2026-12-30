@@ -1,7 +1,7 @@
 //! The steps of a run. Each is stored before it is carried out and settled with what it did, so a
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
 use super::{
-    Result, StoreError, StorePool, bots, duties, effects, gates, graph, hosts, limits,
+    Result, StoreError, StorePool, bots, duties, effects, gates, graph, handed, hosts, limits,
     project::NOW, runs, session,
 };
 use rusqlite::{OptionalExtension, Transaction};
@@ -183,6 +183,21 @@ pub(super) fn settle(
     let said = json!({ "outcome": outcome, "reason": end.reason, "turn_id": end.turn_id });
     // A turn whose end nobody saw, or that somebody ended, is never followed by another.
     let next = next.filter(|_| phase == "failed");
+    let how = (outcome, next.is_some());
+    let next = match handed::turn_ended(tx, &step.run, end.turn_id.as_deref(), how)? {
+        // What the check says about work that is not finished is of no use.
+        true if next
+            .as_ref()
+            .is_none_or(|next| matches!(next.when, When::Now)) =>
+        {
+            Some(NextStep {
+                prompt: handed::GO_ON.into(),
+                launch: step.state.launch.clone(),
+                when: When::Now,
+            })
+        }
+        _ => next,
+    };
     let goes_on = |wakes_at, gate_id| RunState {
         run_id: step.run.clone(),
         outcome: None,
@@ -316,6 +331,10 @@ fn open(tx: &Transaction<'_>, session: AgentId) -> Result<(DelegatedSession, Str
     }
     let mut turn = session::reopen(tx, session, None, None)?;
     let physical = turn.physical_session_id;
+    if let Some(told) = handed::tell(tx, &step.run)? {
+        step.state.prompt.push_str("\n\n");
+        step.state.prompt.push_str(&told);
+    }
     // It belongs to the attempt that is under way, or on another machine to a new one.
     if let Some(attempt) = runs::moved_to(tx, session, physical)? {
         let name = format!("{attempt}/turn");
@@ -333,6 +352,7 @@ fn open(tx: &Transaction<'_>, session: AgentId) -> Result<(DelegatedSession, Str
         &[],
         ActorKind::System,
     )?;
+    handed::told_in(tx, &step.run, &input.to_string())?;
     turn.prompt_event_id = Some(input);
     step.state.turn = Some(turn.clone());
     step.store(tx)?;
@@ -451,6 +471,7 @@ fn recover(
 
 fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>> {
     duties::overdue(tx)?;
+    handed::look(tx)?;
     if left {
         tx.execute(
             &format!("UPDATE run_steps AS s SET phase='sleeping',next_wake_at={NOW} WHERE s.phase='pending' AND s.ended_at IS NULL AND {}", held()),
@@ -465,7 +486,8 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
                  OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
              WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT {})
-               OR (?1 AND s.phase='pending')) ORDER BY s.next_wake_at,s.agent_id LIMIT ?2",
+               OR (?1 AND s.phase='pending')) 
+             ORDER BY NOT EXISTS(SELECT 1 FROM delegations d WHERE d.by_run=r.id OR d.work_item_id=w.id),s.next_wake_at,s.agent_id LIMIT ?2",
             held()
         ))?;
         let limit = if left { -1 } else { BATCH as i64 };
@@ -599,6 +621,7 @@ impl StorePool {
                 let Some(first) = (first.into_iter())
                     .chain(duties::next(db)?)
                     .chain(super::schedule::next(db)?)
+                    .chain(handed::next(db)?)
                     .chain(super::flows::next(db)?)
                     .min() else {
                     return Ok(None);

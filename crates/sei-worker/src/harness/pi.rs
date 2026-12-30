@@ -31,7 +31,7 @@ use tokio::{
 };
 
 const GATE: &str = include_str!("pi-gate.js");
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 11] = [
     "sei_read",
     "sei_list",
     "sei_write",
@@ -42,8 +42,9 @@ const TOOLS: [&str; 10] = [
     "sei_reply",
     "sei_find_results",
     "sei_share_finding",
+    "sei_delegate",
 ];
-const SANDBOXED: [&str; 13] = [
+const SANDBOXED: [&str; 14] = [
     "read",
     "bash",
     "edit",
@@ -57,6 +58,7 @@ const SANDBOXED: [&str; 13] = [
     "sei_reply",
     "sei_find_results",
     "sei_share_finding",
+    "sei_delegate",
 ];
 
 /// All the tools a turn like this has.

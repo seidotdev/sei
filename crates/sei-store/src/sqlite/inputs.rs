@@ -355,7 +355,10 @@ pub(super) fn copies(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
            WHERE u.value->>'$.result'=e.value->>'$.artifact_id'||'@'||(e.value->>'$.version'))
          JOIN rpc_idempotency_receipts k ON k.kind='run_lifetime' AND k.response_json->>'$.run_id'=r.id
          WHERE s.bound_agent_id=?1 AND (?2 IS NULL OR e.value->>'$.turn'=?2)
-           AND k.response_json->>'$.session.prompt_event_id' IS NOT NULL",
+           AND k.response_json->>'$.session.prompt_event_id' IS NOT NULL
+         UNION SELECT d.told_in FROM work_items s, json_each(s.artifacts_json) e
+         JOIN delegations d ON d.result=e.value->>'$.artifact_id'||'@'||(e.value->>'$.version')
+         WHERE s.bound_agent_id=?1 AND (?2 IS NULL OR e.value->>'$.turn'=?2) AND d.told_in IS NOT NULL",
     )?;
     let ids = query.query_map((agent, turn), |r| r.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
