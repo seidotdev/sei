@@ -368,7 +368,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
     let (wrong, fallen) = (inputs::wrong("w"), inputs::fallen("w"));
-    let all: [(Check, &str, &'static str); 23] = [
+    let all: [(Check, &str, &'static str); 24] = [
         (
             Start,
             "w.kind<>'task'",
@@ -380,6 +380,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
             "a check has no runs; `sei tasks run` lets somebody look now",
         ),
         (Start, race::IS.0, race::IS.1),
+        (Start, duties::PROMISE.0, duties::PROMISE.1),
         (GoOn, race::LOST.0, race::LOST.1),
         (
             Start,
@@ -951,6 +952,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             worker: None,
             apart: false,
             needs: Vec::new(),
+            waits: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -968,6 +970,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         view.inputs = inputs::of(db, &view.id)?;
         (view.way, view.worker, view.apart) = ways::of(db, &view.id)?;
         view.needs = ways::needs(db, &view.id)?;
+        view.waits = duties::waits(db, &view.id)?;
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs

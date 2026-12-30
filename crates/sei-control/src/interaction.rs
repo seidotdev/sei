@@ -377,6 +377,7 @@ const NOTED: &[&str] = &[
     "work_item.run_again",
     "work_item.schedule",
     "work_item.submit",
+    "work_item.unwatch",
     "work_item.update",
     "workspace.create",
 ];
@@ -510,6 +511,7 @@ const COMMANDS: &[&str] = &[
     "work_item.run_again",
     "work_item.schedule",
     "work_item.submit",
+    "work_item.unwatch",
     "work_item.update",
     "worker.drain",
     "worker.remove",

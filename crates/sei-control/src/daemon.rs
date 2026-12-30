@@ -459,6 +459,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "work_item.schedule"
         | "work_item.submit"
         | "work_item.submitted"
+        | "work_item.unwatch"
         | "work_item.update" => (AutomationManage, About::Space),
         "plugin.allow" | "plugin.bind" | "plugin.calls" | "plugin.clear" | "plugin.decide"
         | "plugin.disallow" | "plugin.flows" | "plugin.follow" | "plugin.hook" | "plugin.hooks"
@@ -3319,6 +3320,7 @@ async fn handle(
         "race.auto_pick" => race::auto_pick(shared, params).await,
         "project.apply" => deliveries::apply(shared, params).await,
         "work_item.schedule" => tasks::schedule(shared, params, key).await,
+        "work_item.unwatch" => tasks::unwatch(shared, params, key).await,
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update"
         | "work_item.look" | "work_item.allow" | "work_item.end" | "work_item.lead"
         | "work_item.edit" => tasks::change(shared, method, params, key).await,

@@ -1053,6 +1053,98 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
 }
 
 #[test]
+fn a_bot_that_was_asked_to_tell_of_a_merge_sleeps_until_it_comes() {
+    let (dir, project, _service) = ready();
+    let home = dir.path();
+    done(home, &["daemon", "start"]);
+    let _up = Resident(home.to_owned());
+    let desk = [
+        "bot",
+        "create",
+        "desk",
+        "--harness",
+        "codex",
+        "--projects",
+        &project,
+    ];
+    done(home, &[&desk[..], &["--specialty", "Answers."]].concat());
+    let add = [
+        "channel",
+        "add",
+        "repo",
+        "--project",
+        &project,
+        "--allow",
+        "ann",
+        "--bot",
+        "desk",
+    ];
+    done(home, &add);
+    let list = || parsed(home, &["channel", "list", "--json"]);
+    wait_for("the address", || {
+        list()["channels"][0]["address"].is_string()
+    });
+    let channel = list()["channels"][0].clone();
+    let (id, address) = (
+        channel["channel_id"].as_str().unwrap(),
+        channel["address"].as_str().unwrap(),
+    );
+
+    let later = json!({ "about": "the merge of acme/api#42", "project": project, "asked": true,
+        "condition": { "kind": "event", "channel": id, "thread": "acme/api#42", "event": "pull_request.closed",
+            "since": "2020-01-01T00:00:00Z" }, "until": "2099-01-01T00:00:00Z" });
+    done(
+        home,
+        &[
+            "bot",
+            "send",
+            "desk",
+            &format!("Tell me. fake:diary sei_look_later {later}"),
+        ],
+    );
+    let bot = parsed(home, &["bot", "status", "desk", "--json"])["id"].clone();
+    let place = home.join("space/bots").join(bot.as_str().unwrap());
+    let answer = fs::read_to_string(place.join("turns.log.diary")).unwrap();
+    assert!(answer.contains("sei tasks cancel dty_"), "{answer}");
+    let shown = || done(home, &["tasks", "board"]);
+    let waits = "waits for the merge of acme/api#42, until 2099-01-01T00:00:00.000Z  dty_";
+    assert!(shown().contains(waits), "{}", shown());
+    let turns = || {
+        fs::read_to_string(place.join("turns.log"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let before = turns();
+
+    let event = |number: u32, merged: bool| {
+        json!({ "action": "closed", "number": number, "sender": { "login": "ann" }, "repository": { "full_name": "acme/api" },
+            "pull_request": { "number": number, "title": "Fix it", "user": { "login": "ann" }, "merged": merged,
+                "closed_at": "2026-12-22T09:00:00Z", "head": { "sha": "a", "repo": { "full_name": "acme/api" } } } })
+        .to_string()
+    };
+    assert_eq!(post(address, PR, "a", &event(41, true), HOOK_KEY), 202);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(turns(), before, "that was another one");
+    assert_eq!(post(address, PR, "b", &event(42, true), HOOK_KEY), 202);
+    wait_for("the Bot to be woken", || turns() == before + 1);
+    assert!(
+        shown().contains("a Bot looks at the merge of acme/api#42 now"),
+        "{}",
+        shown()
+    );
+
+    let duty = shown()
+        .split_whitespace()
+        .find(|one| one.starts_with("dty_"))
+        .unwrap()
+        .to_owned();
+    done(home, &["tasks", "cancel", &duty]);
+    assert!(!shown().contains("dty_"), "{}", shown());
+    assert!(refused(home, &["tasks", "cancel", &duty]).contains("any more"));
+}
+
+#[test]
 fn a_channel_that_goes_to_another_project_leaves_the_question_whether_its_tasks_go_on() {
     let (dir, project, _service) = ready();
     let home = dir.path();

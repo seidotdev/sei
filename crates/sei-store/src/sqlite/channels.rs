@@ -296,6 +296,8 @@ fn event(tx: &Transaction<'_>, came: &ChannelView, new: &ChannelEvent) -> Result
         thread: text(&new.thread),
         sender: text(&new.sender),
         became: became.into(),
+        result: new.result.as_deref().map(text),
+        happened: new.happened.clone(),
     });
     // Whoever waits for it hears of what happened, and not of each time it was told.
     if again {

@@ -3668,6 +3668,8 @@ fn happens(delivery: &str, key: &str, kind: &str) -> ChannelEvent {
         link: "https://example.test/42".into(),
         said: None,
         pushed: None,
+        result: None,
+        happened: None,
         at: "2026-12-22T09:00:00Z".into(),
         body: json!({ "delivery": delivery, "repository": { "private": true, "topics": ["a"] } }),
     }
@@ -3818,6 +3820,8 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
     ).unwrap();
     let push = |commit: &str| ChannelEvent {
         pushed: Some(commit.into()),
+        result: None,
+        happened: None,
         ..happens(commit, commit, "pull_request.synchronize")
     };
     assert_eq!(tell(&push("abc")), EventFact::Ignored);
@@ -9478,7 +9482,7 @@ fn what_the_person_rejected_carries_nothing_further() {
 
 mod durable_waits {
     use super::*;
-    use sei_types::store::{DutyWait, WaitFor, WaitOrigin};
+    use sei_types::store::{DutyWait, LookLater, Looking, WaitFor, WaitOrigin};
 
     fn until(condition: WaitFor) -> DutyWait {
         DutyWait {
@@ -9627,6 +9631,7 @@ mod durable_waits {
             channel: channel.clone(),
             thread: "acme/api#1".into(),
             event: "check_run.completed".into(),
+            result: None,
             since: "2026-12-22T08:00:00Z".into(),
         };
         let wait = hands(&s, &turn, &duty, ci);
@@ -9679,6 +9684,7 @@ mod durable_waits {
             channel: channel.into(),
             thread: "acme/api#42".into(),
             event: "check_run.completed".into(),
+            result: None,
             since: "2020-01-01T00:00:00Z".into(),
         }
     }
@@ -9978,7 +9984,6 @@ mod durable_waits {
             };
             block_on(s.pool.resolve_gate(&StoreCaller::Host, &answer))
         };
-        assert!(why(says(true)).contains("may not see"));
         says(false).unwrap();
         assert_eq!(s.duty(&id).0, "cancelled");
     }
@@ -10047,6 +10052,7 @@ mod durable_waits {
                         channel: channel.clone(),
                         thread: thread.into(),
                         event: kind.into(),
+                        result: None,
                         since: "2026-12-22T08:00:00Z".into(),
                     }),
                 ))
@@ -10110,7 +10116,297 @@ mod durable_waits {
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes[0].lead, second);
         assert_eq!(wakes[0].duty_id, active);
-        assert_eq!(s.duty(&stopped).0, "watching_batch");
+        // Its card says so, and the one at the host takes it on.
+        assert_eq!(s.duty(&stopped).0, "escalated");
+        let card = asked_about(&s, &stopped);
+        assert!(card.title.contains("the device you asked on"), "{card:?}");
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        says(&s, &card, true).unwrap();
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        assert_eq!(wakes[0].duty_id, stopped);
+    }
+
+    fn asked_about(s: &Space, duty: &str) -> FeedCard {
+        let mut all = s.cards();
+        all.retain(|card| card.details["duty_id"] == duty);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    }
+
+    fn says(s: &Space, card: &FeedCard, approve: bool) -> Answer<()> {
+        let answer = GateAnswer {
+            idempotency_key: format!("{} {approve}", card.card_id),
+            gate_id: card.details["gate_id"]
+                .as_str()
+                .unwrap_or(&card.card_id)
+                .parse()
+                .unwrap(),
+            approve,
+            note: None,
+            choice: None,
+        };
+        block_on(s.pool.resolve_gate(&StoreCaller::Host, &answer)).map(drop)
+    }
+
+    fn merge(channel: &str, until: &str) -> LookLater {
+        LookLater {
+            work: None,
+            project: None,
+            about: "the merge of acme/api#42".into(),
+            wait: DutyWait {
+                condition: WaitFor::Event {
+                    channel: channel.into(),
+                    thread: "acme/api#42".into(),
+                    event: "pull_request.closed".into(),
+                    result: None,
+                    since: "2020-01-01T00:00:00Z".into(),
+                },
+                until: until.into(),
+            },
+            asked: true,
+        }
+    }
+
+    fn looks(s: &Space, turn: &DelegatedSession, key: &str, later: &LookLater) -> Answer<Looking> {
+        block_on(s.pool.look_later(turn.physical_session_id, key, later))
+    }
+
+    fn closes(s: &Space, channel: &str, delivery: &str, result: &str, happened: &str) {
+        let mut event = happens(delivery, delivery, "pull_request.closed");
+        event.sender = "ci[bot]".into();
+        event.result = Some(result.into());
+        event.happened = Some(happened.into());
+        block_on(s.pool.event(&s.as_now(channel.parse().unwrap()), &event)).unwrap();
+    }
+
+    #[test]
+    fn what_the_user_asked_to_be_told_of_is_told_once() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let channel = channel(&s, bot, s.a);
+        let later = LookLater {
+            project: Some(s.a),
+            ..merge(&channel, "2099-01-01T00:00:00Z")
+        };
+        let (turn, _) = s.asks(bot, "tell me when 42 is merged");
+        let looking = looks(&s, &turn, "one", &later).unwrap();
+        assert_eq!(looks(&s, &turn, "one", &later).unwrap(), looking);
+        // Asked for again in other words, it is still one.
+        assert_eq!(
+            looks(&s, &turn, "two", &later).unwrap().duty_id,
+            looking.duty_id
+        );
+        s.end(&turn, Outcome::Succeeded);
+        let work = looking.work_item_id.parse().unwrap();
+        let waits = view_of(&s, work).waits;
+        assert_eq!(waits.len(), 1);
+        assert_eq!((waits[0].state.as_str(), waits[0].asked), ("waits", true));
+        assert!(why(s.run_in(work, "run", s.sandbox())).contains("nothing to run"));
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+
+        closes(&s, &channel, "d1", "merged", "2026-12-22T09:00:00Z");
+        closes(&s, &channel, "d2", "merged", "2026-12-22T09:00:01Z");
+        let wakes = block_on(s.pool.wake_leads()).unwrap();
+        assert_eq!(wakes.len(), 1);
+        let (turn, read) = s.woken_again(bot);
+        assert_eq!(read, [looking.duty_id.as_str()]);
+        let told = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+        let told: Value = serde_json::from_str(told[0].why.as_deref().unwrap()).unwrap();
+        assert_eq!(told["reason"], "follow_up_hit");
+        assert_eq!(told["watch"]["came"]["result"], "merged");
+        assert_eq!(told["asked"], true);
+        // Silence tells nobody anything.
+        block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(s.duty(&looking.duty_id).0, "awaiting_fulfillment");
+        assert_eq!(view_of(&s, work).lifecycle, "open");
+        let (turn, read) = s.woken_again(bot);
+        block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+        s.says(&turn, "42 is merged.");
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(s.duty(&looking.duty_id).0, "fulfilled");
+        assert_eq!(view_of(&s, work).lifecycle, "completed");
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_comes_after_the_user_was_told_that_nothing_did_is_told_once_more() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let channel = channel(&s, bot, s.a);
+        let later = LookLater {
+            project: Some(s.a),
+            ..merge(&channel, "2099-01-01T00:00:00Z")
+        };
+        let (turn, _) = s.asks(bot, "tell me when 42 is merged");
+        let duty = looks(&s, &turn, "one", &later).unwrap().duty_id;
+        s.end(&turn, Outcome::Succeeded);
+        let answers = || {
+            let (turn, read) = s.woken_again(bot);
+            assert_eq!(read, [duty.as_str()]);
+            let told = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+            block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+            s.says(&turn, "This is how it is.");
+            s.end(&turn, Outcome::Succeeded);
+            assert_eq!(s.duty(&duty).0, "fulfilled");
+            let told: Value = serde_json::from_str(told[0].why.as_deref().unwrap()).unwrap();
+            told["reason"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(answers(), "follow_up_due");
+        // It happened before the time was over, and the notice of it was late.
+        closes(&s, &channel, "d1", "merged", "2026-12-22T09:00:00Z");
+        assert_eq!(answers(), "follow_up_late");
+        closes(&s, &channel, "d2", "merged", "2026-12-22T09:00:00Z");
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        assert_eq!(s.duty(&duty).0, "fulfilled");
+    }
+
+    #[test]
+    fn a_bot_waits_by_itself_only_for_its_own_goals_and_not_without_end() {
+        let s = space();
+        let bot = s.coordinator();
+        let channel = channel(&s, bot, s.a);
+        let goal = s.goal("docs");
+        let later = LookLater {
+            work: Some(goal),
+            asked: false,
+            ..merge(&channel, "2099-01-01T00:00:00Z")
+        };
+        let at = "2020-01-01T00:00:00Z".into();
+        let wait = until(WaitFor::Time { at });
+        block_on(s.pool.follow_up("first", goal, WaitOrigin::Bot(bot), wait)).unwrap();
+        let (turn, read) = s.woken_again(bot);
+        block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+        let alone = LookLater {
+            work: None,
+            project: Some(s.a),
+            ..later.clone()
+        };
+        assert!(why(looks(&s, &turn, "alone", &alone)).contains("a Goal of yours"));
+        let theirs = LookLater {
+            asked: true,
+            ..alone
+        };
+        assert!(why(looks(&s, &turn, "theirs", &theirs)).contains("did not ask"));
+        let task = LookLater {
+            work: Some(s.add(&task(&s, "loose"))),
+            ..later.clone()
+        };
+        assert!(why(looks(&s, &turn, "task", &task)).contains("no Goal"));
+        let blind = LookLater {
+            ..merge("con_unknown", "2099-01-01T00:00:00Z")
+        };
+        let blind = LookLater {
+            work: Some(goal),
+            asked: false,
+            ..blind
+        };
+        assert!(why(looks(&s, &turn, "blind", &blind)).contains("may not look"));
+        s.end(&turn, Outcome::Succeeded);
+
+        // Nothing comes, and it looks again and again. A turn that found nothing need not say so.
+        let mut last = None;
+        for round in 0..6 {
+            let turn = s.turn(bot, &format!("round {round}"), false);
+            let looking = looks(&s, &turn, "again", &later).unwrap();
+            s.end(&turn, Outcome::Succeeded);
+            assert_eq!(looking.asks, round == 5, "{round}");
+            if !looking.asks {
+                let (turn, read) = s.woken_again(bot);
+                assert_eq!(read, [looking.duty_id.as_str()]);
+                block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+                s.end(&turn, Outcome::Succeeded);
+                assert_eq!(
+                    s.duty(&looking.duty_id).0,
+                    "awaiting_fulfillment",
+                    "nothing was heard of"
+                );
+                let (turn, read) = s.woken_again(bot);
+                block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+                s.says(&turn, "Still open.");
+                s.end(&turn, Outcome::Succeeded);
+            }
+            last = Some(looking.duty_id);
+        }
+        let last = last.unwrap();
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        let card = asked_about(&s, &last);
+        assert_eq!(card.details["about"], "the merge of acme/api#42");
+        says(&s, &card, true).unwrap();
+        assert_eq!(view_of(&s, goal).waits[0].state, "waits");
+        // What did happen is known, so its turn may end without a word.
+        closes(&s, &channel, "d1", "merged", "2026-12-22T09:00:00Z");
+        let (turn, read) = s.woken_again(bot);
+        assert_eq!(read, [last.as_str()]);
+        block_on(s.pool.dealt_with(turn.physical_session_id, read, None)).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(s.duty(&last).0, "fulfilled");
+
+        let turn = s.turn(bot, "many", false);
+        let mut more = 0;
+        let refused = loop {
+            let mut other = later.clone();
+            if let WaitFor::Event { thread, .. } = &mut other.wait.condition {
+                *thread = format!("acme/api#{}", 100 + more);
+            }
+            match looks(&s, &turn, &format!("n{more}"), &other) {
+                Ok(_) => more += 1,
+                e => break why(e),
+            }
+        };
+        assert_eq!(more, 20);
+        assert!(refused.contains("waited for already"), "{refused}");
+    }
+
+    #[test]
+    fn a_wait_ends_with_the_word_of_the_user_and_not_with_the_budget() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let channel = channel(&s, bot, s.a);
+        let later = LookLater {
+            project: Some(s.a),
+            ..merge(&channel, "2099-01-01T00:00:00Z")
+        };
+        let asks = |key: &str| {
+            let (turn, _) = s.asks(bot, "tell me when 42 is merged");
+            let looking = looks(&s, &turn, key, &later).unwrap();
+            s.end(&turn, Outcome::Succeeded);
+            (
+                looking.duty_id,
+                looking.work_item_id.parse::<WorkItemId>().unwrap(),
+            )
+        };
+        let (duty, work) = asks("one");
+        let unwatch = |key: &str| block_on(s.pool.unwatch(&StoreCaller::Host, key, &duty));
+        assert_eq!(unwatch("k").unwrap(), work.to_string());
+        assert_eq!(unwatch("k").unwrap(), work.to_string());
+        assert!(why(unwatch("again")).contains("any more"));
+        assert_eq!(view_of(&s, work).lifecycle, "archived");
+        // The Task that only kept it in mind takes it along.
+        let (duty, work) = asks("two");
+        s.set("cancel", work, WorkItemChange::Cancel).unwrap();
+        assert_eq!(s.duty(&duty).0, "cancelled");
+        closes(&s, &channel, "d1", "merged", "2026-12-22T09:00:00Z");
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+
+        s.coordinator();
+        let goal = s.goal("docs");
+        let origin = WaitOrigin::Owner(None);
+        let at = "2020-01-01T00:00:00Z".into();
+        let wait = until(WaitFor::Time { at });
+        let id = block_on(s.pool.follow_up("broke", goal, origin, wait)).unwrap();
+        s.db().execute("INSERT INTO budget_ledgers(scope_kind,scope_id,window_key,limit_microusd,spent_microusd,updated_at)
+            VALUES('work_item',?,'total',1,1,'2026-12-22T09:00:00.000Z')", [goal.to_string()]).unwrap();
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        assert!(block_on(s.pool.wake_leads()).unwrap().is_empty());
+        let card = asked_about(&s, &id);
+        assert!(card.title.contains("budget"), "{card:?}");
+        assert!(why(says(&s, &card, true)).contains("budget"));
+        s.db()
+            .execute("UPDATE budget_ledgers SET limit_microusd=9", [])
+            .unwrap();
+        says(&s, &card, true).unwrap();
+        assert_eq!(block_on(s.pool.wake_leads()).unwrap()[0].duty_id, id);
     }
 }
 

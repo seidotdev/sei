@@ -134,6 +134,18 @@ A Bot hears when the Tasks that it sent out are done, when a run fails, and when
 
 One answer can cover several things, but each has to be named. A suggestion counts only if the Bot made it after it read what came back, and its card tells you what it follows up on. What nobody follows up on in time becomes a card for you.
 
+### When you want to be told later
+
+Ask a Bot in your own words, for example "tell me when acme/api#12 is merged". The Bot notes what it waits for and until when, and nothing runs until then. It can wait for a time, for an event of one of its [GitHub or webhook channels](./triggers.md), or for a plugin workflow. For anything else Sei cannot tell when it happened, so the Bot cannot promise that.
+
+- **You get one answer**, when it happens or when the time is over. If the Bot does not know how it ended, it says so and when the channel was last heard. If the notice comes in late, you are told once more.
+- **A Bot can do the same for itself**, for example to see how the checks of its pull request went, but only for a Goal that it leads. After five looks in a row at the same thing with nothing to do, you get a card that asks whether it goes on. It can wait for 20 things at once in a Goal.
+- **Being woken allows nothing.** What the Bot wants to do then needs the same approval as always. It is told what happened, and not what others wrote there.
+- **See and end it:** `sei tasks board` lists each of these below its Task or Goal, with an ID. `sei tasks cancel <that-id>` ends it.
+- **If it cannot go on**, you get a card. This happens when you revoke the device that you asked from, when the Bot may not see the channel any more, or when the budget is used up. When you approve the card, it goes on, and what came meanwhile counts.
+
+A Mac that only wakes for a moment, for example to fetch mail, wakes no Bot. The Bot looks once the Mac is really up.
+
 ### Start a Goal from an existing task
 
 Choose a standalone root task and create a Goal, or link the task to an existing Goal. The Goal has its own ID. The task keeps its ID, subtasks, Sessions and run history.

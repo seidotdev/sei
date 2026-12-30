@@ -10,8 +10,8 @@ use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId},
     memory::Note,
     store::{
-        BotView, ConflictSide, DelegatedSession, Proposal, RegisteredProject, SliceReader, Subject,
-        Woken,
+        BotView, ConflictSide, DelegatedSession, LookLater, Proposal, RegisteredProject,
+        SliceReader, Subject, Woken,
     },
 };
 use sei_worker::stream::Redactor;
@@ -52,9 +52,7 @@ pub async fn answer(
             board["paused_workflows"] = json!(paused);
             let turn = session.physical_session_id;
             let woken = store.woken_for(turn).await?;
-            if !woken.is_empty() {
-                board["channels"] = heard(store, &bot).await?;
-            }
+            board["channels"] = heard(store, &bot).await?;
             let (board, shown) = pack(board, woken);
             store.looked(turn, shown).await?;
             // A report is the text of its project, which a note of the Bot could carry elsewhere.
@@ -128,6 +126,7 @@ pub async fn answer(
             store.dealt_with(turn, duties, through).await?;
             Ok(json!({ "state": "noted", "note": note }))
         }
+        Some("sei_look_later") => look_later(store, session, redactor, &projects, asked).await,
         Some("sei_add_to_task") => {
             let task = asked["task"].as_str().and_then(|id| id.parse().ok());
             let task = task.ok_or_else(|| invalid("name the Task by its ID"))?;
@@ -213,7 +212,7 @@ async fn heard(store: &StorePool, bot: &BotView) -> Result<Value, SeiError> {
     let all = all.map(|(channel, last)| {
         let last = last.iter();
         let last = last
-            .map(|event| json!({ "thread": event.thread, "event": event.kind, "at": event.at }));
+            .map(|event| json!({ "thread": event.thread, "event": event.kind, "result": event.result, "at": event.at }));
         json!({ "channel": channel.channel_id, "kind": channel.kind,
             "project": channel.project_id, "last_events": last.collect::<Vec<_>>() })
     });
@@ -453,7 +452,11 @@ async fn board(store: &StorePool, bot: &BotView, projects: &[Project]) -> Result
             "needs": task.needs.iter().map(|need| json!({ "task": need.work_item_id,
                 "needed": need.needed, "state": need.state, "result": need.result })).collect::<Vec<_>>(),
             "works_from": task.inputs.iter().map(|one| json!({ "result": one.result,
-                "state": one.state, "newer": one.newer })).collect::<Vec<_>>() })
+                "state": one.state, "newer": one.newer })).collect::<Vec<_>>(),
+            "looks_later": match task.outside {
+                true => Vec::new(),
+                false => task.waits,
+            } })
     });
     Ok(json!({
         "projects": projects.iter().map(|(p, title)| json!({ "id": p.project_id, "name": title,
@@ -471,6 +474,64 @@ fn texts(asked: &Value, name: &str) -> Result<Vec<String>, SeiError> {
     let all = asked[name].as_array().into_iter().flatten();
     let all: Option<Vec<_>> = all.map(|one| Some(one.as_str()?.to_owned())).collect();
     all.ok_or_else(|| invalid(format!("{name} is a list of texts")))
+}
+
+async fn look_later(
+    store: &StorePool,
+    session: &DelegatedSession,
+    redactor: &Arc<Redactor>,
+    projects: &[Project],
+    asked: &Value,
+) -> Result<Value, SeiError> {
+    let named = |name: &str| {
+        asked[name]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let work = match named("work") {
+        Some(id) => Some(id.parse().map_err(|_| invalid("name the work by its ID"))?),
+        None => None,
+    };
+    let project = match work {
+        Some(_) => None,
+        None => Some(one_of(projects, asked)?),
+    };
+    let wait = json!({ "condition": asked["condition"], "until": asked["until"] });
+    let wait = serde_json::from_value(wait)
+        .map_err(|e| invalid(format!("Sei cannot wait for this: {e}")))?;
+    let later = LookLater {
+        work,
+        project,
+        about: redactor.all(named("about").unwrap_or_default()).text,
+        wait,
+        asked: asked["asked"] == true,
+    };
+    let key = canonical(asked)?;
+    let turn = session.physical_session_id;
+    let looking = store.look_later(turn, &key, &later).await?;
+    let id = &looking.duty_id;
+    let say = match (looking.asks, later.asked) {
+        (true, _) => {
+            "You looked at this several times in a row, so the user is asked whether you go on. Do nothing \
+             about it until then."
+                .to_owned()
+        }
+        (false, true) => format!(
+            "Tell the user in one line what you wait for, until when, and that `sei tasks cancel {id}` ends it."
+        ),
+        (false, false) => "You are woken once. Until then nobody looks.".to_owned(),
+    };
+    Ok(
+        json!({ "state": if looking.asks { "asks the user" } else { "waiting" }, "duty_id": id,
+        "work": looking.work_item_id, "until": looking.until, "note": say }),
+    )
+}
+
+/// The same request twice in one turn is one.
+fn canonical(asked: &Value) -> Result<String, SeiError> {
+    sei_types::sanitize::canonical_content_sha256(asked)
+        .map_err(|e| invalid(format!("this cannot be read: {e}")))
 }
 
 async fn propose(

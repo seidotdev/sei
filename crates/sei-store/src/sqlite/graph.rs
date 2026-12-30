@@ -725,7 +725,8 @@ pub(super) fn cancel(tx: &Transaction<'_>, id: &str) -> Result<()> {
         &format!("UPDATE work_items SET cancel_at=coalesce(cancel_at,{NOW}) WHERE id=?"),
         [id],
     )?;
-    cancel_some(tx, id).map(drop)
+    cancel_some(tx, id)?;
+    duties::given_up(tx, id)
 }
 
 /// Close the innermost Tasks of what is being cancelled. One whose turn has not ended stays open.

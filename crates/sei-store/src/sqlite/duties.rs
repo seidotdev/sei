@@ -4,7 +4,7 @@
 mod wait;
 
 use super::{
-    Result, StoreError, StorePool, authorization, bots, feed, graph, handoff, patrols,
+    Result, StoreError, StorePool, authorization, bots, feed, graph, handoff, origins, patrols,
     project::{NOW, new_id},
     queue,
     runs::{self, Check},
@@ -16,11 +16,16 @@ use sei_types::{
     id::{AgentId, GateId, PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        DutyStore, DutyWait, DutyWake, GoOn, Heard, StoreCaller, StoreResult, WaitOrigin, Woken,
+        DutyStore, DutyWait, DutyWake, GoOn, Heard, LookLater, Looking, StoreCaller, StoreResult,
+        WaitOrigin, Woken,
     },
 };
 use serde_json::json;
 use std::time::Duration;
+
+pub(super) use wait::{PROMISE, given_up, waits};
+
+const BLIND: &str = "its Bot may not see any more what this was about; let another Bot lead the work, or deny it, and nobody waits for it any longer";
 
 /// How long a lead has.
 // shortcut: a guess; measure how long they take in real use before it is changed.
@@ -406,10 +411,11 @@ pub(super) fn turn_ended(
                 (None, _) if kind == "patrol" => {
                     nothing_new(tx, &duty, &of.1)?.map(|seen| ("summary", seen))
                 }
-                (None, _) => None,
+                (None, _) => wait::nothing_new(tx, &duty, &of.1)?.map(|seen| ("summary", seen)),
             };
             if let Some((kind, by)) = how {
                 follow(tx, &duty, kind, &by)?;
+                wait::too_late(tx, &duty)?;
                 dealt = true;
             }
         }
@@ -463,16 +469,18 @@ fn still_fails(db: &Connection, task: &str) -> Result<bool> {
         .exists([task])?)
 }
 
+/// Nothing came up in the Goal of the duty `d` since it was read, or is left to be done there.
+const QUIET: &str = "NOT EXISTS(SELECT 1 FROM work_items w JOIN work_items t ON t.goal_id=coalesce(w.goal_id,w.id) JOIN runs r ON r.task_id=t.id
+      WHERE w.id=d.work_item_id AND r.ended_at>=d.read_at)
+    AND NOT EXISTS(SELECT 1 FROM work_items w JOIN work_items t ON coalesce(w.goal_id,w.id) IN (t.id,t.goal_id) JOIN coordination_duties o ON o.work_item_id=t.id
+      WHERE w.id=d.work_item_id AND o.duty_kind='exception' AND o.status IN ('awaiting_fulfillment','escalated'))";
+
 /// What shows that a check found nothing to do, though its turn said nothing: that it looked, and
 /// that nothing came up after that or is left to be done.
 fn nothing_new(tx: &Transaction<'_>, duty: &str, turn: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row(
-            "SELECT json_object('looked_at',d.read_at,'turn',?2) FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id
-             WHERE d.id=?1 AND d.pending_recheck=0
-               AND NOT EXISTS(SELECT 1 FROM work_items t JOIN runs r ON r.task_id=t.id WHERE t.goal_id=w.goal_id AND r.ended_at>=d.read_at)
-               AND NOT EXISTS(SELECT 1 FROM coordination_duties o JOIN work_items t ON t.id=o.work_item_id
-                 WHERE w.goal_id IN (t.id,t.goal_id) AND o.duty_kind='exception' AND o.status IN ('awaiting_fulfillment','escalated'))",
+            &format!("SELECT json_object('looked_at',d.read_at,'turn',?2) FROM coordination_duties d WHERE d.id=?1 AND d.pending_recheck=0 AND {QUIET}"),
             (duty, turn),
             |r| r.get(0),
         )
@@ -531,7 +539,9 @@ fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
     let lead = bots::speaking(tx, turn)?;
     let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
         .prepare_cached(&format!(
-            "SELECT w.id,{},CASE WHEN d.duty_kind='follow_up' THEN json_object('reason',d.wake_reason,'watch',json(d.watch_json),'matched_at',d.matched_at) ELSE d.wake_reason END,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
+            "SELECT w.id,{},CASE WHEN d.duty_kind='follow_up' THEN json_object('reason',d.wake_reason,'watch',json(d.watch_json),'matched_at',d.matched_at,
+                 'asked',json(iif(d.origin_kind IN ('owner','device'),'true','false')),'last_heard',(SELECT max(c.response_json->>'$.at')
+                   FROM rpc_idempotency_receipts c WHERE c.kind='webhook_replay' AND c.caller_key=d.watch_json->>'$.condition.channel' AND json_type(c.response_json)='object')) ELSE d.wake_reason END,iif(d.duty_kind='patrol',NULL,d.members_json),iif(w.origin_role<>'owner',NULL,w.bound_agent_id),max(d.since_seq,w.context_reset_seq),
                iif(d.duty_kind='patrol',w.objective_md,NULL),d.id,d.read_at IS NOT NULL
              FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE {OF_TURN} ORDER BY d.read_at IS NOT NULL,d.woken_at,d.id",
             bots::TITLE_FOR_BOT
@@ -713,7 +723,7 @@ fn goes_on(tx: &Transaction<'_>, turn: &str, task: WorkItemId) -> Result<()> {
         &format!("UPDATE coordination_duties SET go_at={NOW} WHERE id=?"),
         [duty],
     )?;
-    super::origins::also(tx, &lead, turn, &id)
+    origins::also(tx, &lead, turn, &id)
 }
 
 /// The Tasks that a lead wants to go on, once its turn is over.
@@ -757,6 +767,7 @@ fn follow(tx: &Transaction<'_>, duty: &str, kind: &str, by: &str) -> Result<()> 
         &format!("UPDATE coordination_duties SET status='fulfilled',fulfillment_kind=?,fulfillment_ref=?,deadline_at=NULL,left_ms=NULL,updated_at={NOW} WHERE id=?"),
         (kind, by, duty),
     )?;
+    wait::kept(tx, duty, "completed")?;
     patrols::over(tx, duty)
 }
 
@@ -817,10 +828,10 @@ pub(super) fn next(db: &Connection) -> Result<Option<String>> {
         &format!("SELECT min(at) FROM (
          SELECT min(next_delivery_at) AS at FROM coordination_duties WHERE duty_kind='follow_up'
            AND status='watching_batch' AND suspended_reason IS NULL
-         UNION ALL SELECT {NOW} WHERE EXISTS(SELECT 1 FROM coordination_duties WHERE {})
+         UNION ALL SELECT {NOW} WHERE EXISTS(SELECT 1 FROM coordination_duties WHERE {} OR {})
          UNION ALL SELECT min(CASE WHEN {IN_VAIN} OR (d.admitted_ref IS NULL AND d.next_delivery_at>{NOW})
            THEN min(d.deadline_at,d.next_delivery_at) ELSE d.deadline_at END)
-         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL AND NOT {STARTS})", wait::STOPPED),
+         FROM coordination_duties d WHERE d.status='awaiting_fulfillment' AND d.deadline_at IS NOT NULL AND NOT {STARTS})", wait::STOPPED, wait::LOST),
         [],
         |r| r.get(0),
     )?)
@@ -828,22 +839,21 @@ pub(super) fn next(db: &Connection) -> Result<Option<String>> {
 
 /// A person answered: wake the lead for it once more, or let it be.
 pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<()> {
-    let stopped: Option<bool> = tx
+    let stopped: Option<(bool, bool)> = tx
         .query_row(
             &format!(
-                "SELECT d.suspended_reason IS NOT NULL OR (w.project_id IS NOT NULL AND {}) FROM coordination_duties d
+                "SELECT d.duty_kind='follow_up',d.suspended_reason IS NOT NULL OR (w.project_id IS NOT NULL AND {}) FROM coordination_duties d
                  JOIN work_items w ON w.id=d.work_item_id WHERE d.id=? AND d.status='escalated'",
                 bots::UNBOUND.0
             ),
             [duty],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     match (stopped, again) {
         (None, _) => Err(StoreError::Reconcile),
-        (Some(true), true) => Err(StoreError::CannotRun(
-            "its Bot may not see any more what this was about; let another Bot lead the work, or deny it, and nobody waits for it any longer",
-        )),
+        (Some((true, _)), true) => wait::resume(tx, duty),
+        (Some((false, true)), true) => Err(StoreError::CannotRun(BLIND)),
         (_, true) => wake(tx, duty, "somebody asked for it again"),
         (_, false) => {
             tx.execute(
@@ -852,6 +862,7 @@ pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<
                 ),
                 [duty],
             )?;
+            wait::kept(tx, duty, "archived")?;
             patrols::over(tx, duty)
         }
     }
@@ -877,6 +888,23 @@ impl DutyStore for StorePool {
     ) -> StoreResult<String> {
         let key = key.to_owned();
         self.queued(move |tx| wait::register(tx, &key, &work.to_string(), origin, wait))
+            .await
+    }
+
+    async fn look_later(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        asked: &LookLater,
+    ) -> StoreResult<Looking> {
+        let (key, asked) = (key.to_owned(), asked.clone());
+        self.queued(move |tx| wait::look_later(tx, turn, &key, &asked))
+            .await
+    }
+
+    async fn unwatch(&self, caller: &StoreCaller, key: &str, duty: &str) -> StoreResult<String> {
+        let (caller, key, duty) = (caller.clone(), key.to_owned(), duty.to_owned());
+        self.queued(move |tx| wait::unwatch(tx, &caller, &key, &duty))
             .await
     }
 

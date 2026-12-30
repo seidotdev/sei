@@ -223,7 +223,14 @@ async fn listen(shared: Arc<Shared>, at: SocketAddr) {
     }
 }
 
-async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCode, StatusCode> {
+/// A service often tells of one thing in several notices. They are looked at together after this.
+// shortcut: a guess; measure how far apart real ones come before it is changed.
+const TOGETHER: Duration = Duration::from_secs(2);
+
+async fn notice(
+    shared: &Arc<Shared>,
+    request: Request<Incoming>,
+) -> Result<StatusCode, StatusCode> {
     let id = request.uri().path().strip_prefix("/hook/");
     let id: ConnectorId = (id.and_then(|id| id.parse().ok())).ok_or(StatusCode::NOT_FOUND)?;
     // For which project it is, and with which key, changes in one step.
@@ -270,7 +277,11 @@ async fn notice(shared: &Shared, request: Request<Incoming>) -> Result<StatusCod
         Ok(fact) => {
             // Also one that starts nothing may be what a Bot waits for.
             if !matches!(fact, EventFact::Known) {
-                shared.alarm.notify_one();
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(TOGETHER).await;
+                    shared.alarm.notify_one();
+                });
             }
             Ok(StatusCode::ACCEPTED)
         }

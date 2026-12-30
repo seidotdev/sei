@@ -113,13 +113,25 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 Some(agent) => gates::place(db, agent)?,
                 None => None,
             };
-            let details = json!({ "requests": asked["requests"], "run_id": asked["run_id"],
-                "duty_id": asked["duty_id"], "target_env": place });
-            let yes = match asked["requests"][0]["tool"] == QUESTION {
-                true => "Answer, in the note",
-                false => "Approve once",
+            let about: Option<String> = match asked["duty_id"].as_str() {
+                Some(duty) => db
+                    .query_row(
+                        "SELECT watch_json->>'$.about' FROM coordination_duties WHERE id=?",
+                        [duty],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                None => None,
             };
-            let options = vec![option("approve", yes, None), option("deny", "Deny", None)];
+            let details = json!({ "requests": asked["requests"], "run_id": asked["run_id"],
+                "duty_id": asked["duty_id"], "target_env": place, "about": about });
+            let (yes, no) = match () {
+                () if asked["duty_id"].is_string() => ("Have it looked at again", "Let it be"),
+                () if asked["requests"][0]["tool"] == QUESTION => ("Answer, in the note", "Deny"),
+                () => ("Approve once", "Deny"),
+            };
+            let options = vec![option("approve", yes, None), option("deny", no, None)];
             (options, details, waiting_for(db, task.as_deref())?)
         };
         cards.push(versioned(FeedCard {

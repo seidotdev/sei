@@ -79,6 +79,8 @@ pub(crate) fn read(
                 link: String::new(),
                 said: None,
                 pushed: None,
+                result: None,
+                happened: None,
                 at,
                 body,
             })
@@ -154,6 +156,25 @@ fn github(event: &str, delivery: &str, body: Value, at: String) -> Option<Channe
         "/check_suite/conclusion",
         "/workflow_run/conclusion",
     ]);
+    // Only now can it be told whether a pull request that was closed was merged.
+    let merged = (kind == "pull_request.closed").then(|| body.pointer("/pull_request/merged"));
+    let how = match merged.flatten().and_then(Value::as_bool) {
+        Some(true) => Some("merged".to_owned()),
+        Some(false) => Some("not_merged".to_owned()),
+        None => Some(result.clone()).filter(|result| !result.is_empty()),
+    };
+    let ended = kind == "pull_request.closed" || kind.ends_with(".completed");
+    let happened = first(&[
+        "/check_run/completed_at",
+        "/check_suite/updated_at",
+        "/workflow_run/updated_at",
+        "/pull_request/merged_at",
+        "/pull_request/closed_at",
+    ]);
+    // One of the future is no time that it happened at.
+    let happened = (happened.parse::<jiff::Timestamp>().ok())
+        .map(|at| format!("{at:.3}"))
+        .filter(|happened| ended && *happened <= at);
     if !result.is_empty() {
         title = format!("{title}: {result}");
     }
@@ -195,6 +216,8 @@ fn github(event: &str, delivery: &str, body: Value, at: String) -> Option<Channe
             .find_map(text)
             .map(Into::into),
         pushed: pushed.map(Into::into),
+        result: how,
+        happened,
         at,
         kind,
         body,

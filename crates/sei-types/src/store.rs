@@ -2904,6 +2904,8 @@ pub struct WorkItemView {
     /// It works without seeing what others found who are asked the same.
     pub apart: bool,
     pub needs: Vec<Need>,
+    /// What Sei waits for on its behalf, or on that of a Goal's Tasks.
+    pub waits: Vec<WaitView>,
 }
 
 /// One result that a Task works from, in the version that somebody chose.
@@ -3588,6 +3590,11 @@ pub struct ChannelEvent {
     pub said: Option<String>,
     /// The commit that is there now, if somebody pushed.
     pub pushed: Option<String>,
+    /// How it came out, in the word of the service, such as `success`; of a pull request that was
+    /// closed `merged` or `not_merged`.
+    pub result: Option<String>,
+    /// When the service says that it happened. It may tell of it much later.
+    pub happened: Option<String>,
     pub at: String,
     pub body: Value,
 }
@@ -3615,6 +3622,10 @@ pub struct EventView {
     /// `started` or `suggested`, or why nothing came of it: `no_rule`, `no_match`, `own`, `bot`,
     /// `told_before` or `too_many`.
     pub became: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub happened: Option<String>,
 }
 
 /// An answer that was approved, and what became of each part.
@@ -4759,6 +4770,9 @@ pub enum WaitFor {
         channel: String,
         thread: String,
         event: String,
+        /// Only one that came out like this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
         since: String,
     },
     Workflow {
@@ -4780,6 +4794,42 @@ pub enum WaitOrigin {
     Bot(AgentId),
 }
 
+/// A Bot wants to look at something again later.
+#[derive(Clone, Debug, Serialize)]
+pub struct LookLater {
+    /// The Goal or the Task that it is for. Without one, the user must have asked.
+    pub work: Option<crate::id::WorkItemId>,
+    pub project: Option<crate::id::ProjectId>,
+    /// In a few words, what it is.
+    pub about: String,
+    pub wait: DutyWait,
+    /// The user asked in this turn to be told.
+    pub asked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looking {
+    pub duty_id: String,
+    pub work_item_id: String,
+    pub until: String,
+    /// It looked at the same so often that the user decides whether it goes on.
+    pub asks: bool,
+}
+
+/// Something that Sei waits for, to have a Bot look then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WaitView {
+    pub duty_id: String,
+    pub work_item_id: String,
+    pub about: Option<String>,
+    pub condition: Value,
+    pub until: String,
+    /// The user asked to be told. Otherwise the Bot wants to look by itself.
+    pub asked: bool,
+    /// `waits`, `due`, `asks` while the user has to decide, or `stopped`.
+    pub state: String,
+}
+
 /// Who follows up on what was sent out. Nothing here starts a run of a Goal.
 pub trait DutyStore {
     /// Hand one duty the current lead read to the host in the same transaction.
@@ -4797,6 +4847,15 @@ pub trait DutyStore {
         origin: WaitOrigin,
         wait: DutyWait,
     ) -> StoreResult<String>;
+    /// The Bot whose turn this is looks again later, and nobody does until then.
+    async fn look_later(
+        &self,
+        turn: PhysicalSessionId,
+        key: &str,
+        asked: &LookLater,
+    ) -> StoreResult<Looking>;
+    /// Wait for it no longer. Returns the work that it was for.
+    async fn unwatch(&self, caller: &StoreCaller, key: &str, duty: &str) -> StoreResult<String>;
     /// Watch over `tasks`, parts of `work_item`, before the first of them runs. Its lead is woken
     /// once, when all of them came back, and at once for each that failed. Returns the batch.
     async fn watch_batch(

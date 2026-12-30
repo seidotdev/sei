@@ -121,6 +121,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.allow` | command | `automation.manage` * | `work_item_id`, `days?` | Let a check suggest work by itself for so many days |
 | `work_item.complete` | command | `automation.manage` * | `work_item_id` | Accept what it delivered |
 | `work_item.cancel` | command | `automation.manage` * | `work_item_id` | End it without a result |
+| `work_item.unwatch` | command | `automation.manage` * | `duty_id` | End something that a Bot looks at later. A Task has these in `waits` |
 | `work_item.end` | command | `automation.manage` * | `work_item_id` | End a Goal that goes on until you end it |
 | `work_item.look` | command | `automation.manage` * | `work_item_id` | Say that you looked at a Goal that stands still |
 | `work_item.lead` | command | `automation.manage` * | `work_item_id`, `bot`, `seen?` | Give it to another Bot. Without `seen`, only look at what would move. With the `seen` of that answer, do it |

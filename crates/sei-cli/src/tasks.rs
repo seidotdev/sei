@@ -322,7 +322,7 @@ pub enum Tasks {
         #[arg(long)]
         json: bool,
     },
-    /// Give a Task up. Its history stays.
+    /// Give a Task up. Its history stays. With the ID of something that is looked at later, only that ends.
     Cancel { task: String },
     /// Have a Task run by itself: at the times of a crontab, again and again after some time,
     /// once, or whenever something happened outside. A time that Sei was not running for is made up for within ten minutes, and once at
@@ -594,6 +594,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     println!("    checks came upon it {times} times");
                 }
                 used(&item["budget"], |told| println!("    {told}"));
+                for one in item["waits"].as_array().into_iter().flatten() {
+                    println!("    {}", later(one));
+                }
                 for one in item["deliveries"].as_array().into_iter().flatten() {
                     let to = text(one, "line");
                     let told = match text(one, "state") {
@@ -971,6 +974,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 }
             }
         }
+        Tasks::Cancel { task } if task.starts_with("dty_") => {
+            change(home, "work_item.unwatch", json!({ "duty_id": task })).await
+        }
         Tasks::Cancel { task } => {
             change(home, "work_item.cancel", json!({ "work_item_id": task })).await
         }
@@ -1176,6 +1182,31 @@ async fn change(home: &Path, method: &str, params: Value) -> Result<(), (u8, Str
             ),
         )),
     }
+}
+
+/// What a Bot looks at later, and until when.
+fn later(one: &Value) -> String {
+    let condition = &one["condition"];
+    let about = match one["about"].as_str() {
+        Some(about) => line(about),
+        None => match text(condition, "kind") {
+            "event" => line(&format!(
+                "{} {}",
+                text(condition, "thread"),
+                text(condition, "event")
+            )),
+            "workflow" => text(condition, "flow").to_owned(),
+            "completed" => "that this is done".to_owned(),
+            _ => "the time".to_owned(),
+        },
+    };
+    let state = match text(one, "state") {
+        "waits" => format!("waits for {about}, until {}", text(one, "until")),
+        "due" => format!("a Bot looks at {about} now"),
+        "asks" => format!("needs you: {about}, see `sei feed`"),
+        _ => format!("nobody looks at {about} any more, see `sei feed`"),
+    };
+    format!("{state}  {}", text(one, "duty_id"))
 }
 
 /// Tasks that wait for each other, and what somebody can do about it.

@@ -169,6 +169,20 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                  user has to allow it for each Task",
             );
         }
+        let condition = json!({ "type": "object", "required": ["kind"], "properties": {
+            "kind": { "type": "string",
+                "enum": ["time", "completed", "event", "workflow"],
+                "description": "`completed`: the work that this is for is done" },
+            "at": text("time: when to wake you"),
+            "channel": text("event: its ID in `channels` of sei_board"),
+            "thread": text("event: exactly as there, such as owner/name#12"),
+            "event": text("event: exactly as there, such as check_suite.completed. For a merge \
+                it is pull_request.closed"),
+            "result": text("event: only if it has to come out like this, such as `merged`, \
+                `not_merged`, `success` or `failure`. Without it you are woken however it comes out"),
+            "since": text("event: the earliest that counts"),
+            "flow": text("workflow: its `flow_id`"),
+        } });
         let side = schema(
             json!({
                 "goal": text("The Goal's ID"),
@@ -203,6 +217,12 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                     while the user had taken it over. One with `look_for` is a check: find out \
                     from this board whether its Goal needs something new, and suggest only that. If \
                     it needs nothing, there is nothing to say. Each has a `duty_id` for sei_followed_up. \
+                    One whose `why` has a `watch` is what you or the user wanted looked at later. Its `reason` is \
+                    `follow_up_hit` if that happened, with `came` for how it came out, and `follow_up_due` if its time \
+                    is over and Sei heard of nothing. With `asked` the user waits for an answer, so always give one: \
+                    what happened and when; or that it did not, but only if you know that; or else that you cannot \
+                    tell, when the channel was `last_heard`, and what the user can do. `follow_up_late` means that you \
+                    told them so before and that this came since: correct it once, if it changes anything. \
                     `remaining_unread_duties` is how many more \
                     did not fit: deal with these first, and you are woken for the rest. \
                     `report_left_out` marks a report that did not fit. With `more_channels` or `more_projects` you have \
@@ -380,24 +400,33 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                             "required": ["condition", "until"],
                             "properties": {
                                 "until": text("When you are woken at the latest"),
-                                "condition": { "type": "object", "required": ["kind"], "properties": {
-                                    "kind": { "type": "string",
-                                        "enum": ["time", "completed", "event", "workflow"],
-                                        "description": "`completed`: the work of this entry is done" },
-                                    "at": text("time: when to wake you"),
-                                    "channel": text("event: its ID in `channels` of sei_board"),
-                                    "thread": text("event: exactly as there, such as owner/name#12"),
-                                    "event": text("event: exactly as there, such as \
-                                        check_run.completed. A pull_request.closed also comes \
-                                        without a merge, so look then whether it was merged"),
-                                    "since": text("event: the earliest that counts"),
-                                    "flow": text("workflow: its `flow_id`"),
-                                } },
+                                "condition": condition,
                             } },
                         "through": text("If what you suggested or asked in this turn is what comes \
                             next for each of these: its `work_item_id` or `gate_id`. Then you \
                             need not say more") }),
                     &["duties"],
+                ),
+            },
+            Tool {
+                name: "sei_look_later",
+                description: "Look at something again later. Sei wakes you once, when it happened or at \
+                    `until`, and nothing runs or costs anything until then. Use it when the user wants to be \
+                    told of something, with `asked`, or when something that a Goal of yours needs is not \
+                    ready yet. It gives you no right to do anything then: suggest that as always. For an entry \
+                    of `waiting` use `wait` in sei_followed_up instead.",
+                schema: schema(
+                    json!({
+                        "about": text("In a few words, what you look at, such as `the merge of acme/api#12`"),
+                        "work": text("The ID of the Goal or the Task of yours that it is for"),
+                        "project": text("Without `work`, and only with `asked`: the project's ID, its exact \
+                            name, or its Git URL"),
+                        "asked": { "type": "boolean", "description": "The user asked for it in this turn, so they are told in any case" },
+                        "condition": condition.clone(),
+                        "until": text("When you are woken at the latest, RFC 3339 in UTC. If the user named \
+                            none, choose one that fits and tell them"),
+                    }),
+                    &["about", "condition", "until"],
                 ),
             },
             Tool {

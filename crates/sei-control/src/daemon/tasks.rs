@@ -322,6 +322,19 @@ pub(super) async fn change(
     Ok(done)
 }
 
+/// Wait no longer for what a Bot was to look at.
+pub(super) async fn unwatch(
+    shared: &View,
+    params: &Value,
+    key: Option<String>,
+) -> Result<Value, SeiError> {
+    let key = key.ok_or_else(|| invalid("a change needs an idempotency key"))?;
+    let duty = params["duty_id"].as_str().unwrap_or_default();
+    let work = (shared.store.unwatch(&StoreCaller::Host, &key, duty)).await?;
+    shared.alarm.notify_one();
+    Ok(json!({ "duty_id": duty, "work_item_id": work, "state": "cancelled" }))
+}
+
 /// Stop what still runs of a Task that is being cancelled. Returns the turns not seen to end.
 pub(super) async fn stop(shared: &Shared, id: WorkItemId) -> Result<Vec<Value>, SeiError> {
     cancel::tree(&shared.store, id, cancel::LIMIT, |session| {
@@ -853,6 +866,33 @@ fn awake() -> Option<Duration> {
     }
 }
 
+/// How long a machine that slept has to be up before a Bot looks at anything by itself.
+// shortcut: a guess; measure how long short wakes last before it is changed.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// Whether nobody is at a Mac that is only up for a moment, to fetch mail or keep a connection. It
+/// sleeps again soon, whatever runs then.
+async fn dozes() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let mut ask = tokio::process::Command::new("/usr/bin/pmset");
+    ask.args(["-g", "systemstate"]).kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(2), ask.output()).await {
+        Ok(Ok(said)) => without_screen(&String::from_utf8_lossy(&said.stdout)),
+        // Unknown must not keep a Bot from its work for good.
+        _ => false,
+    }
+}
+
+/// A Mac that is fully up can draw, also while its screen is off.
+fn without_screen(said: &str) -> bool {
+    let can = said
+        .lines()
+        .find_map(|line| line.split_once("Current System Capabilities are:"));
+    can.is_some_and(|(_, can)| !can.split_whitespace().any(|one| one == "Graphics"))
+}
+
 /// How long the machine slept in `wall`, of which it was `awake` for so long, or its clock was set
 /// forward. A timer that is only late is no sleep, and without an answer nothing is taken for one.
 fn asleep(wall: Duration, awake: Option<Duration>) -> Duration {
@@ -867,6 +907,8 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
         shared.alarm.notified().await;
     }
     let mut slept = Duration::ZERO;
+    // Until when it is not known whether the machine stays up.
+    let mut up: Option<SystemTime> = None;
     loop {
         let serving = shared.held.is_none() && shared.life.lock().unwrap().phase == Phase::Serving;
         let next = match serving {
@@ -885,7 +927,10 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
                         shared.store.slept(slept).await?;
                         slept = Duration::ZERO;
                     }
-                    due(&shared, std::mem::take(&mut left)).await
+                    if up.is_some_and(|up| up <= SystemTime::now()) && !dozes().await {
+                        up = None;
+                    }
+                    due(&shared, std::mem::take(&mut left), up.is_none()).await
                 };
                 let next = match looked.await {
                     Ok(next) => next,
@@ -918,7 +963,11 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
             let ran = awake()
                 .zip(from.1)
                 .and_then(|(now, then)| now.checked_sub(then));
-            slept += asleep(from.0.elapsed().unwrap_or_default(), ran);
+            let rested = asleep(from.0.elapsed().unwrap_or_default(), ran);
+            if !rested.is_zero() {
+                up = Some(SystemTime::now() + SETTLE);
+            }
+            slept += rested;
             if alarmed {
                 break;
             }
@@ -927,7 +976,11 @@ pub(super) async fn wake(shared: Arc<Shared>, mut left: Vec<DueStep>) {
 }
 
 /// Start what was `left` and what is due, and say how long the next one rests.
-async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration>, SeiError> {
+async fn due(
+    shared: &Arc<Shared>,
+    left: Vec<DueStep>,
+    steady: bool,
+) -> Result<Option<Duration>, SeiError> {
     let due = shared.store.due_steps(false).await;
     for step in left.into_iter().chain(due.iter().flatten().cloned()) {
         shared.update(|life| life.turns += 1);
@@ -945,13 +998,18 @@ async fn due(shared: &Arc<Shared>, left: Vec<DueStep>) -> Result<Option<Duration
     }
     due?;
     scheduled(shared).await?;
-    leads(shared).await?;
-    checks::look(shared).await?;
+    leads(shared, steady).await?;
+    if steady {
+        checks::look(shared).await?;
+    }
     race::look(shared).await?;
     review::look(shared).await?;
     flows::look(shared).await?;
     requests::look(shared).await?;
     attention::guess(shared).await?;
+    if !steady {
+        return Ok(Some(SETTLE));
+    }
     memory::look(shared).await?;
     let next = shared.store.next_wake().await?;
     Ok(next.map(|ms| Duration::from_millis(ms.max(0) as u64)))
@@ -1073,7 +1131,7 @@ pub(super) async fn schedule(
 }
 
 /// Start what a lead wants to go on, and wake each lead that something came back to.
-async fn leads(shared: &Arc<Shared>) -> Result<(), SeiError> {
+async fn leads(shared: &Arc<Shared>, steady: bool) -> Result<(), SeiError> {
     for next in shared.store.to_go_on().await? {
         let asked = json!({ "work_item_id": next.work_item_id, "background": true });
         // After a crash in between, it is still the same run.
@@ -1091,6 +1149,9 @@ async fn leads(shared: &Arc<Shared>) -> Result<(), SeiError> {
             }
         };
         shared.store.went_on(&next.duty_id, run.as_deref()).await?;
+    }
+    if !steady {
+        return Ok(());
     }
     let mut woken: Vec<_> = (shared.store.wake_leads().await?.into_iter())
         .map(|wake| wake.lead)
@@ -1139,8 +1200,18 @@ async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asleep, awake};
+    use super::{asleep, awake, without_screen};
     use std::time::Duration;
+
+    #[test]
+    fn a_mac_that_is_only_up_for_the_network_is_not_awake() {
+        let said =
+            |can: &str| format!("Current System Capabilities are: {can}\nCurrent Power State: 4\n");
+        assert!(without_screen(&said("CPU Disk Network ")));
+        assert!(!without_screen(&said("CPU Graphics Audio Network ")));
+        // Another version of the tool says it differently.
+        assert!(!without_screen("something else"));
+    }
 
     #[test]
     fn a_timer_that_was_only_late_is_no_sleep() {
