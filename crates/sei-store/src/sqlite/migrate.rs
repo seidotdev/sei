@@ -506,9 +506,11 @@ mod tests {
                 .unwrap()
         };
         // What a service named, what Sei named itself for it, and what it could be mistaken for.
-        db.execute_batch(r#"INSERT INTO connectors(id,kind,auth_ref,filter_config_json,created_at) VALUES('con_1','github','repo','{}','now');
+        db.execute_batch(r#"INSERT INTO connectors(id,kind,auth_ref,filter_config_json,created_at) VALUES('con_1','github','repo','{}','now'),('con_2','webhook','alerts','{}','now');
             INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at) VALUES
-              ('webhook_replay','con_1','event:own','channel.message','d','completed','{"at":"now"}','then'),
+              ('webhook_replay','con_1','event:own','channel.message','d','completed','{"kind":"push"}','then'),
+              ('webhook_replay','con_1','odd','channel.message','e','completed','{}','then'),
+              ('webhook_replay','con_2','one','channel.message','d','completed','{"kind":"push"}','then'),
               ('webhook_replay','con_1','event:k','channel.message','','completed','null','later');"#).unwrap();
         let before = snapshot(&db);
         install_schema(&mut db, 38).unwrap();
@@ -520,7 +522,16 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(kept, ["con_1 event:own then", "con_1/own event:k later"]);
+        assert_eq!(
+            kept,
+            [
+                "con_1 event:own then",
+                "con_1 odd then",
+                "con_2 one then",
+                "con_1/own event:k later",
+                "con_1/own body:push:d then"
+            ]
+        );
         db.execute("UPDATE work_items SET lifecycle='parked'", [])
             .unwrap();
         db.execute("UPDATE work_items SET lifecycle='open'", [])

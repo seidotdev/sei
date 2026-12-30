@@ -9608,6 +9608,24 @@ mod durable_waits {
         .channel_id
     }
 
+    /// A Task of the project that runs for all that the channel tells.
+    fn runs(s: &Space, channel: &str, key: &str, project: ProjectId) -> WorkItemId {
+        let task = s.add(&WorkItemDraft {
+            project_id: project,
+            ..task(s, key)
+        });
+        let when = Timing::Event {
+            channel: channel.into(),
+            kinds: vec![],
+            matches: Default::default(),
+        };
+        let run = json!({});
+        let to = WorkItemChange::Schedule(Some(Schedule { when, run }));
+        let key = format!("{key} runs");
+        block_on((s.pool).change_work_item(&StoreCaller::Host, &key, task, &to)).unwrap();
+        task
+    }
+
     fn ci(channel: &str) -> WaitFor {
         WaitFor::Event {
             channel: channel.into(),
@@ -9730,34 +9748,13 @@ mod durable_waits {
         let s = space();
         let bot = s.create(&draft("lead", &[s.a, s.b])).unwrap().id;
         let id = channel(&s, bot, s.a);
-        let runs = |key: &str, project| {
-            let task = s.add(&WorkItemDraft {
-                project_id: project,
-                ..task(&s, key)
-            });
-            let when = Timing::Event {
-                channel: id.clone(),
-                kinds: vec![],
-                matches: Default::default(),
-            };
-            let run = json!({});
-            let to = WorkItemChange::Schedule(Some(Schedule { when, run }));
-            block_on((s.pool).change_work_item(
-                &StoreCaller::Host,
-                &format!("{key} runs"),
-                task,
-                &to,
-            ))
-            .unwrap();
-            task
-        };
         let told = |delivery: &str, key: &str| {
             let to = s.as_now(id.parse().unwrap());
             block_on(s.pool.event(&to, &happens(delivery, key, "push"))).unwrap()
         };
         let tell = |key: &str| told(key, key);
         assert_eq!(tell("early"), EventFact::Ignored);
-        let (old, new) = (runs("old", s.a), runs("new", s.b));
+        let (old, new) = (runs(&s, &id, "old", s.a), runs(&s, &id, "new", s.b));
         assert_eq!(tell("one"), EventFact::Runs(2));
         assert_eq!(channel(&s, bot, s.b), id);
         assert_eq!(tell("two"), EventFact::Runs(1));
@@ -9784,6 +9781,40 @@ mod durable_waits {
         assert_eq!(tell("three"), EventFact::Runs(1));
         assert!(view_of(&s, old).schedule.unwrap().next_run_at.is_some());
         assert!(view_of(&s, new).schedule.unwrap().stopped_at.is_some());
+    }
+
+    #[test]
+    fn an_upgrade_asks_about_tasks_of_other_projects_and_knows_what_came_of_nothing() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a, s.b])).unwrap().id;
+        let id = channel(&s, bot, s.a);
+        let tell = |new: &ChannelEvent| {
+            let to = s.as_now(id.parse().unwrap());
+            block_on(s.pool.event(&to, new)).unwrap()
+        };
+        let early = happens("early", "early", "push");
+        assert_eq!(tell(&early), EventFact::Ignored);
+        let (own, other) = (runs(&s, &id, "own", s.a), runs(&s, &id, "other", s.b));
+        // Such a Space has no names that Sei gave to what came of nothing.
+        let old = "DELETE FROM rpc_idempotency_receipts WHERE caller_key LIKE '%/own'";
+        s.db().execute(old, []).unwrap();
+        let sql = include_str!("../migrations/0038_follow_up.sql");
+        let (rows, _) = sql.split_once("-- Keep every").unwrap();
+        s.db().execute_batch(rows).unwrap();
+
+        let cards = block_on(s.pool.cards(None)).unwrap();
+        let asked: Vec<_> = (cards.iter().filter(|card| card.kind == "stopped"))
+            .map(|card| card.card_id.clone())
+            .collect();
+        assert_eq!(asked, [other.to_string()]);
+        let again = ChannelEvent {
+            delivery: "again".into(),
+            ..early
+        };
+        assert_eq!(tell(&again), EventFact::Known);
+        assert!(view_of(&s, own).schedule.unwrap().next_run_at.is_none());
+        assert_eq!(tell(&happens("new", "new", "push")), EventFact::Runs(1));
+        assert!(view_of(&s, own).schedule.unwrap().next_run_at.is_some());
     }
 
     #[test]

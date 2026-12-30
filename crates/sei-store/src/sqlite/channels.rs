@@ -276,7 +276,12 @@ fn event(tx: &Transaction<'_>, came: &ChannelView, new: &ChannelEvent) -> Result
     let known = !first(tx, &id.to_string(), &new.delivery, &digest)?;
     // Whatever comes of it: another webhook that tells of the same, or another project that the
     // channel is for by then, gets nothing new by that.
-    let again = !first(tx, &ours(id), &format!("event:{}", new.key), "")?;
+    let mut again = !first(tx, &ours(id), &format!("event:{}", new.key), "")?;
+    // From before an upgrade there may be only what it said.
+    let said = format!("body:{}:{digest}", short(&new.kind, 200));
+    again |= tx
+        .prepare_cached("SELECT 1 FROM rpc_idempotency_receipts WHERE kind='webhook_replay' AND caller_key=? AND idempotency_key=?")?
+        .exists((ours(id), said))?;
     if !here {
         return Ok(EventFact::Ignored);
     }

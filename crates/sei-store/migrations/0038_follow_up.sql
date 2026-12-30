@@ -5,6 +5,18 @@ UPDATE connectors SET filter_config_json=json_set(filter_config_json,'$.since',
 UPDATE rpc_idempotency_receipts SET caller_key=caller_key||'/own'
 WHERE kind='webhook_replay' AND json_type(response_json)='null'
   AND caller_key IN (SELECT id FROM connectors WHERE kind IN ('github','webhook'));
+-- What came of nothing left no such name, but what it said is known. GitHub says the same again when
+-- it tells of the same. Another service may say the same of two things.
+INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
+SELECT r.kind,r.caller_key||'/own','body:'||(r.response_json->>'$.kind')||':'||r.payload_sha256,r.method,'','completed','null',max(r.expires_at)
+FROM rpc_idempotency_receipts r JOIN connectors c ON c.id=r.caller_key AND c.kind='github'
+WHERE r.kind='webhook_replay' AND r.response_json->>'$.kind' IS NOT NULL GROUP BY 2,3;
+-- Nobody knows whether a Task is to run for a channel of another project, or the channel went there
+-- since. Whoever wants that says so.
+UPDATE work_items SET next_run_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),event_match_key=NULL,
+    trigger_config_json=json_set(json_remove(trigger_config_json,'$.events','$.waits'),'$.stopped',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+WHERE lifecycle='open' AND trigger_kind='webhook' AND trigger_config_json->>'$.stopped' IS NULL
+  AND EXISTS(SELECT 1 FROM connectors c WHERE c.id=work_items.event_match_key AND c.filter_config_json->>'$.project' IS NOT work_items.project_id);
 
 -- Keep every outstanding admission, stopped clock and delivery count.
 DROP TRIGGER trg_work_items_duty_lead;
