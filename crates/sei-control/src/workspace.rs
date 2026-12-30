@@ -53,6 +53,22 @@ async fn blocking<T: Send + 'static>(
         .map_err(io_error)
 }
 
+/// How many checkouts are made at once. More at a time take as long in all, and each one longer:
+/// 16 of 10,000 files each took 16 s one by one, 6 s with 4 at a time and 6 s with 16.
+static MAKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Make a checkout once there is room. It keeps its place to the end, also if nobody waits for it.
+async fn making<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, SeiError> {
+    let place = MAKING.acquire().await.expect("it is never closed");
+    blocking(move || {
+        let _place = place;
+        f()
+    })
+    .await
+}
+
 /// What the repository's configuration allows in a checkout.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -357,14 +373,14 @@ impl Workspaces {
         );
         let checkouts = match kind {
             CheckoutKind::Worktree if sandbox => {
-                vec![blocking(move || sandbox::create(&repo, &wt, &b, &bs)).await?]
+                vec![making(move || sandbox::create(&repo, &wt, &b, &bs)).await?]
             }
             CheckoutKind::Worktree => vec![
-                blocking(move || checkout::create_worktree(&repo, &template, &wt, &b, &bs)).await?,
+                making(move || checkout::create_worktree(&repo, &template, &wt, &b, &bs)).await?,
             ],
             CheckoutKind::TaskFolder => {
                 let made =
-                    blocking(move || checkout::create_task_folder(&wt, &sources, &b, &bs)).await?;
+                    making(move || checkout::create_task_folder(&wt, &sources, &b, &bs)).await?;
                 made.into_iter().map(|(_, created)| created).collect()
             }
             _ => Vec::new(),
@@ -494,7 +510,7 @@ impl Workspaces {
             trial.root.clone(),
             trial.branch.clone(),
         );
-        let made = blocking(move || match sandbox {
+        let made = making(move || match sandbox {
             true => sandbox::create(&repo, &at, &branch, &commit),
             false => checkout::create_worktree(&repo, &template, &at, &branch, &commit),
         });
@@ -887,4 +903,33 @@ fn unix_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn only_so_many_checkouts_are_made_at_once_also_when_nobody_waits_for_them() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let one = || {
+            making(|| {
+                MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                NOW.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+        // These begin, and then whoever asked for them goes away.
+        for _ in 0..4 {
+            let soon = std::time::Duration::from_millis(5);
+            assert!(tokio::time::timeout(soon, one()).await.is_err());
+        }
+        futures_util::future::try_join_all((0..12).map(|_| one()))
+            .await
+            .unwrap();
+        assert_eq!(MOST.load(Ordering::SeqCst), 4);
+    }
 }

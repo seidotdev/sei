@@ -6636,9 +6636,7 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     s.give_back(&held).unwrap();
     let turn = s.woken(one);
     let id = turn.physical_session_id;
-    block_on(s.pool.woken_for(id, Default::default()))
-        .unwrap()
-        .0;
+    block_on(s.pool.woken_for(id, Default::default())).unwrap();
     block_on(s.pool.goes_on(id, work)).unwrap();
     s.end(&turn, Outcome::Succeeded);
     assert_eq!(block_on(s.pool.to_go_on()).unwrap().len(), 1);
