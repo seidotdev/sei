@@ -812,11 +812,8 @@ pub(super) fn stopped(db: &Connection) -> Result<Vec<FeedCard>> {
             kind: "channel".into(),
             version: String::new(),
             needs_you: true,
-            title: format!(
-                "{} ({}) is stopped: {NOT_SEI}",
-                name(&channel.kind),
-                channel.credential
-            ),
+            // Not the name of its credential: whoever sees the project may not see that.
+            title: format!("{} is stopped: {NOT_SEI}", name(&channel.kind)),
             project_id: channel.project_id.map(|id| id.to_string()),
             work_item_id: None,
             session_id: None,

@@ -3060,6 +3060,8 @@ fn no_channel_can_be_given_to_sei_itself() {
     let told = || s.cards().into_iter().find(|card| card.kind == "channel");
     let card = told().unwrap();
     assert!(card.needs_you && card.title.contains("add it again"));
+    assert_eq!(card.card_id, id.to_string());
+    assert!(!format!("{card:?}").contains("chat"), "its credential");
     assert_eq!(take("2", "second"), None);
     let tell = || block_on(s.pool.event(id, &happens("push", "k", "push"))).unwrap();
     let events = || block_on(s.pool.events(id, 9)).unwrap().len();
