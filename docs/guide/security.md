@@ -125,7 +125,17 @@ Cloning or opening a third-party repository never auto-executes hidden code:
 Explicit grants are always the sole source of execution authority — standing approvals bind to a specific Bot, scope, and model, and automatic quota failover only rotates between authorized sibling accounts of the same model and data destination. Routine in-turn tool permissions inside a pre-authorized capability and budget envelope are checked deterministically by the host with zero model calls. Sensitive actions — such as destructive shell commands, external network sends (distinct from opening a PR to an already-authorized repository under explicit outbound grants), or merging to protected branches — pause automatically and send an **Approval Card** to your **Feed**. Nothing proceeds until you approve it on desktop or mobile (or explicitly sign a bounded standing policy scoped to named paths, passing checks, budget caps, and instant revocation). Lock-screen and watch approvals are limited to low-risk cards; merges always require an in-app biometric unlock.
 
 ### 6. Offline, Privacy-First & User-Owned Observability
-Sei ships with **zero default telemetry** and never shows startup ads or promotional prompts. Should a later version share how its features are used, it [tells you first, and any one ban stops it](../cli/commands.md#product-telemetry). Vendor CLIs have their own telemetry settings. Sei preserves [explicit opt-outs](../cli/commands.md#where-time-and-tokens-went) from the environment that started the daemon or Worker. These settings do not block requests to your model provider. You can run completely air-gapped or offline with local models:
+Sei ships with **zero default telemetry** and never shows startup ads or promotional prompts. Should a later version share how its features are used, it [tells you first, and any one ban stops it](../cli/commands.md#product-telemetry). Vendor CLIs have their own telemetry settings. Sei preserves [explicit opt-outs](../cli/commands.md#where-time-and-tokens-went) from the environment that started the daemon or Worker. These settings do not block requests to your model provider. Each of these is separate, and turning off one says nothing about the others:
+
+| What goes out by itself | To whom | When |
+|---|---|---|
+| Product telemetry | The makers of Sei | Never in this version. [What a later one would share](../cli/commands.md#product-telemetry) |
+| Connections of your devices | The [relay](../relay.md) that you chose, and with it a server that tells your address | Only while a relay is set. What goes through it is encrypted |
+| Updates | — | Sei looks for none by itself in this version |
+| What agents ask, and what their CLIs report | The providers of your coding CLIs | While they run. Their own settings and policies apply |
+| Your own monitoring | The collector that you name | Only if you turn it on, see below |
+
+You can run completely air-gapped or offline with local models:
 
 ```bash
 sei daemon start --offline

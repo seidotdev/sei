@@ -13,6 +13,8 @@ cargo install --locked --git https://github.com/seidotdev/sei sei-cli
 sei --version
 ```
 
+This version sends nothing about you to the makers of Sei. A later one that does [tells you before it begins](../cli/commands.md#product-telemetry), also after an upgrade. To rule it out for good, set `SEI_TELEMETRY=0` before the first start, or put `telemetry = false` in `/etc/sei/policy.toml` for everybody on the machine.
+
 ## Windows
 
 Sei runs in WSL 2, the Linux that is part of Windows. There is no version that runs on Windows itself.
