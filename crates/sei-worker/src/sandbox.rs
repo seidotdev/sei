@@ -628,7 +628,8 @@ fn fill(
     let base = (!alone).then(|| format!("+{commit}:refs/sei/base/{}", sandbox.key()));
     let all = "+refs/remotes/origin/*:refs/remotes/origin/*";
     let refs: Vec<&str> = base.as_deref().into_iter().chain([all]).collect();
-    fetch(&mirror, &mirror, source, &refs)?;
+    // Not by its whole path: Git on Windows does not take one that begins with `\\?\`.
+    fetch(&mirror, Path::new("."), source, &refs)?;
     let outside = sandbox.dir.join(OUTSIDE);
     fs::write(&outside, "Nothing in this sandbox can read this.\n")?;
     let filled = populate(sandbox, source, &mirror, (&commit, branch), alone);

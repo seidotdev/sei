@@ -556,7 +556,8 @@ fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
     let home = dir.path().join("space");
     let run = |args: &[&str]| sei(None, &home, args);
     let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(run(&["daemon", "start"]).status.success());
+    let started = run(&["daemon", "start"]);
+    assert!(started.status.success(), "{started:?}");
     let copy = dir.path().join("copy.db");
     let backup = ["daemon", "db", "backup", copy.to_str().unwrap()];
     let made = run(&backup);
