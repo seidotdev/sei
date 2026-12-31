@@ -18,6 +18,7 @@ mod purge;
 mod race;
 mod relay;
 mod remote;
+mod renew;
 mod request;
 mod results;
 mod talk;
@@ -886,6 +887,9 @@ enum Provider {
         /// The project that has the plugin.
         #[arg(long)]
         project: Option<String>,
+        /// Try one of a plugin with the newer version of Sei that was downloaded and waits.
+        #[arg(long)]
+        next: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1108,7 +1112,16 @@ enum Daemon {
         /// turn starts meanwhile. What still runs then goes on under this version.
         #[arg(long, default_value_t = 0, value_name = "SECONDS")]
         wait: u64,
+        /// Not if that ends anything: nobody said that it may.
+        #[arg(long, hide = true)]
+        by_itself: bool,
+        /// Read the launching environment from stdin instead of inheriting it.
+        #[arg(long, hide = true)]
+        env_stdin: bool,
     },
+    /// Have a downloaded version take over, and see to it that something serves the Space afterwards.
+    #[command(hide = true)]
+    Renew { program: PathBuf },
     /// Report whether the service runs, and whether it can store what happens.
     Status,
     /// Show or change the protocols that other applications can speak with this Space.
@@ -1526,7 +1539,16 @@ fn run() -> ExitCode {
                 revoke,
             } => {
                 async {
-                    start(&home, offline, &revoke).await?;
+                    let started = start(&home, offline, &revoke).await;
+                    match started {
+                        // Whatever started this would only start it again and again.
+                        Err(e) if hold && sei_control::handover::restricted(&home) => {
+                            eprintln!("{e}");
+                            renew::mended(&home).await?;
+                            start(&home, offline, &revoke).await?;
+                        }
+                        started => started?,
+                    }
                     if no_worker {
                         call(&home, "worker.drain", json!({ "worker": "local" }), None).await?;
                     }
@@ -1539,7 +1561,15 @@ fn run() -> ExitCode {
                 .map_err(fail)
             }
             Daemon::Stop => stop(&home).await.map_err(fail),
-            Daemon::Upgrade { wait } => upgrade(&home, wait).await,
+            Daemon::Upgrade {
+                wait,
+                by_itself,
+                env_stdin,
+            } => {
+                let ambient = launch_env(env_stdin).map_err(|e| (1, e.to_string()))?;
+                upgrade(&home, wait, by_itself, ambient).await
+            }
+            Daemon::Renew { program } => renew::by_itself(&home, &program).await,
             Daemon::Status => status(&home).await.map_err(fail),
             Daemon::Db { action } => database(&home, action).await,
             Daemon::Protocols { action, json } => protocols(&home, action, json).await,
@@ -2718,9 +2748,11 @@ async fn confirm_exit(mut daemon: Child) -> Result<(), (u8, String)> {
     }
 }
 
+type Ambient = std::collections::HashMap<String, String>;
+
 /// The launching environment, less the base variables: from stdin when the CLI started the
 /// daemon, else this process's own (a daemon run by hand keeps it in its environment too).
-fn launch_env(from_stdin: bool) -> std::io::Result<std::collections::HashMap<String, String>> {
+fn launch_env(from_stdin: bool) -> std::io::Result<Ambient> {
     use std::io::Read;
     if !from_stdin {
         return Ok(std::env::vars()
@@ -2754,13 +2786,14 @@ fn launch(home: &Path) -> Result<Child, LinkError> {
 /// With the version that this Space uses, which may be another one than this.
 fn launch_with(home: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Child, LinkError> {
     let other = sei_control::programs::start(home).map_err(LinkError::Refused)?;
-    launch_as(other, home, args)
+    launch_as(other, home, args, &launch_env(false)?)
 }
 
 fn launch_as(
     other: Option<PathBuf>,
     home: &Path,
     args: &[impl AsRef<std::ffi::OsStr>],
+    ambient: &Ambient,
 ) -> Result<Child, LinkError> {
     use std::io::Write;
     // The daemon has no terminal to explain a bad configuration or a newer Space on.
@@ -2768,9 +2801,6 @@ fn launch_as(
     if other.is_none() {
         sei_control::daemon::check_database(home).map_err(LinkError::Refused)?;
     }
-    let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
-        .filter(|(k, _)| !sei_worker::process::is_base(k))
-        .collect();
     let mut command = Command::new(match other {
         Some(other) => other,
         None => std::env::current_exe()?,
@@ -2794,7 +2824,7 @@ fn launch_as(
     }
     let mut child = spawn_apart(&mut command)?;
     let mut stdin = child.stdin.take().expect("piped");
-    stdin.write_all(&serde_json::to_vec(&ambient).map_err(std::io::Error::from)?)?;
+    stdin.write_all(&serde_json::to_vec(ambient).map_err(std::io::Error::from)?)?;
     Ok(child)
 }
 
@@ -2920,7 +2950,12 @@ async fn stop(home: &Path) -> Result<(), LinkError> {
     Ok(())
 }
 
-async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
+async fn upgrade(
+    home: &Path,
+    wait: u64,
+    by_itself: bool,
+    ambient: Ambient,
+) -> Result<(), (u8, String)> {
     let version = env!("CARGO_PKG_VERSION");
     // Whatever cannot work must show while the old version still serves.
     if home.exists() {
@@ -2930,22 +2965,26 @@ async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
         })?;
     }
     let wait = std::time::Duration::from_secs(wait);
+    // Once for the whole process.
+    let ambient: &'static Ambient = Box::leak(Box::new(ambient));
     let successor = |home: &Path, generation: &str, old: &Value| {
         let mut args = vec!["--replaces", generation];
         args.extend((old["offline"] == true).then_some("--offline"));
         sei_control::programs::hand_over(home, generation).map_err(LinkError::Refused)?;
-        launch_as(None, home, &args)
+        launch_as(None, home, &args, ambient)
     };
-    let replaced = (local::replace(home, &launch, successor, wait).await).map_err(|e| match e {
-        LinkError::Refused(_) => fail(e),
-        e => {
-            let (code, why) = fail(e);
-            (
-                code,
-                format!("{why}; if the old version still runs, it goes on as before"),
-            )
-        }
-    })?;
+    let start = renew::starts(ambient, &[]);
+    let replaced =
+        (local::replace(home, start, successor, wait, by_itself).await).map_err(|e| match e {
+            LinkError::Refused(_) => fail(e),
+            e => {
+                let (code, why) = fail(e);
+                (
+                    code,
+                    format!("{why}; if the old version still runs, it goes on as before"),
+                )
+            }
+        })?;
     let Some((old, mut new)) = replaced else {
         if home.exists() {
             let chosen = sei_control::programs::choose(home);
@@ -3101,9 +3140,10 @@ async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
         Provider::Check {
             name,
             project,
+            next,
             json,
         } => {
-            let params = json!({ "harness": name, "project_id": project });
+            let params = json!({ "harness": name, "project_id": project, "next": next });
             let tried = connection
                 .call("provider.check", params)
                 .await

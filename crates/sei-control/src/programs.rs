@@ -204,6 +204,44 @@ fn other(home: &Path, own: &Chosen, replaces: Option<&str>) -> Result<Option<Cho
     Ok((now.program != own.program).then_some(now))
 }
 
+/// What the Space at `home` is called among the programs.
+pub(crate) fn id(home: &Path) -> Result<Option<String>, SeiError> {
+    Ok(read(home)?.map(|record| record.id))
+}
+
+pub(crate) fn mine() -> Result<Chosen, SeiError> {
+    own().map_err(failed)
+}
+
+/// What takes over from the daemon of the launch `replaces`.
+pub(crate) fn successor(home: &Path, replaces: &str) -> Result<Option<Chosen>, SeiError> {
+    let next = read(home)?.and_then(|record| record.next);
+    Ok(next
+        .filter(|next| next.replaces == replaces)
+        .map(|next| next.to))
+}
+
+/// The digest of what is there now under the name of `of`.
+pub(crate) fn build(of: &Chosen) -> Result<String, SeiError> {
+    file(&of.program).and_then(|at| digest(&at)).map_err(failed)
+}
+
+/// Have `old` serve the Space at `home` again. The caller made sure that it can.
+pub(crate) fn restore(home: &Path, old: &Chosen) -> Result<(), SeiError> {
+    let record = read(home)?.ok_or_else(|| no("it is not known which version was used before"))?;
+    write(home, |now| {
+        let now = now.unwrap_or(record);
+        let was = (now.now.program != old.program).then_some(now.now);
+        Record {
+            now: old.clone(),
+            was: was.or(now.was),
+            next: None,
+            ready: None,
+            ..now
+        }
+    })
+}
+
 /// Whether a daemon has the Space. What it writes as it begins can look like something unknown.
 pub(crate) fn held(home: &Path) -> bool {
     let lock = fs::File::open(home.join("sei.lock"));
@@ -213,6 +251,10 @@ pub(crate) fn held(home: &Path) -> bool {
 /// What to start for the Space at `home`. `None` is this program.
 pub fn start(home: &Path) -> Result<Option<PathBuf>, SeiError> {
     let own = own().map_err(failed)?;
+    // A daemon that still has the Space decides nothing, and neither does this.
+    if !held(home) {
+        crate::handover::settle(home)?;
+    }
     let other = match other(home, &own, None) {
         // Started now, this one finds out that another daemon has the Space, and says that.
         Err(_) if held(home) => None,
@@ -249,6 +291,7 @@ pub fn start(home: &Path) -> Result<Option<PathBuf>, SeiError> {
 
 /// Whether this program may open the Space at `home`: before it does, and whoever started it.
 pub(crate) fn enter(home: &Path, replaces: Option<&str>) -> Result<(), SeiError> {
+    crate::handover::enter(home)?;
     let own = own().map_err(failed)?;
     match other(home, &own, replaces)? {
         None => may_write(home),
@@ -339,6 +382,38 @@ pub(crate) fn prepare(
     }
 }
 
+/// Whether the file at `at` is that build.
+pub(crate) fn is_build(at: &Path, build: &str) -> bool {
+    digest(at).is_ok_and(|found| found == build)
+}
+
+/// Whether the program at `at` is the one that the Space at `home` uses.
+pub fn uses(home: &Path, at: &Path) -> bool {
+    let now = read(home).ok().flatten();
+    now.is_some_and(|record| file(&record.now.program).is_ok_and(|now| now == at))
+}
+
+/// Have the copy that waits for the Space at `home` be the one that starts. Nothing serves it.
+pub(crate) fn take_ready(home: &Path) -> Result<Chosen, SeiError> {
+    let record = read(home)?.ok_or_else(|| no("this Space did not write down what it uses"))?;
+    let ready = record.ready.clone();
+    let ready = ready.ok_or_else(|| no("no new version is here and waits"))?;
+    let now = ready.clone();
+    let database = StorePool::chosen(home)?.map_or(0, |(format, _)| format);
+    write(home, |old| {
+        let old = old.unwrap_or(record);
+        Record {
+            was: Some(old.now),
+            now,
+            next: None,
+            ready: None,
+            database,
+            id: old.id,
+        }
+    })?;
+    Ok(ready)
+}
+
 /// Give up the copy that waits for the Space at `home`.
 pub(crate) fn discard(home: &Path) -> Result<(), SeiError> {
     let Some(record) = read(home)?.filter(|record| record.ready.is_some()) else {
@@ -389,6 +464,7 @@ pub fn choose(home: &Path) -> Result<(), SeiError> {
     let own = own().map_err(failed)?;
     may_take_over(home, &own, read(home).ok().flatten().as_ref())?;
     let format = StorePool::chosen(home)?.map_or(0, |(format, _)| format);
+    crate::handover::over(home).map_err(failed)?;
     write(home, |old| match old {
         Some(old) if old.now.program == own.program => Record {
             now: own,

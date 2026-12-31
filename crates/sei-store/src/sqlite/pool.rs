@@ -241,10 +241,7 @@ impl StorePool {
             super::dispatch::pause_unconfirmed(&pool)?;
         }
         // It may hold text that was purged since, so it goes as soon as nobody needs it.
-        match fs::remove_file(migrate::kept_copy(&pool.path)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+        migrate::drop_copies(&pool.path)?;
         Ok(pool)
     }
 
@@ -284,6 +281,20 @@ impl StorePool {
     /// program may. `None` without a database.
     pub fn chosen(home: &Path) -> Result<Option<(i64, bool)>> {
         migrate::chosen(&home.join("sei.db"))
+    }
+
+    /// Whether a version that knows databases up to `database`, and events up to `events`, understands
+    /// all that is stored. Nothing else has the Space open.
+    pub fn fits(home: &Path, database: i64, events: u32) -> Result<bool> {
+        migrate::fits(&home.join("sei.db"), database, events)
+    }
+
+    /// Remove the copies that an upgrade made and did not remove itself. The database has to be readable:
+    /// else one of them could be all that is left.
+    pub fn drop_copies(home: &Path) -> Result<()> {
+        let path = home.join("sei.db");
+        migrate::chosen(&path)?;
+        migrate::drop_copies(&path)
     }
 
     /// From now on this Space is opened only by the program that was written down.

@@ -34,6 +34,17 @@ Sei diagnoses connection issues step by step:
 
 ---
 
+## A New Version Does Not Start
+
+If Sei [changed to it by itself or with `sei update apply`](../cli/commands.md#how-a-new-version-takes-over), it goes back to the version before by itself. If an error says that nothing opens this Space until it is mended, that was not safe. Nothing is lost:
+
+1. Run `sei update apply`. It gets a signed version that can open the Space. Without a network, add `--from <folder>`.
+2. If there is none yet, run `sei daemon upgrade` with a version that worked, or wait: with `sei update set auto`, a daemon that runs with `--hold` looks each hour.
+
+Do not delete `handover.json` in the Space's directory. It says how far the change came.
+
+---
+
 ## After an Upgrade from 0.2
 
 - **Upgrade every machine, Worker and client library with it.** An older one is refused, and the message says which side to upgrade. Run `sei daemon upgrade` on the Space's machine.

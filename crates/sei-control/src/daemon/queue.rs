@@ -81,7 +81,7 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
             }
         };
         // A rollback is changing the code; its end calls this again.
-        let Ok(hold) = shared.hold(&ready.place) else {
+        let Ok(hold) = shared.begin(&ready.place) else {
             return Ok(());
         };
         if let Some((session, prompt)) = shared.store.dispatch(next.queue_item_id).await? {

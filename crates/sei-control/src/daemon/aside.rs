@@ -107,6 +107,7 @@ pub(super) async fn alone(
         Vec::new(),
         &view.path,
         Duration::ZERO,
+        None,
     );
     let mut loaded = match started {
         Ok(loaded) => loaded,

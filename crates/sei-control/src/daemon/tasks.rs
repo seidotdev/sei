@@ -798,7 +798,7 @@ pub(super) async fn accept(
         redactor,
         workspace,
     } = ready;
-    let hold = shared.hold(&place)?;
+    let hold = shared.begin(&place)?;
     let check = task.verify.unwrap_or_default();
     let check = json!({ "verify": check["command"], "repair_attempts": check["repair_attempts"] });
     let gate = match seat {
@@ -1287,7 +1287,7 @@ async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
         if next.run["bot"] == true {
             match bots::try_start(shared, next.task_id, false).await {
                 Ok(_) => {}
-                Err(e) if e.code == ErrorCode::DaemonShuttingDown => {}
+                Err(e) if put_off(&e) => {}
                 Err(e) => shared.store.skip_schedule(&next, &e.message).await?,
             }
             continue;
@@ -1310,7 +1310,7 @@ async fn scheduled(shared: &Arc<Shared>) -> Result<(), SeiError> {
         {
             Ok((_, launch)) => bots::go(shared, launch),
             // The next daemon does it.
-            Err(e) if e.code == ErrorCode::DaemonShuttingDown => {}
+            Err(e) if put_off(&e) => {}
             Err(e) => shared.store.skip_schedule(&next, &e.message).await?,
         }
     }
@@ -1407,7 +1407,7 @@ async fn leads(shared: &Arc<Shared>, steady: bool) -> Result<(), SeiError> {
                 accepted["run"]["run_id"].as_str().map(str::to_owned)
             }
             // The next daemon does it.
-            Err(e) if e.code == ErrorCode::DaemonShuttingDown => continue,
+            Err(e) if put_off(&e) => continue,
             Err(e) => {
                 crate::log!("sei: {} did not go on: {}", next.work_item_id, e.message);
                 None
@@ -1444,10 +1444,10 @@ async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
         gate.redactor = ready.redactor;
     }
     let hold = loop {
-        match shared.hold(&ready.place) {
+        match shared.begin(&ready.place) {
             Ok(hold) => break hold,
             // It stays due for the next daemon.
-            Err(_) if shared.life.lock().unwrap().phase >= Phase::Closed => return Ok(()),
+            Err(e) if put_off(&e) => return Ok(()),
             // A rollback is changing the code, which does not take long.
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }

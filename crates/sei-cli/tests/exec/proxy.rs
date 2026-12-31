@@ -548,6 +548,93 @@ fn proxy_aborts_inflight_stream_on_revoke_and_a_permission_ends_with_its_turn() 
 }
 
 #[test]
+fn a_change_of_version_that_nobody_asked_for_waits_for_what_is_on_its_way_out() {
+    let (dir, project, log, service, _up) = ready();
+    let home = dir.path();
+    let idle = turn(home, &["exec", "--project", &project, "fake:edit"]);
+    let wanted = json!([
+        { "at": "llm", "path": "/responses", "model": "slow" },
+        { "at": "llm", "path": "/responses", "model": "m1", "wait": "again" },
+    ]);
+    let args = [
+        "exec",
+        "--project",
+        &project,
+        "--harness",
+        "codex",
+        "--no-wait",
+    ];
+    let out = sei(home, "hang", &[&args[..], &PASS, &[&web(&wanted)]].concat());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let part = log.with_extension("log.part");
+    wait_for("some of the answer", || {
+        fs::read(&part).is_ok_and(|got| got.starts_with(b"tick tick "))
+    });
+    let change = |wait: &str| {
+        let args = ["daemon", "upgrade", "--by-itself", "--wait", wait];
+        let mut change = command(home, "hang", &args);
+        (change.env("FAKE_TURNS_LOG", &log)).env("SEI_TEST_LOOPBACK", "1");
+        for (name, key) in [("MODEL_KEY", MODEL_KEY), ("SECOND_KEY", SECOND_KEY)] {
+            change.env(name, key);
+        }
+        change.stderr(Stdio::piped()).stdout(Stdio::null());
+        change.spawn().unwrap()
+    };
+    let was = daemon_status(home);
+    let before = turns(&log).len();
+    let changing = change("3");
+    wait_for("the change to begin", || {
+        daemon_status(home)["draining"] == true
+    });
+    // Nothing new begins, whichever way it comes, and what can wait does.
+    let race =
+        json!({ "work_item_id": "tsk_01ARZ3NDEKTSV4RRFFQ69G5FAV", "with": ["codex", "codex"] });
+    let said = agui::operate(home, "command", "race.start", "race-1", race);
+    assert!(
+        text(&said.body).contains("no new turn starts"),
+        "{}",
+        text(&said.body)
+    );
+    let item = queued(home, &idle, "fake:edit later");
+    let ended = changing.wait_with_output().unwrap();
+    let said = text(&ended.stderr);
+    assert!(
+        !ended.status.success() && said.contains("could not go on with"),
+        "{said}"
+    );
+    let now = daemon_status(home);
+    assert_eq!(now["launch_generation"], was["launch_generation"]);
+    assert_eq!(
+        service.seen.lock().unwrap().cut,
+        0,
+        "it went on all the while"
+    );
+    assert!(!home.join("space/handover.json").exists());
+    let waits = ["queue", "list", &idle, "--item", &item, "--wait"];
+    assert_eq!(session(home, &waits).0, 0);
+    assert_eq!(turns(&log).len(), before + 1, "once");
+
+    // The turn itself does not keep it: that goes on with the next version.
+    assert_eq!(outbound(home, &project, &[]).0, 0);
+    wait_for("the answer to end", || {
+        service.seen.lock().unwrap().cut == 1
+    });
+    let ended = change("0").wait_with_output().unwrap();
+    assert!(ended.status.success(), "{}", text(&ended.stderr));
+    assert_ne!(
+        daemon_status(home)["launch_generation"],
+        was["launch_generation"]
+    );
+    assert_eq!(outbound(home, &project, &["llm:work:m1"]).0, 0);
+    fs::write(log.with_extension("log.again"), "").unwrap();
+    wait_for("the second answer", || {
+        log.with_extension("log.web").exists()
+    });
+    assert_eq!(told(&log)["answers"][1]["status"], 200);
+    assert_eq!(turns(&log).len(), before + 1, "nothing ran again");
+}
+
+#[test]
 fn a_turn_keeps_its_permission_when_its_daemon_dies() {
     let (dir, project, log, service, up) = ready();
     let home = dir.path();

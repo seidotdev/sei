@@ -64,17 +64,22 @@ impl Post {
 }
 
 /// Start a Worker with the base environment, telemetry opt-outs and `values` only.
-/// It uses `tmp` as its temporary directory. Without a daemon it goes on for `window`.
+/// It uses `tmp` as its temporary directory. Without a daemon it goes on for `window`. It is of the
+/// Sei at `host`, or of this one.
 pub(crate) fn command(
     post: &Post,
     tmp: &Path,
     values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     window: Duration,
+    host: Option<&Path>,
 ) -> io::Result<tokio::process::Command> {
     for dir in [Some(tmp), post.0.parent()].into_iter().flatten() {
         sei_os::fs::home(dir)?;
     }
-    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    let mut command = tokio::process::Command::new(match host {
+        Some(host) => host.into(),
+        None => std::env::current_exe()?,
+    });
     command.arg("work");
     let socket = post.socket();
     // On Windows it ends with this daemon.
@@ -759,6 +764,7 @@ impl Drop for Runtime {
 impl Runtime {
     /// Start a Worker with the variables approved for this Session. Its temporary directory
     /// is in the Space at `home` and is removed with it. Without a daemon it goes on for `window`.
+    #[allow(clippy::too_many_arguments)] // one per thing that differs
     pub(crate) fn start(
         session: &DelegatedSession,
         project: Option<ProjectId>,
@@ -767,12 +773,13 @@ impl Runtime {
         values: Vec<(std::ffi::OsString, std::ffi::OsString)>,
         home: &Path,
         window: Duration,
+        host: Option<&Path>,
     ) -> io::Result<sei_worker::session::Loaded<Self>> {
         let id = short(session);
         let tmp = sei_os::fs::below(home, crate::daemon::TMP)?.join(&id);
         sei_os::fs::below(home, Post::DIR)?;
         let post = Post::at(home, &id);
-        let command = command(&post, &tmp, values, window)?;
+        let command = command(&post, &tmp, values, window, host)?;
         #[cfg(unix)]
         let mut child = { command }.spawn()?;
         #[cfg(windows)]

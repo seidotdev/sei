@@ -751,6 +751,18 @@ fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
         }
     }
 
+    // Whoever gives that upgrade up has them gone, but not as long as they could be all that is left.
+    let new = space.join("sei.db.before-upgrade.new");
+    fs::write(&new, "cut short").unwrap();
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, "no database").unwrap();
+    assert!(StorePool::drop_copies(&space).is_err());
+    assert!(copy.exists() && new.exists());
+    fs::write(&path, whole).unwrap();
+    StorePool::drop_copies(&space).unwrap();
+    assert!(!copy.exists() && !new.exists());
+    assert_eq!(carried(&Connection::open(&path).unwrap()), rows);
+
     let db = Connection::open(&path).unwrap();
     db.execute("DELETE FROM agent_queue_items WHERE id='que_stray'", [])
         .unwrap();

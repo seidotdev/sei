@@ -1,6 +1,6 @@
 //! What Sei does by itself about the pull requests of Sessions: try whether they still go together
 //! with where they are to go, start a Session again, and clear up after those that were merged.
-use super::{Shared, bots, race, tasks};
+use super::{Shared, bots, put_off, race, tasks};
 use sei_store::{PullStore, TaskStore};
 use sei_types::{
     error::{ErrorCode, SeiError},
@@ -45,7 +45,7 @@ pub(super) async fn look(shared: &Arc<Shared>) -> Result<(), SeiError> {
         match tasks::accept(shared, &asked, Some(key), task, None, None, false).await {
             Ok((_, launch)) => bots::go(shared, launch),
             // The next daemon does it.
-            Err(e) if e.code == ErrorCode::DaemonShuttingDown => {}
+            Err(e) if put_off(&e) => {}
             Err(e) => shared.store.pull_stuck(&id, &e.message).await?,
         }
     }

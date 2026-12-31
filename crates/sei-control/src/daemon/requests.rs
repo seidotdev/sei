@@ -107,6 +107,10 @@ async fn carry(shared: &Arc<Shared>, operation: &str) -> Result<Option<Became>, 
         Ok(agreed) => agreed,
         Err(why) => return withdraw(&why).await,
     };
+    // The next daemon finds it still to be sent.
+    let Some(_outward) = super::outward(shared).await else {
+        return shared.store.became(operation).await;
+    };
     // Whatever was taken back until here counts.
     let claimed = shared.store.claim_effect(operation).await?;
     drop(agreed);

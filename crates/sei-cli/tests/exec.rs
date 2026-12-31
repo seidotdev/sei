@@ -4062,6 +4062,7 @@ fn a_successor_that_dies_at_any_point_of_the_takeover_leaves_the_turn_to_whoever
             &|_| panic!("nobody else starts one"),
             successor,
             Duration::ZERO,
+            false,
         ));
         assert!(replaced.is_err());
         // The next command finds a daemon, or starts one.

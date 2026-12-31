@@ -380,7 +380,9 @@ impl Machine {
             Ask::List => json!(self.held()?),
             Ask::Print { program } => {
                 let space = self.state.clone();
-                json!(blocking(move || crate::daemon::prints(&space, program.as_ref())).await?)
+                json!(
+                    blocking(move || crate::daemon::prints(&space, None, program.as_ref())).await?
+                )
             }
             Ask::Offer { pack, size } => json!({ "have": self.have(&pack, size)? }),
             Ask::Put { pack, from } => {
@@ -727,7 +729,7 @@ impl Machine {
         sei_os::fs::below(&self.state, Post::DIR)?;
         let post = Post::at(&self.state, id);
         let window = Duration::from_secs(window);
-        let mut child = command(&post, &tmp, values, window)?.spawn()?;
+        let mut child = command(&post, &tmp, values, window, None)?.spawn()?;
         let gone = || no("the Worker exited at start");
         let pid = child.id().ok_or_else(gone)?;
         let stdio = child.stdout.take().zip(child.stdin.take());

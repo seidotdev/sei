@@ -1,12 +1,15 @@
 //! How this Space comes to a newer version of Sei: it looks, says what it found, and keeps a copy that
-//! was checked. Nothing in here starts that copy, or ends what runs.
+//! was checked. Then it can have that one take over, which a process of its own sees through.
 use super::*;
 use crate::interaction::invalid;
 use crate::programs;
-use crate::update::{self, Approved, Files, Limit, Own, Policy, Release, Signed, State, now_ms};
+use crate::update::{
+    self, Approved, Files, Limit, Own, Policy, Release, Signed, State, Waits, now_ms,
+};
 use http_body_util::BodyExt;
 use hyper::{Request, header};
 use hyper_util::rt::TokioIo;
+use sei_proxy::Egress;
 use sei_store::sqlite::{DATABASE_VERSION, Problem};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -25,6 +28,17 @@ network address, the time and which files, and for a download that tells the ver
 computer. Nothing else is sent: not which version you have, and nothing about you, this Space or your \
 work. The first time is ten minutes from now at the earliest. `sei update set off` ends it, and \
 `sei update status` shows what it does.";
+
+/// What is said before the first look.
+fn first(policy: Policy) -> String {
+    match policy {
+        Policy::Auto => format!(
+            "{NOTICE} This Space also downloads what it finds, and changes to it by itself once what runs \
+             can go on. `sei update set remind` ends that."
+        ),
+        _ => NOTICE.into(),
+    }
+}
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 const HOUR: i64 = DAY / 24;
@@ -52,6 +66,12 @@ struct Going {
 pub(super) struct Updates {
     home: PathBuf,
     from: Option<(Url, Vec<u8>)>,
+    egress: Egress,
+    offline: Arc<std::sync::atomic::AtomicBool>,
+    /// None: neither version may open the Space, and this only looks for one that mends it.
+    store: Option<StorePool>,
+    /// This is a copy of a Space.
+    copy: bool,
     state: Mutex<Result<State, String>>,
     /// One at a time looks or gets something.
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -83,8 +103,10 @@ fn own() -> Own {
 impl Updates {
     pub fn new(
         home: &Path,
-        store: &StorePool,
+        store: Option<&StorePool>,
         ambient: &HashMap<String, String>,
+        offline: Arc<std::sync::atomic::AtomicBool>,
+        copy: bool,
     ) -> Result<Self, SeiError> {
         let test = |name: &str| (ambient.get(name)).filter(|_| cfg!(debug_assertions));
         let mut from = OFFICIAL.map(|(at, root)| (at.to_owned(), root.to_vec()));
@@ -92,9 +114,14 @@ impl Updates {
             from = Some((at.clone(), std::fs::read(root).map_err(|e| kept_wrong(&e))?));
         }
         let from = from.map(|(at, root)| Ok((at.parse()?, root)));
+        let egress = Egress::new(test("SEI_TEST_LOOPBACK").is_some(), offline.clone());
         let new = Self {
             home: home.into(),
             from: (from.transpose()).map_err(|e: url::ParseError| kept_wrong(&e))?,
+            egress: egress.map_err(|e| kept_wrong(&e))?,
+            offline,
+            store: store.cloned(),
+            copy,
             state: Mutex::new(State::read(home).map_err(|e| e.to_string())),
             busy: Arc::default(),
             going: Mutex::new(None),
@@ -112,11 +139,17 @@ impl Updates {
                 state.found = None;
             }
             if state.ready.as_ref().is_some_and(|r| runs(state, r)) {
-                (state.ready, state.approved) = (None, None);
+                (state.ready, state.approved, state.waits) = (None, None, None);
             }
         }
+        if let Some(build) = crate::handover::came_back(home)
+            && new.state.lock().unwrap().is_ok()
+        {
+            new.change(|state| crate::handover::never_again(state, build))?;
+            programs::discard(home)?;
+        }
         // Before the first turn, and the first request towards the outside.
-        new.publish(store)?;
+        new.publish()?;
         Ok(new)
     }
 
@@ -130,7 +163,11 @@ impl Updates {
         })
     }
 
-    fn change<T>(&self, store: &StorePool, f: impl FnOnce(&mut State) -> T) -> Result<T, SeiError> {
+    fn offline(&self) -> bool {
+        self.offline.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> Result<T, SeiError> {
         let mut held = self.state.lock().unwrap();
         let mut new = held.clone().map_err(|e| kept_wrong(&e))?;
         if new.seed.is_empty() {
@@ -141,12 +178,15 @@ impl Updates {
         new.write(&self.home).map_err(|e| kept_wrong(&e))?;
         *held = Ok(new);
         drop(held);
-        self.publish(store)?;
+        self.publish()?;
         Ok(made)
     }
 
     /// Have the rest of the daemon go by what is known now.
-    fn publish(&self, store: &StorePool) -> Result<(), SeiError> {
+    fn publish(&self) -> Result<(), SeiError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
         let state = match &*self.state.lock().unwrap() {
             Ok(state) => state.clone(),
             // What this version must not do stays as it was.
@@ -186,7 +226,7 @@ impl Updates {
     }
 
     /// What stops it from looking by itself.
-    fn stops(&self, shared: &Shared, state: &State) -> Vec<(&'static str, &'static str)> {
+    fn stops(&self, state: &State) -> Vec<(&'static str, &'static str)> {
         let mut stops = Vec::new();
         if self.from.is_none() {
             stops.push((
@@ -195,10 +235,10 @@ impl Updates {
                  the way it was installed",
             ));
         }
-        if shared.providers.offline() {
+        if self.offline() {
             stops.push(("offline", "this Space is offline"));
         }
-        if shared.held.is_some() {
+        if self.copy {
             stops.push(("copy", "this is a copy of a Space"));
         }
         if self.policy(state) == Policy::Off {
@@ -213,10 +253,10 @@ impl Updates {
     }
 
     /// What the next person at this machine is told, once.
-    pub fn notice(&self, shared: &Shared) -> Option<String> {
+    pub fn notice(&self) -> Option<String> {
         let state = self.state().ok()?;
-        match &self.stops(shared, &state)[..] {
-            [("untold", _)] => return Some(NOTICE.into()),
+        match &self.stops(&state)[..] {
+            [("untold", _)] => return Some(first(self.policy(&state))),
             [] => {}
             _ => return None,
         }
@@ -226,6 +266,12 @@ impl Updates {
             return None;
         }
         let version = &found.version;
+        if self.policy(&state) == Policy::Auto && agreed(&state, found).is_ok() {
+            return Some(format!(
+                "Version {version} of Sei is there. This Space changes to it by itself once what runs can \
+                 go on with it; `sei update apply` does so now."
+            ));
+        }
         Some(match programs::is_kept() {
             true => format!("Version {version} of Sei is there. `sei update apply` changes to it."),
             false => format!(
@@ -236,11 +282,11 @@ impl Updates {
         })
     }
 
-    pub fn told(&self, shared: &Shared) -> Result<(), SeiError> {
-        if self.notice(shared).is_none() {
+    pub fn told(&self) -> Result<(), SeiError> {
+        if self.notice().is_none() {
             return Ok(());
         }
-        self.change(&shared.store, |state| match state.told_ms {
+        self.change(|state| match state.told_ms {
             None => state.told_ms = Some(now_ms()),
             Some(_) => {
                 let found = state.ready.as_ref().or(state.found.as_ref());
@@ -317,6 +363,13 @@ fn cards(state: &State, policy: Policy) -> Vec<Problem> {
         text += " `sei update status` shows whether there is a better one.";
         cards.push(Problem::new("update_withdrawn", text));
     }
+    let dead = state.failed.values().find(|failed| failed.dead);
+    if let Some(dead) = dead {
+        cards.push(Problem::new(
+            "update_failed",
+            format!("{}. It is not tried again by itself.", dead.why),
+        ));
+    }
     let Some(found) = state.ready.as_ref().or(state.found.as_ref()) else {
         return cards;
     };
@@ -339,6 +392,15 @@ fn cards(state: &State, policy: Policy) -> Vec<Problem> {
                  as it is."
             ),
         ));
+    } else if let Some(waits) =
+        (state.waits.as_ref()).filter(|w| w.decide && w.build == found.build)
+        && policy == Policy::Auto
+    {
+        let text = format!(
+            "Version {version} of Sei is here and does not take over yet: {}",
+            waits.why
+        );
+        cards.push(Problem::new("update_waits", text));
     } else if found.urgent && policy != Policy::Auto {
         cards.push(Problem::new(
             "update_urgent",
@@ -353,7 +415,7 @@ fn cards(state: &State, policy: Policy) -> Vec<Problem> {
 
 /// One public file. `None`: there is no such one. Nothing about this Space goes with it.
 async fn ask(
-    shared: &Shared,
+    updates: &Arc<Updates>,
     url: &Url,
     from: u64,
 ) -> Result<
@@ -363,7 +425,7 @@ async fn ask(
     ),
     String,
 > {
-    if shared.providers.offline() {
+    if updates.offline() {
         return Err("this Space is offline".into());
     }
     let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
@@ -375,7 +437,7 @@ async fn ask(
     }
     let request = (request.body(proxy::whole(Vec::new()))).map_err(|e| e.to_string())?;
     let asked = async {
-        let stream = shared.proxy.reach(url).await.map_err(relay::unreached)?;
+        let stream = updates.egress.reach(url).await.map_err(relay::unreached)?;
         let made = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await;
         let (mut send, connection) = made.map_err(|e| e.to_string())?;
         let connection = tokio::spawn(async move {
@@ -394,8 +456,8 @@ async fn ask(
 }
 
 /// A small file, whole.
-async fn small(shared: &Shared, url: &Url) -> Result<Option<bytes::Bytes>, String> {
-    let (answer, connection) = ask(shared, url, 0).await?;
+async fn small(updates: &Arc<Updates>, url: &Url) -> Result<Option<bytes::Bytes>, String> {
+    let (answer, connection) = ask(updates, url, 0).await?;
     let got = async {
         match answer.status().as_u16() {
             200 => {}
@@ -415,18 +477,17 @@ async fn small(shared: &Shared, url: &Url) -> Result<Option<bytes::Bytes>, Strin
 }
 
 /// What is signed now: at the place that this version knows, or in the folder `from`.
-async fn signed(shared: &Arc<Shared>, from: Option<&Path>) -> Result<Signed, String> {
-    let updates = &shared.updates;
+async fn signed(updates: &Arc<Updates>, from: Option<&Path>) -> Result<Signed, String> {
     let (at, root) = (updates.from.as_ref())
         .ok_or("this version of Sei does not know whom to believe about new versions")?;
     let known = known(&updates.home).map_err(|e| e.to_string())?;
-    let asker = shared.clone();
+    let asker = updates.clone();
     let network = from.is_none();
     let get = move |url: Url| {
-        let shared = asker.clone();
+        let updates = asker.clone();
         async move {
             if network {
-                return small(&shared, &url).await;
+                return small(&updates, &url).await;
             }
             let at = url.to_file_path().map_err(|()| "no folder")?;
             match tokio::fs::metadata(&at).await {
@@ -460,13 +521,12 @@ fn known(home: &Path) -> io::Result<PathBuf> {
 }
 
 /// Look, and keep what it says. The caller has `busy`.
-async fn look(shared: &Arc<Shared>, from: Option<&Path>) -> Result<Signed, SeiError> {
-    let updates = &shared.updates;
+async fn look(updates: &Arc<Updates>, from: Option<&Path>) -> Result<Signed, SeiError> {
     updates.state()?;
     let was = updates.halt.borrow().to_owned();
-    let said = signed(shared, from).await;
+    let said = signed(updates, from).await;
     let own = own();
-    updates.change(&shared.store, |state| {
+    updates.change(|state| {
         let now = now_ms();
         if from.is_none() {
             state.tried_ms = Some(now);
@@ -542,8 +602,7 @@ fn agreed(state: &State, release: &Release) -> Result<(), SeiError> {
 }
 
 /// Get a copy of `release` and keep it, checked. The caller has `busy`.
-async fn get(shared: &Arc<Shared>, release: &Release, from: Option<&Path>) -> Result<(), String> {
-    let updates = &shared.updates;
+async fn get(updates: &Arc<Updates>, release: &Release, from: Option<&Path>) -> Result<(), String> {
     let going = |got: u64| {
         *updates.going.lock().unwrap() = Some(Going {
             version: release.version.clone(),
@@ -593,7 +652,7 @@ async fn get(shared: &Arc<Shared>, release: &Release, from: Option<&Path>) -> Re
                 let url = at
                     .join(&format!("targets/{name}"))
                     .map_err(|e| e.to_string())?;
-                let (answer, connection) = ask(shared, &url, got).await?;
+                let (answer, connection) = ask(updates, &url, got).await?;
                 let taken = async {
                     let on = match answer.status().as_u16() {
                         206 => true,
@@ -705,14 +764,17 @@ impl Part {
 }
 
 /// Get it, and write down what became of that. The caller has `busy`.
-async fn bring(shared: &Arc<Shared>, release: &Release, from: Option<&Path>) -> Result<(), String> {
-    let updates = &shared.updates;
+async fn bring(
+    updates: &Arc<Updates>,
+    release: &Release,
+    from: Option<&Path>,
+) -> Result<(), String> {
     let mut halt = updates.halt.subscribe();
     let got = tokio::select! {
-        got = get(shared, release, from) => got,
+        got = get(updates, release, from) => got,
         _ = halt.changed() => Err(HALTED.into()),
     };
-    let kept = updates.change(&shared.store, |state| match &got {
+    let kept = updates.change(|state| match &got {
         Ok(()) => {
             state.failed.clear();
             state.ready = Some(release.clone());
@@ -738,7 +800,7 @@ async fn bring(shared: &Arc<Shared>, release: &Release, from: Option<&Path>) -> 
 const HALTED: &str = "something else was chosen meanwhile";
 
 /// Whether what goes over the network now may cost something. If nobody can tell, it does not.
-async fn metered(updates: &Updates) -> bool {
+async fn metered(updates: &Arc<Updates>) -> bool {
     if let Some(is) = updates.metered {
         return is;
     }
@@ -806,25 +868,26 @@ pub(super) async fn run(shared: Arc<Shared>) {
         let over = |s: &State| s.until_ms.is_some_and(|until| until <= now_ms());
         if over(&state) {
             let back = updates.policy(&state);
-            let chosen = updates.change(&shared.store, |state| {
+            let chosen = updates.change(|state| {
                 (state.policy, state.before, state.until_ms) = (Some(back), None, None);
             });
             kept(chosen);
         }
-        if !updates.stops(&shared, &state).is_empty() || !updates.due(&state) {
+        if !updates.stops(&state).is_empty() {
             continue;
         }
-        let Ok(_busy) = updates.busy.try_lock() else {
-            continue;
-        };
-        if let Err(e) = look(&shared, None).await {
-            crate::log!(
-                "sei: did not learn about new versions of Sei: {}",
-                e.message
-            );
-            continue;
+        if updates.due(&state)
+            && let Ok(_busy) = updates.busy.try_lock()
+        {
+            match look(updates, None).await {
+                Ok(_) => kept(by_itself(updates).await),
+                Err(e) => crate::log!(
+                    "sei: did not learn about new versions of Sei: {}",
+                    e.message
+                ),
+            }
         }
-        kept(by_itself(&shared).await);
+        kept(change_over(&shared).await);
     }
 }
 
@@ -834,8 +897,7 @@ fn kept<T>(done: Result<T, SeiError>) {
     }
 }
 
-async fn by_itself(shared: &Arc<Shared>) -> Result<(), SeiError> {
-    let updates = &shared.updates;
+async fn by_itself(updates: &Arc<Updates>) -> Result<(), SeiError> {
     let state = updates.state()?;
     let Some(found) = state.found.clone() else {
         return Ok(());
@@ -855,8 +917,204 @@ async fn by_itself(shared: &Arc<Shared>) -> Result<(), SeiError> {
         return Ok(());
     }
     // It is in the status why it did not come.
-    let _ = bring(shared, &found, None).await;
+    let _ = bring(updates, &found, None).await;
     Ok(())
+}
+
+/// Another try, each time after a longer wait, but at least once a day.
+fn rests(updates: &Arc<Updates>, waits: &Waits) -> bool {
+    let wait = updates.paced((HOUR << waits.times.min(5)).min(DAY));
+    let since = now_ms() - waits.last_ms;
+    (0..wait).contains(&since)
+}
+
+/// Have the version that is here and waits take the Space over, if nobody has to decide that. A process
+/// of its own sees it through, with this version: this daemon ends in the middle of it.
+async fn change_over(shared: &Arc<Shared>) -> Result<(), SeiError> {
+    let updates = &shared.updates;
+    let state = &updates.state()?;
+    let Some(ready) = state.ready.clone() else {
+        return Ok(());
+    };
+    let waits = (state.waits.as_ref()).is_some_and(|w| w.build == ready.build && rests(updates, w));
+    let gave_up = (state.failed.get(&ready.build)).is_some_and(|f| f.times >= update::TRIES);
+    let serves = shared.life.lock().unwrap().phase == Phase::Serving;
+    let may = updates.policy(state) == Policy::Auto && agreed(state, &ready).is_ok();
+    if waits || gave_up || !serves || !may {
+        return Ok(());
+    }
+    let Ok(_busy) = updates.busy.try_lock() else {
+        return Ok(());
+    };
+    let open = |e: SeiError| (e, false);
+    let gone = async {
+        let own = std::env::current_exe().map_err(|e| open(kept_wrong(&e)))?;
+        if !programs::own_build().is_some_and(|build| programs::is_build(&own, build)) {
+            let why = "the file of the version in use was replaced or removed, so nothing could go back \
+                       to it. That ends when this daemon is started again";
+            return Err(open(no(why)));
+        }
+        let lacks = harnesses::untried(shared, &ready.version, &next(updates).map_err(open)?.1)
+            .await
+            .map_err(open)?;
+        if !lacks.is_empty() {
+            return Err((no(lacks.join(" ")), true));
+        }
+        // What was signed when it came may not hold any more.
+        let said = look(updates, None).await.map_err(open)?;
+        let state = updates.state().map_err(open)?;
+        if state
+            .ready
+            .as_ref()
+            .is_none_or(|now| now.build != ready.build)
+            || updates.policy(&state) != Policy::Auto
+        {
+            return Ok(());
+        }
+        let now = now_ms();
+        updates
+            .change(|state| {
+                state.approved = Some(Approved {
+                    build: ready.build.clone(),
+                    until_ms: said.until_ms.min(now + APPROVED),
+                });
+            })
+            .map_err(open)?;
+        renew(shared, &ready).await.map_err(|why| (no(why), false))
+    };
+    let Err((e, decide)) = gone.await else {
+        return Ok(());
+    };
+    updates.change(|state| {
+        state.approved = None;
+        let before = state
+            .waits
+            .take()
+            .filter(|waits| waits.build == ready.build);
+        state.waits = Some(Waits {
+            build: ready.build,
+            times: before.map_or(0, |waits| waits.times + 1),
+            last_ms: now_ms(),
+            why: e.message,
+            decide,
+        });
+    })
+}
+
+/// The version that waits, and where it is. It is still what was signed.
+pub(super) fn next(updates: &Arc<Updates>) -> Result<(String, PathBuf), SeiError> {
+    let none = || no("no new version is here and waits; `sei update get` brings one");
+    let ready = updates.state()?.ready.ok_or_else(none)?;
+    let at = programs::at(&ready.build).map_err(|e| kept_wrong(&e))?;
+    match programs::is_build(&at, &ready.build) {
+        true => Ok((ready.version, at)),
+        false => Err(no("the new version that waits here is gone or was changed")),
+    }
+}
+
+/// Returns only if this daemon goes on, and says why.
+async fn renew(shared: &Shared, ready: &Release) -> Result<(), String> {
+    let text = |e: io::Error| e.to_string();
+    let program = programs::at(&ready.build).map_err(text)?;
+    // Not a pipe: this daemon, which would read it, ends first.
+    let said = shared.path.join("updates/renewed");
+    let mut how = std::fs::OpenOptions::new();
+    how.create(true).write(true).truncate(true);
+    let log = sei_os::fs::private(&mut how).open(&said).map_err(text)?;
+    let mut command = tokio::process::Command::new(std::env::current_exe().map_err(text)?);
+    command
+        .arg("--home")
+        .arg(&shared.path)
+        .args(["daemon", "renew"])
+        .arg(program)
+        .env_clear()
+        .envs(sei_worker::process::harness_env())
+        .current_dir("/")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(log);
+    #[cfg(unix)]
+    command.process_group(0);
+    // No window, and not ended by what is typed into one.
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0200);
+    let mut child = command.spawn().map_err(text)?;
+    let ambient = serde_json::to_vec(&shared.ambient).map_err(|e| e.to_string())?;
+    let mut to = child.stdin.take().expect("piped");
+    to.write_all(&ambient).await.map_err(text)?;
+    drop(to);
+    let ended = child.wait().await.map_err(text)?;
+    let why = std::fs::read_to_string(&said).unwrap_or_default();
+    let why = why.trim().trim_start_matches("error: ");
+    Err(match why {
+        "" => format!("the change to it ended with {ended}"),
+        why => why.chars().take(2000).collect(),
+    })
+}
+
+/// Neither the version that left nor the one after it may open the Space at `home`: find a signed one
+/// that can, by itself only if that is what this Space does, and have it be the next to start. `asked`:
+/// what a person wants, as in `prepare`. The caller keeps everybody else from starting something.
+pub async fn mend(
+    home: &Path,
+    ambient: &HashMap<String, String>,
+    asked: Option<&Value>,
+) -> Result<String, SeiError> {
+    let config = crate::provider::Config::read(home).map_err(|e| no(e.to_string()))?;
+    let offline = Arc::new(std::sync::atomic::AtomicBool::new(config.offline));
+    let updates = &Arc::new(Updates::new(home, None, ambient, offline, false)?);
+    let from = asked.map(folder).transpose()?.flatten();
+    let state = updates.state()?;
+    if asked.is_none() {
+        if updates.policy(&state) != Policy::Auto {
+            return Err(no(
+                "this Space does not take a new version by itself; `sei update apply` gets one that mends it",
+            ));
+        }
+        if let Some((_, why)) = updates.stops(&state).first() {
+            return Err(no(*why));
+        }
+    }
+    may_ask(updates, from.as_deref())?;
+    let mut said = look(updates, from.as_deref()).await?;
+    let format = sei_store::sqlite::StorePool::chosen(home)?.map_or(0, |(format, _)| format);
+    said.releases.retain(|r| r.database >= format);
+    let state = updates.state()?;
+    let dead = |r: &Release| (state.failed.get(&r.build)).is_some_and(|f| f.times >= update::TRIES);
+    let version = asked.and_then(|asked| asked["version"].as_str());
+    if version.is_none() {
+        said.releases.retain(|r| !dead(r));
+    }
+    let release = match asked {
+        Some(_) => wanted(&state, &said, version)?.clone(),
+        None => (state.best(&said, &own(), false).cloned())
+            .ok_or_else(|| no("there is no version yet that could mend it"))?,
+    };
+    agree_to(
+        updates,
+        &release,
+        asked.is_some_and(|asked| asked["agree"] == true),
+    )?;
+    if state
+        .ready
+        .as_ref()
+        .is_none_or(|ready| ready.build != release.build)
+    {
+        bring(updates, &release, from.as_deref())
+            .await
+            .map_err(no)?;
+    }
+    crate::handover::again(home)?;
+    Ok(release.version)
+}
+
+/// How often to look for what mends a Space.
+pub fn mend_every(ambient: &HashMap<String, String>) -> std::time::Duration {
+    let pace = ambient
+        .get("SEI_TEST_UPDATES_PACE")
+        .filter(|_| cfg!(debug_assertions));
+    let pace = pace.and_then(|ms| ms.parse().ok());
+    std::time::Duration::from_millis(pace.unwrap_or(HOUR as u64))
 }
 
 fn folder(params: &Value) -> Result<Option<PathBuf>, SeiError> {
@@ -867,8 +1125,8 @@ fn folder(params: &Value) -> Result<Option<PathBuf>, SeiError> {
     }
 }
 
-fn may_ask(shared: &Shared, from: Option<&Path>) -> Result<(), SeiError> {
-    match from.is_none() && shared.providers.offline() {
+fn may_ask(updates: &Arc<Updates>, from: Option<&Path>) -> Result<(), SeiError> {
+    match from.is_none() && updates.offline() {
         true => Err(error(
             ErrorCode::OfflineModeBlocked,
             "this Space is offline, so it looks nowhere; `--from` takes a folder that was brought here",
@@ -880,23 +1138,23 @@ fn may_ask(shared: &Shared, from: Option<&Path>) -> Result<(), SeiError> {
 const BUSY: &str = "it gets a version already; `sei update status` shows how far it is";
 
 /// To look takes a moment, and whoever asks waits for that. To get a version takes long.
-async fn alone(updates: &Updates) -> Result<tokio::sync::OwnedMutexGuard<()>, SeiError> {
+async fn alone(updates: &Arc<Updates>) -> Result<tokio::sync::OwnedMutexGuard<()>, SeiError> {
     let alone = tokio::time::timeout(Duration::from_secs(10), updates.busy.clone().lock_owned());
     alone.await.map_err(|_| no(BUSY))
 }
 
 pub(super) async fn check(shared: &View) -> Result<Value, SeiError> {
-    may_ask(shared, None)?;
+    may_ask(&shared.updates, None)?;
     let updates = &shared.updates;
     let _busy = alone(updates).await?;
-    look(&shared.shared, None).await?;
+    look(updates, None).await?;
     status(shared)
 }
 
 /// Begin to get a version. It goes on after the answer.
 pub(super) async fn prepare(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let from = folder(params)?;
-    may_ask(shared, from.as_deref())?;
+    may_ask(&shared.updates, from.as_deref())?;
     let version = params["version"].as_str().map(str::to_owned);
     let agree = params["agree"] == true;
     let updates = &shared.updates;
@@ -917,15 +1175,15 @@ pub(super) async fn prepare(shared: &View, params: &Value) -> Result<Value, SeiE
         let updates = &shared.updates;
         let done = async {
             let from = from.as_deref();
-            let said = look(&shared, from).await?;
+            let said = look(updates, from).await?;
             let state = updates.state()?;
             let release = wanted(&state, &said, version.as_deref())?.clone();
-            agree_to(&shared, &release, agree)?;
+            agree_to(updates, &release, agree)?;
             let ready = state.ready.as_ref();
             if ready.is_some_and(|ready| ready.build == release.build) {
                 return Ok(());
             }
-            bring(&shared, &release, from).await.map_err(no)
+            bring(updates, &release, from).await.map_err(no)
         };
         let done = done.await;
         if let Some(going) = &mut *updates.going.lock().unwrap() {
@@ -936,22 +1194,22 @@ pub(super) async fn prepare(shared: &View, params: &Value) -> Result<Value, SeiE
     Ok(json!({}))
 }
 
-fn agree_to(shared: &Shared, release: &Release, agree: bool) -> Result<(), SeiError> {
+fn agree_to(updates: &Arc<Updates>, release: &Release, agree: bool) -> Result<(), SeiError> {
     if agree && !release.needs.is_empty() {
         let build = release.build.clone();
-        (shared.updates).change(&shared.store, |state| state.agreed.insert(build))?;
+        updates.change(|state| state.agreed.insert(build))?;
     }
-    agreed(&shared.updates.state()?, release)
+    agreed(&updates.state()?, release)
 }
 
 /// Let the copy that waits take this Space over, for a short time and once. What is signed is looked at
 /// again for that.
 pub(super) async fn approve(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let from = folder(params)?;
-    may_ask(shared, from.as_deref())?;
+    may_ask(&shared.updates, from.as_deref())?;
     let updates = &shared.updates;
     let _busy = alone(updates).await?;
-    let said = look(&shared.shared, from.as_deref()).await?;
+    let said = look(updates, from.as_deref()).await?;
     let state = updates.state()?;
     let ready = (state.ready.clone())
         .ok_or_else(|| no("no new version is here and waits; `sei update get` brings one"))?;
@@ -965,11 +1223,11 @@ pub(super) async fn approve(shared: &View, params: &Value) -> Result<Value, SeiE
         )));
     }
     wanted(&state, &said, Some(&ready.version))?;
-    agree_to(shared, &ready, params["agree"] == true)?;
+    agree_to(updates, &ready, params["agree"] == true)?;
     let at = programs::at(&ready.build).map_err(|e| kept_wrong(&e))?;
     let now = now_ms();
     let does = updates.policy(&state);
-    updates.change(&shared.store, |state| {
+    updates.change(|state| {
         // With a copy of its own it would else do from now on what is usual for that.
         state.policy.get_or_insert(does);
         state.approved = Some(Approved {
@@ -1003,7 +1261,7 @@ pub(super) fn set(shared: &View, params: &Value) -> Result<Value, SeiError> {
     }
     updates.halt.send_modify(|halt| *halt += 1);
     let own = own();
-    let gone = updates.change(&shared.store, |state| {
+    let gone = updates.change(|state| {
         let now = updates.policy(state);
         if let Some(policy) = policy {
             state.before = (policy == Policy::Pause).then_some(match now {
@@ -1043,7 +1301,7 @@ pub(super) fn set(shared: &View, params: &Value) -> Result<Value, SeiError> {
 }
 
 pub(super) fn told(shared: &View) -> Result<Value, SeiError> {
-    shared.updates.told(shared)?;
+    shared.updates.told()?;
     status(shared)
 }
 
@@ -1051,7 +1309,7 @@ pub(super) fn status(shared: &View) -> Result<Value, SeiError> {
     let updates = &shared.updates;
     let state = updates.state()?;
     let policy = updates.policy(&state);
-    let stops = updates.stops(shared, &state);
+    let stops = updates.stops(&state);
     let why: Vec<_> = (stops.iter())
         .map(|(reason, why)| json!({ "reason": reason, "why": why }))
         .collect();
@@ -1087,8 +1345,10 @@ pub(super) fn status(shared: &View) -> Result<Value, SeiError> {
         "ready": state.ready.as_ref().map(release),
         "least": state.least,
         "failed": failed,
+        "waits": state.waits.as_ref().filter(|w| state.ready.as_ref().is_some_and(|r| r.build == w.build))
+            .map(|w| json!({ "times": w.times + 1, "why": w.why })),
         "withdrawn": withdrawn,
         "going": *updates.going.lock().unwrap(),
-        "notice": NOTICE,
+        "notice": first(updates.policy(&state)),
     }))
 }

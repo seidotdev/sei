@@ -6327,6 +6327,42 @@ mod handover {
             }
 
             #[test]
+            fn an_older_sei_gets_the_space_back_only_if_it_can_read_all_that_was_written() {
+                use sei_store::sqlite::DATABASE_VERSION as FORMAT;
+                let dir = tempfile::tempdir().unwrap();
+                let space = dir.path().join("space");
+                let (pool, task, _) = finished(&space);
+                archive(&pool);
+                let again = run(&pool, &request(task, "again", None)).unwrap();
+                given(&pool, &again.session, true);
+                let events = sei_types::schema::SUPPORTED_MAX_SCHEMA_VERSION;
+                let fits = |database| StorePool::fits(&space, database, events).unwrap();
+                assert!(fits(FORMAT));
+                assert!(!fits(FORMAT - 1));
+                // Written, but still beside the database.
+                let writes = db(&dir);
+                writes
+                    .execute_batch(
+                        "PRAGMA wal_autocheckpoint=0; DROP TRIGGER trg_timeline_events_no_update;
+                         DROP TRIGGER trg_session_seals_no_update;",
+                    )
+                    .unwrap();
+                for (table, column) in [
+                    ("timeline_events", "schema_version"),
+                    ("session_seals", "max_schema_version"),
+                ] {
+                    let set = |to| {
+                        let sql = format!("UPDATE {table} SET {column}={to}");
+                        assert!(writes.execute(&sql, []).unwrap() > 0);
+                    };
+                    set(events + 1);
+                    assert!(!fits(FORMAT), "{table}");
+                    set(events);
+                    assert!(fits(FORMAT), "{table}");
+                }
+            }
+
+            #[test]
             fn a_failed_run_is_not_retried_once_its_history_is_archived() {
                 let dir = tempfile::tempdir().unwrap();
                 let (pool, task, first) = started(&dir.path().join("space"));

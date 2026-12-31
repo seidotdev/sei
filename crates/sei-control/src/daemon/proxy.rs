@@ -828,6 +828,10 @@ async fn serve(shared: Arc<Shared>, stream: UnixStream) {
     if sei_os::net::is_of_another_user(&stream) {
         return;
     }
+    // Until a successor is there, or this one goes on. What asks then asks that one.
+    let Some(_outward) = super::outward(&shared).await else {
+        return;
+    };
     let current = Current::default();
     let answering = hyper::service::service_fn(|request| {
         let (shared, current) = (shared.clone(), current.clone());

@@ -87,6 +87,13 @@ fn params(which: &Which) -> std::io::Result<Value> {
 }
 
 pub async fn run(home: &Path, action: Update) -> Result<(), (u8, String)> {
+    if let Update::Apply { which, .. } = &action
+        && crate::remote::chosen().is_none()
+        && sei_control::handover::restricted(home)
+    {
+        let wanted = params(which).map_err(|e| (1, e.to_string()))?;
+        return crate::renew::repair(home, &wanted).await;
+    }
     // One connection for all of it: the daemon that this started may end with the last one.
     let link = &mut crate::open(home).await.map_err(crate::fail)?;
     let (is, as_json) = match action {
@@ -157,21 +164,10 @@ async fn apply(
     get(link, params.clone()).await?;
     let to = ask(link, "update.approve", params).await?;
     let program = to["program"].as_str().unwrap_or_default();
+    let ambient = crate::launch_env(false).map_err(|e| (1, e.to_string()))?;
     // The new one takes over, as with any other program, and says so.
-    let mut command = tokio::process::Command::new(program);
-    command
-        .arg("--home")
-        .arg(home)
-        .args(["daemon", "upgrade", "--wait"]);
-    let ended = command.arg(wait.to_string()).status().await;
-    let ended = ended.map_err(|e| (1, format!("{program} was not started: {e}")))?;
-    match ended.code() {
-        Some(0) => Ok(()),
-        code => Err((
-            code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1),
-            "the new version did not take over".into(),
-        )),
-    }
+    let done = crate::renew::change(home, program.as_ref(), wait, false, ambient).await;
+    done.map_err(|(code, why)| (code, format!("the new version did not take over: {why}")))
 }
 
 fn show(is: &Value) {
@@ -228,9 +224,12 @@ fn show(is: &Value) {
         println!("newer        none is known");
         return;
     }
-    let state = match ready.is_null() {
-        true => "not downloaded yet",
-        false => "downloaded and checked; `sei update apply` changes to it",
+    let state = match (ready.is_null(), is["policy"] == "auto") {
+        (true, _) => "not downloaded yet",
+        (false, true) => {
+            "downloaded and checked; it takes over by itself, or now with `sei update apply`"
+        }
+        (false, false) => "downloaded and checked; `sei update apply` changes to it",
     };
     println!("newer        {}, {state}", text(&found["version"]));
     for need in found["needs"].as_array().into_iter().flatten() {
@@ -238,6 +237,9 @@ fn show(is: &Value) {
     }
     if found["agreed"] == false {
         println!("agreed       no; `--agree` with `sei update apply` agrees to that");
+    }
+    if let Some(waits) = is["waits"].as_object() {
+        println!("waits        {}", text(&waits["why"]));
     }
     if let Some(failed) = is["failed"].as_object() {
         let then = match failed["gave_up"] == true {

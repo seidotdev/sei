@@ -628,12 +628,14 @@ pub async fn connect_to_end(
 /// Have the daemon `successor` starts take over from the one that runs now, or `None` when no
 /// daemon runs. Work gets `wait` to end first; what still runs then goes on under the new one.
 /// Until that has the Space, the old one can go on as before, and does if anything fails.
-/// `successor` gets the launch and the last status of the old one, which is returned too.
+/// `successor` gets the launch and the last status of the old one, which is returned too. `by_itself`:
+/// no person wanted it now, so it is not done if that ends anything.
 pub async fn replace(
     home: &Path,
     start: &'static Launcher,
     successor: impl FnOnce(&Path, &str, &Value) -> Result<Child, LinkError>,
     wait: Duration,
+    by_itself: bool,
 ) -> Result<Option<(Value, Connection)>, LinkError> {
     let Some(mut old) = connect_to_end(home, true).await? else {
         return Ok(None);
@@ -649,7 +651,8 @@ pub async fn replace(
     }
     // Held until the next daemon answers, so that nobody else starts one in between.
     let lock = start_lock(&sei_os::fs::full(home)?, Instant::now() + START_TIMEOUT).await?;
-    let request = json!({ "generation": old.generation(), "wait_secs": wait.as_secs() });
+    let request = json!({ "generation": old.generation(), "wait_secs": wait.as_secs(),
+        "by_itself": by_itself });
     old.call("daemon.drain", request).await?;
     let child = successor(home, old.generation(), &status)?;
     // Its connection stays open until then: the old daemon goes on when it closes.
@@ -737,6 +740,12 @@ async fn connect_holding(
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Keep everybody else from starting a daemon for the Space at `home`.
+pub async fn hold_start(home: &Path) -> Result<fs::File, LinkError> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    start_lock(&sei_os::fs::full(home)?, deadline).await
 }
 
 async fn start_lock(home: &Path, deadline: Instant) -> Result<fs::File, LinkError> {

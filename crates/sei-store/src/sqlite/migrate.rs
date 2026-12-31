@@ -322,6 +322,33 @@ pub(super) fn kept_copy(path: &Path) -> PathBuf {
     path.with_extension("db.before-upgrade")
 }
 
+fn new_copy(path: &Path) -> PathBuf {
+    path.with_extension("db.before-upgrade.new")
+}
+
+pub(super) fn drop_copies(path: &Path) -> Result<()> {
+    for copy in [new_copy(path), kept_copy(path)] {
+        match fs::remove_file(copy) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn fits(path: &Path, database: i64, events: u32) -> Result<bool> {
+    let Some((format, _)) = chosen(path)? else {
+        return Ok(true);
+    };
+    if format > database {
+        return Ok(false);
+    }
+    let sql = "SELECT max(coalesce((SELECT max(schema_version) FROM timeline_events),0),
+                          coalesce((SELECT max(max_schema_version) FROM session_seals),0))";
+    let newest: i64 = snapshot(path)?.query_row(sql, [], |r| r.get(0))?;
+    Ok(newest <= i64::from(events))
+}
+
 /// Open a database to write to it, after `first`, and have it keep its log beside it.
 pub(super) fn with_log(
     path: &Path,
@@ -360,7 +387,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
     if version < DATABASE_VERSION {
         if version > 0 {
             let space = super::maintenance::Maintenance::new(path.to_owned(), reserve);
-            let new = path.with_extension("db.before-upgrade.new");
+            let new = new_copy(path);
             let file = super::pool::private_file(&new)?;
             file.set_len(0)?;
             super::pool::copy(&db, &new, || space.check_space())?;

@@ -47,7 +47,7 @@ A machine can have several versions of Sei, such as one from Homebrew and one th
 - **Whichever `sei` you call,** it starts the version of the Space. `sei daemon status` shows its path and version, and whether Homebrew or Cargo installed it, if that can be told.
 - **To have another version open a Space,** run `sei daemon upgrade` with that one. You can go back in the same way, unless the newer one changed the database.
 - **When an installer replaces the program** in the same place, as `cargo install` and `brew upgrade` do, the Space goes on with the new one at its next start. Sei never writes to a program that something else installed.
-- **If that is not certain,** no version opens the Space: `program.json` is gone or damaged, the program that it names is gone, or an earlier version, which wrote no such file, used the Space last. The error says so, and `sei daemon upgrade` settles it.
+- **If that is not certain,** no version opens the Space: `program.json` is gone or damaged, the program that it names is gone, or an earlier version, which wrote no such file, used the Space last. The error says so, and `sei daemon upgrade` settles it. After [a new version that did not work](#how-a-new-version-takes-over), it also says what else mends that.
 
 | Command | Description |
 |---|---|
@@ -399,7 +399,7 @@ A rollback is refused while any session's turn is running in the same checkout, 
 | Command | Description |
 |---|---|
 | `sei provider list [--check-updates]` | Show where Claude Code, Codex, Pi and OpenCode are on this machine, their versions, whether you are signed in, and why Sei cannot use one if it cannot. A login of Claude Code that has expired and cannot be renewed counts as not signed in. OpenCode is never started to ask, because it runs only in a [sandbox](#sandboxes). `--check-updates` also asks the public npm registry for the newest versions, and looks up the public list of engines that speak the Agent Client Protocol. Sei keeps that list, shows it offline too, and runs only OpenCode of it by itself. Another one can come [from a plugin](#coding-agents-from-a-plugin). `sei exec --harness` with one of them exits `3`, and the engine is not started |
-| `sei provider check <name> [--project <project-id>] [--json]` | Try out what a coding CLI really does, in each way in which Sei starts it: directly on this machine, as a Bot, in a [sandbox](#sandboxes), and on each of your other machines. See [what it has to show](#what-a-coding-cli-has-to-show-first). It also says when nobody is signed in or the login has expired, which these tries cannot show. Exits `1` if something is missing |
+| `sei provider check <name> [--project <project-id>] [--next] [--json]` | Try out what a coding CLI really does, in each way in which Sei starts it: directly on this machine, as a Bot, in a [sandbox](#sandboxes), and on each of your other machines. See [what it has to show](#what-a-coding-cli-has-to-show-first). It also says when nobody is signed in or the login has expired, which these tries cannot show. `--next` tries one [from a plugin](#coding-agents-from-a-plugin) with the newer version of Sei that was [downloaded and waits](#newer-versions). Exits `1` if something is missing |
 | `sei provider install <name>...` | Run the vendor's official installer for a CLI that is not here yet; `--top3` does all three. Anything already here is reported and left alone, even if it is broken. The installer decides where the CLI goes and may add that directory to your shell profile |
 | `sei provider update <name>` | Update a CLI with its own update command. One from Homebrew is left to `brew upgrade` |
 | `sei agents [--json]` | List your delegated Sessions with their status and whether a turn is running now. `pending` means the reply came but a command or subagent it started is still running. Read-only; it never wakes anything |
@@ -414,7 +414,7 @@ A rollback is refused while any session's turn is running in the same checkout, 
 A coding CLI gets work only after Sei saw it do all that it has to, the way it is now. Sei plays the model for that, so it costs nothing, and none of your files are used. The hooks that you set for Claude Code and Codex, and the program that Codex notifies, do not run then. The CLI does keep these short conversations in its own history, under a folder called `trial` or `check`. It has to do what the model wants, stay where it works, ask first or take a no, go on with a conversation after it was closed, stop when it is told to, and admit a failure. A Bot must also have no tools but Sei's.
 
 - **Each way counts by itself.** What it does in a [sandbox](#sandboxes) says nothing about what it does without one, as a Bot, or on another machine. Its own screen, `sei attach <session-id> --ui tui`, counts as without one.
-- **Claude Code, Codex, Pi and OpenCode** are tried by themselves before their first turn of that kind, so that turn starts later. One [from a plugin](#coding-agents-from-a-plugin) waits until you run `sei provider check`.
+- **Claude Code, Codex, Pi and OpenCode** are tried by themselves before their first turn of that kind, so that turn starts later. One [from a plugin](#coding-agents-from-a-plugin) waits until you run `sei provider check`, also before [a newer version of Sei](#how-a-new-version-takes-over) takes over by itself.
 - **Only as it was tried:** it is tried again after its program was replaced, also by the same version, and after a change to its settings, its login, how it is paid for, or Sei itself.
 - **If something is missing,** it gets no work that way, and you read what. Your Sessions stay as they were. Once that is repaired, run `sei provider check <name>`.
 
@@ -994,13 +994,13 @@ metrics = "127.0.0.1:9464"   # Prometheus reads /metrics here
 
 This version of Sei knows no place that says which versions there are, so it looks for none; `sei update status` says so. You update it the way you installed it, and then run `sei daemon upgrade`. The rules below already hold for the versions that will look.
 
-- **Nothing changes by itself.** At most a newer version is downloaded and checked. It takes over when you run `sei update apply`. That looks once more first: a version that was withdrawn meanwhile, or whose signatures are too old, does not take over.
+- **It changes by itself only with `auto`.** Otherwise a newer version takes over when you run `sei update apply`. Both look once more first: a version that was withdrawn meanwhile, or whose signatures are too old, does not take over.
 - **You are told first.** The first command prints on stderr what looking means. Sei looks ten minutes after that at the earliest, so that you can turn it off before. A command that an agent runs does not count as telling you.
 - **You choose, for each Space:**
 
-| `sei update set` | It looks once a day | It downloads by itself | It tells you |
+| `sei update set` | It looks once a day | It downloads and [changes to it](#how-a-new-version-takes-over) by itself | It tells you |
 |---|---|---|---|
-| `auto` | Yes | Yes, but not over a network that costs something, and only with enough free space | Once for each version |
+| `auto` | Yes | Yes, but it downloads nothing over a network that costs something, and only with enough free space | Once for each version |
 | `remind` | Yes | No | Once for each version |
 | `pause --days <N>` | Yes | No | Only what cannot wait. After that it does what it did before |
 | `pin` | Yes | No | Only what cannot wait |
@@ -1015,6 +1015,16 @@ Without a choice it is `remind`, or `auto` for a Space that was made with a copy
 - **What it goes by is signed,** and by more than one key. Sei refuses a file that was changed, is too old, or is older than what it has seen already. It checks a folder in the same way.
 - **Without a network,** also with `sei daemon start --offline`, `--from <folder>` takes a copy of those public files that you brought.
 - **A new version may ask for more,** such as another permission of the system. Then it waits for your `--agree`.
+
+#### How a new version takes over
+
+- **By itself it takes nothing away.** Turns, background jobs and terminals go on with the new version. What could not go on is waited for: a check that runs, a push or message on its way, an answer of a model that comes through Sei. Meanwhile no new turn starts, and what you send waits. After ten seconds the version in use goes on as before, and Sei tries again later, first after an hour and at the latest after a day.
+- **Coding agents from a plugin** have to pass once more with the new version. Sei does not start a plugin for that by itself: a card names the command, `sei provider check plugin/<name> --project <project-id> --next`. It changes nothing for the version in use.
+- **If the new version does not start,** it is tried three times. Then the version before serves the Space again, with all that was stored until then, and a card says so. The one that failed is not tried again by itself. You need to do nothing, also not when nobody is at the computer.
+- **If the version before cannot go on either,** because the new one changed what is stored, or because it was withdrawn, no version opens the Space. Everything that is stored stays as it is, and the error says why. With `auto`, Sei then looks each hour for a signed version that works, and changes to that. Otherwise, or with a file that you brought, run `sei update apply`. You can also run `sei daemon upgrade` with a version that you know to work.
+- **As a service,** `sei daemon start --hold` stays meanwhile, so the system does not start it again and again.
+
+`sei update status` shows what a new version waits for.
 
 #### When a version is withdrawn
 

@@ -328,6 +328,20 @@ pub(crate) struct Failed {
     pub times: u32,
     pub last_ms: i64,
     pub why: String,
+    /// It was here and did not start.
+    #[serde(default)]
+    pub dead: bool,
+}
+
+/// Why the version that is here did not take the Space over yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Waits {
+    pub build: String,
+    pub times: u32,
+    pub last_ms: i64,
+    pub why: String,
+    /// Waiting alone does not end it.
+    pub decide: bool,
 }
 
 /// A candidate that fails so often is left alone until a person asks for it.
@@ -361,6 +375,8 @@ pub(crate) struct State {
     /// Which version somebody was told of.
     pub reminded: Option<String>,
     pub failed: BTreeMap<String, Failed>,
+    /// Why the one that is here did not take over yet.
+    pub waits: Option<Waits>,
     pub words: BTreeMap<String, Word>,
     pub least: Option<String>,
 }

@@ -725,6 +725,9 @@ async fn send(
                     }
                     _ => None,
                 };
+                let Some(_outward) = super::outward(shared).await else {
+                    return;
+                };
                 // It may have been stopped or taken back while the plugins were asked.
                 match shared.store.claim_part(&operation).await {
                     Ok(true) => {}

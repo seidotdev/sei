@@ -143,11 +143,17 @@ impl Engines {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let out = command(self.dir.path(), "hang", args)
-            .env("MODEL_KEY", "synth-model-key")
-            .env("SEI_TEST_LOOPBACK", "1")
-            .output()
-            .unwrap();
+        let mut run = command(self.dir.path(), "hang", args);
+        (run.env("MODEL_KEY", "synth-model-key")).env("SEI_TEST_LOOPBACK", "1");
+        let root = self.dir.path().join("root.json");
+        if root.exists() {
+            // Nobody answers there: it goes by what is here already.
+            run.env("SEI_TEST_UPDATES", "http://127.0.0.1:9/")
+                .env("SEI_TEST_UPDATES_ROOT", root)
+                .env("SEI_TEST_UPDATES_PACE", "100")
+                .env("SEI_TEST_METERED", "0");
+        }
+        let out = run.output().unwrap();
         let code = out.status.code().unwrap();
         (code, text(&out.stdout), text(&out.stderr))
     }
@@ -282,6 +288,60 @@ fn a_harness_of_a_plugin_gets_work_once_it_was_seen_to_do_all_that_it_must() {
     e.done(&e.check());
     ends(&["plugin", "remove", &id()]);
     e.refused(&next);
+}
+
+/// Nobody has a plugin run behind the user's back, also not for a version that is about to come.
+#[test]
+fn a_new_version_waits_until_the_user_has_tried_the_harness_of_a_plugin_with_it() {
+    let mut e = Engines::new("", false);
+    let home = e.dir.path().to_owned();
+    e.done(&e.check());
+    let mut next = fs::read(SEI).unwrap();
+    next.extend(b"another build");
+    let sum = ring::digest::digest(&ring::digest::SHA256, &next);
+    let build = data_encoding::HEXLOWER.encode(sum.as_ref());
+    let at = home.join(".local/share/sei/programs").join(&build);
+    fs::create_dir_all(&at).unwrap();
+    for private in [at.parent().unwrap(), &at] {
+        fs::set_permissions(private, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    fs::write(at.join("sei"), &next).unwrap();
+    fs::set_permissions(at.join("sei"), PermissionsExt::from_mode(0o755)).unwrap();
+    let refused = [&e.check()[..], &["--next"]].concat();
+    assert!(e.refused(&refused).contains("no new version is here"));
+
+    e.up = None;
+    wait_for("the daemon to go", || daemon_gone(&home));
+    fs::write(home.join("root.json"), "{}").unwrap();
+    let state = home.join("space/updates.json");
+    let said = json!({ "policy": "auto", "told_ms": 1, "ready": { "build": build, "name": "sei",
+        "size": next.len(), "version": "9.0.0", "channel": "stable", "launch": 1, "database": 9999,
+        "rollout": 100, "urgent": false, "needs": [] } });
+    fs::write(&state, said.to_string()).unwrap();
+    fs::set_permissions(&state, PermissionsExt::from_mode(0o600)).unwrap();
+    e.start("work");
+    let waits = || {
+        let state: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap_or_default();
+        state["waits"].clone()
+    };
+    wait_for("it to say what is missing", || waits()["decide"] == true);
+    let why = waits()["why"].as_str().unwrap().to_owned();
+    assert!(why.contains(NAME) && why.contains("--next"), "{why}");
+    assert!(e.done(&["update", "status"]).contains("--next"));
+
+    // That tries it with the one to come, and changes nothing for the one that works now.
+    let said = e.done(&[&e.check()[..], &["--next"]].concat());
+    assert_eq!(said.matches("yes  ").count(), 6, "{said}");
+    assert!(e.asked().is_empty(), "it costs nothing");
+    let (_, status, _) = e.run(&["daemon", "status"]);
+    assert!(!status.contains(&build), "{status}");
+    e.done(&e.work("run: echo one > made"));
+    let reads = format!("run: ls {} > there", at.display());
+    e.done(&e.work(&reads));
+    assert_eq!(fs::read_to_string(e.at.1.join("there")).unwrap(), "");
+    wait_for("nothing of that to be missing", || {
+        waits()["decide"] == false
+    });
 }
 
 #[test]

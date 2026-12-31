@@ -289,6 +289,8 @@ struct Here {
     /// Another build: other bytes, which do the same.
     new: Vec<u8>,
     metered: bool,
+    /// Where which build ends as one that fails.
+    crash: Option<String>,
 }
 
 impl Drop for Here {
@@ -306,6 +308,7 @@ impl Here {
             maker: Maker::new(),
             new,
             metered: false,
+            crash: None,
         }
     }
 
@@ -337,6 +340,9 @@ impl Here {
             )
             .env("SEI_TEST_UPDATES_PACE", PACE)
             .env("SEI_TEST_METERED", if self.metered { "1" } else { "0" });
+        if let Some(crash) = &self.crash {
+            command.env("SEI_TEST_CRASH", crash);
+        }
         command.stdin(Stdio::null());
         command
     }
@@ -398,6 +404,17 @@ impl Here {
         });
         all.join(sha(bytes))
             .join(if cfg!(windows) { "sei.exe" } else { "sei" })
+    }
+
+    /// Whether something serves the Space, without starting it.
+    fn answers(&self) -> bool {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let space = self.at("space");
+        let found = sei_link::local::connect(&space, false, None);
+        matches!(runtime.block_on(found), Ok(Some(_)))
     }
 
     fn cards(&self) -> String {
@@ -853,4 +870,152 @@ fn a_withdrawn_one_begins_none_of_what_was_named_until_that_is_taken_back() {
         &["daemon", "run", "--explicit"],
         "because of the database that it writes",
     );
+}
+
+/// Wait for something that no command is asked about: each would start what is missing.
+#[track_caller]
+fn comes(what: &str, is: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !is() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_new_one_takes_over_by_itself_and_what_was_chosen_stays() {
+    let here = Here::new();
+    here.done(&["daemon", "start"]);
+    let was = here.running();
+    here.done(&["update", "set", "auto"]);
+    here.maker
+        .says(&[release("9.0.0", &here.new, json!({}))], &[]);
+    let kept = sei_os::fs::full(here.dir.path()).unwrap();
+    here.until("the new version to serve", |is| {
+        let runs = is["program"]["path"].as_str().unwrap_or_default();
+        Path::new(runs).starts_with(&kept)
+    });
+    assert_ne!(here.running(), was);
+    assert_eq!(
+        here.running(),
+        sei_os::fs::full(&here.kept(&here.new)).unwrap()
+    );
+    let is = here.status();
+    assert_eq!(
+        (&is["policy"], &is["ready"], &is["waits"], &is["failed"]),
+        (&json!("auto"), &Value::Null, &Value::Null, &Value::Null)
+    );
+    // It stays without anybody, as the one before did.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(here.answers(), "it left with its last client");
+    comes("the change to be over", || {
+        !here.at("space/handover.json").exists()
+    });
+}
+
+#[test]
+fn one_that_does_not_start_gives_the_space_back_and_does_not_come_again() {
+    for point in ["begun", "opened", "seen"] {
+        let mut here = Here::new();
+        let bad = sha(&here.new);
+        here.crash = Some(format!("{point} {bad}"));
+        here.done(&["daemon", "start"]);
+        let was = here.running();
+        here.maker
+            .says(&[release("9.0.0", &here.new, json!({}))], &[]);
+        here.done(&["update", "set", "auto"]);
+        // Nobody asks for anything meanwhile: this comes back by itself.
+        let file = here.at("space/updates.json");
+        comes("to give it up", || {
+            let state = fs::read(&file).unwrap_or_default();
+            let state: Value = serde_json::from_slice(&state).unwrap_or_default();
+            state["failed"][&bad]["dead"] == true
+        });
+        comes("the version before", || here.answers());
+        assert_eq!(here.running(), was, "{point}");
+        let is = here.status();
+        assert_eq!(is["ready"], Value::Null, "{point}: {is:#}");
+        assert!(!here.at("space/handover.json").exists());
+        let gets = here.maker.gets();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!((here.maker.gets(), here.running()), (gets, was));
+    }
+}
+
+#[test]
+fn where_neither_may_open_the_space_only_a_signed_one_mends_it() {
+    let mut here = Here::new();
+    let bad = sha(&here.new);
+    here.crash = Some(format!("seen {bad}"));
+    here.done(&["daemon", "start"]);
+    let was = fs::read(OWN).unwrap();
+    // The one that runs was withdrawn: nothing goes back to it.
+    let gone = || word(1, &sha(&was), "withdrawn", json!([]));
+    here.maker
+        .says(&[release("9.0.0", &here.new, json!({}))], &[gone()]);
+    here.done(&["update", "set", "auto"]);
+    let stage = || {
+        let record = fs::read(here.at("space/handover.json")).unwrap_or_default();
+        let record: Value = serde_json::from_slice(&record).unwrap_or_default();
+        record["stage"].as_str().unwrap_or_default().to_owned()
+    };
+    comes("neither to serve it", || stage() == "restricted");
+    let before = fs::read(here.at("space/sei.db")).unwrap();
+    here.refused(&["agents"], "it was withdrawn");
+    here.refused(&["agents"], "sei update apply");
+    for copy in ["sei.db.before-upgrade", "sei.db.before-upgrade.new"] {
+        assert!(!here.at("space").join(copy).exists());
+    }
+    // Whatever keeps it running is not told to try again, and it opens nothing.
+    let mut kept = here
+        .command(OWN, &["daemon", "start", "--hold"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(kept.try_wait().unwrap().is_none(), "it ended");
+    assert_eq!(fs::read(here.at("space/sei.db")).unwrap(), before);
+    assert_eq!(stage(), "restricted");
+    // A signed one that works comes by itself, since that is what this Space does.
+    let mut mends = fs::read(OWN).unwrap();
+    mends.extend(b"one that works");
+    let all = [
+        release("9.0.0", &here.new, json!({})),
+        release("9.0.1", &mends, json!({})),
+    ];
+    here.maker.says(&all, &[gone()]);
+    comes("the one that works", || {
+        !here.at("space/handover.json").exists()
+    });
+    let runs = here.running();
+    let _ = kept.kill();
+    let _ = kept.wait();
+    assert_eq!(runs, sei_os::fs::full(&here.kept(&mends)).unwrap());
+}
+
+#[test]
+fn a_change_that_nobody_can_tell_the_state_of_stops_everything_until_a_person_mends_it() {
+    let here = Here::new();
+    here.done(&["daemon", "start"]);
+    here.stop();
+    let file = here.at("space/handover.json");
+    for bad in ["{", "{\"format\":99}", "{\"format\":1}"] {
+        fs::write(&file, bad).unwrap();
+        here.refused(&["agents"], "cannot be used");
+        // Also whoever is started without anybody deciding what.
+        let out = here.run(OWN, &["daemon", "run"]);
+        assert!(!out.status.success(), "{bad}: {out:?}");
+        assert_eq!(fs::read(&file).unwrap(), bad.as_bytes());
+    }
+    // One that is signed and here takes it over.
+    here.maker
+        .says(&[release("9.0.0", &here.new, json!({}))], &[]);
+    let said = here.done(&["update", "apply", "--agree"]);
+    assert!(said.contains("now runs version"), "{said}");
+    assert_eq!(
+        here.running(),
+        sei_os::fs::full(&here.kept(&here.new)).unwrap()
+    );
+    assert!(!file.exists());
 }

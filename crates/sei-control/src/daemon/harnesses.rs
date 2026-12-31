@@ -86,13 +86,16 @@ pub(super) struct Brought {
     pub env: Vec<String>,
     /// The folder it works in.
     pub at: Option<PathBuf>,
+    /// The Sei that has it work, if that is not this one but the one to come.
+    pub host: Option<PathBuf>,
 }
 
 impl Brought {
     pub fn new(env: &[String], at: Option<PathBuf>) -> Self {
         let steers = |name: &&String| STEERS.iter().any(|start| name.starts_with(start));
         let env = env.iter().filter(steers).cloned().collect();
-        Self { env, at }
+        let host = None;
+        Self { env, at, host }
     }
 }
 
@@ -109,6 +112,7 @@ pub(super) struct Chain {
     env: Vec<Variable>,
     /// The settings for Codex that come with the project, by their place in `.codex`.
     settings: BTreeMap<String, String>,
+    host: Option<PathBuf>,
 }
 
 /// The rules in a folder of settings for Codex: which commands it runs without asking.
@@ -314,7 +318,8 @@ async fn chain(
         }
         _ => {
             let (space, files) = (shared.path.clone(), program.clone());
-            let files = tokio::task::spawn_blocking(move || prints(&space, &files));
+            let host = brought.host.clone();
+            let files = tokio::task::spawn_blocking(move || prints(&space, host, &files));
             json!(files.await.map_err(internal)?.map_err(internal)?)
         }
     };
@@ -338,12 +343,18 @@ async fn chain(
         speaks,
         env,
         settings,
+        host: brought.host.clone(),
     })
 }
 
-/// Stand for this Sei and for the program at `path`, as they are on disk.
-pub(crate) fn prints(space: &Path, path: &Path) -> std::io::Result<[String; 2]> {
-    let own = Sandbox::print(space, &std::env::current_exe()?)?;
+/// Stand for the Sei at `host`, or else this one, and for the program at `path`, as they are on disk.
+pub(crate) fn prints(
+    space: &Path,
+    host: Option<PathBuf>,
+    path: &Path,
+) -> std::io::Result<[String; 2]> {
+    let host = host.map_or_else(std::env::current_exe, Ok)?;
+    let own = Sandbox::print(space, &host)?;
     Ok([own, Sandbox::print(space, path)?])
 }
 
@@ -468,6 +479,46 @@ async fn tried(
     Ok((found, kept.await?))
 }
 
+/// What to do before `host`, which is `version` of Sei, takes over: try out with it each harness of a
+/// plugin that gets work now. Only a person has a plugin run.
+pub(super) async fn untried(
+    shared: &Shared,
+    version: &str,
+    host: &Path,
+) -> Result<Vec<String>, SeiError> {
+    let next = Brought {
+        host: Some(host.into()),
+        ..Brought::default()
+    };
+    let mut lacks = Vec::new();
+    for (project, state) in shared.store.projects().await? {
+        if state.archived_at.is_some() {
+            continue;
+        }
+        let id = project.project_id;
+        let bound = shared.store.plugin_bindings(Some(id)).await?;
+        let names: std::collections::BTreeSet<_> = (bound.into_iter())
+            .map(|bound| bound.capability)
+            .filter(|name| name.starts_with(PLUGIN))
+            .collect();
+        for name in names {
+            let mut works = [false; 2];
+            for (works, brought) in works.iter_mut().zip([&Brought::default(), &next]) {
+                let seen = seen(shared, Some(id), &name, &Hold::Sandbox, brought).await;
+                *works = matches!(seen, Ok((_, Some(check))) if check.missing.is_empty());
+            }
+            if works == [true, false] {
+                lacks.push(format!(
+                    "{name}, which the project {} uses, was not seen to work with version {version}. \
+                     `sei provider check {name} --project {id} --next` tries that and costs nothing.",
+                    state.name
+                ));
+            }
+        }
+    }
+    Ok(lacks)
+}
+
 /// The ways in which a harness can get work, and those in which it could but for this system.
 fn ways(name: &str, there: Vec<(Remote, String)>) -> (Vec<Hold>, Vec<Hold>) {
     let there = there
@@ -507,7 +558,17 @@ pub(super) async fn check(shared: &Shared, params: &Value) -> Result<Value, SeiE
         ));
     }
     let _one = shared.trying.lock().await;
-    let brought = Brought::default();
+    let mut brought = Brought::default();
+    if params["next"] == true {
+        // The others are tried by themselves when that version runs.
+        if !name.starts_with(PLUGIN) {
+            return Err(error(
+                ErrorCode::InvalidParams,
+                "only a harness of a plugin is tried with the version that waits",
+            ));
+        }
+        brought.host = Some(updates::next(&shared.updates)?.1);
+    }
     let (mut found, mut works) = (Vec::new(), true);
     let mut program = None;
     let mut checked_at = String::new();
@@ -802,6 +863,7 @@ impl<'a> Room<'a> {
                     values,
                     &view.path,
                     Duration::ZERO,
+                    self.chain.host.as_deref(),
                 )
             }
         };

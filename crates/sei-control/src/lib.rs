@@ -11,6 +11,7 @@ mod diary;
 pub mod doctor;
 pub mod effects;
 mod frame;
+pub mod handover;
 mod hooks;
 pub mod host;
 mod interaction;

@@ -473,7 +473,7 @@ pub(super) async fn look(shared: &Arc<Shared>) -> Result<(), SeiError> {
         turns.turns.lock().unwrap().spawn(async move {
             let done = find_out(&shared, race).await;
             if let Err(e) = done
-                && e.code != ErrorCode::DaemonShuttingDown
+                && !put_off(&e)
             {
                 crate::log!("sei: the race {race} was not looked at: {}", e.message);
             }
@@ -503,7 +503,7 @@ async fn find_out(shared: &Shared, race: WorkItemId) -> Result<(), SeiError> {
             } => {
                 let of = view(shared, race).await?;
                 if let Err(e) = candidate(shared, &of, task, snapshot, checkout).await {
-                    if e.code == ErrorCode::DaemonShuttingDown {
+                    if put_off(&e) {
                         return Err(e);
                     }
                     let judged = Judged {

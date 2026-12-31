@@ -173,6 +173,8 @@ struct Life {
     /// Requests being carried out, and those that only watch.
     requests: usize,
     watching: usize,
+    /// What is being sent out of this machine for somebody, and nobody could send again.
+    outward: usize,
 }
 
 impl Life {
@@ -198,6 +200,8 @@ struct Shared {
     changed: Notify,
     /// Set when a successor takes over: turns are left to it.
     leaving: tokio::sync::watch::Sender<bool>,
+    /// Whether somebody at this machine has reached it.
+    seen: AtomicBool,
     /// Set while the disk is nearly full: then what works on this machine stands still.
     brake: tokio::sync::watch::Sender<bool>,
     /// Set at the end: connections read no further request.
@@ -284,7 +288,7 @@ struct Shared {
     funnel: Option<u16>,
     observe: crate::provider::Observe,
     telemetry: telemetry::Telemetry,
-    updates: updates::Updates,
+    updates: Arc<updates::Updates>,
     /// Why nothing here goes on, if so. It can be read all the same.
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
@@ -898,6 +902,21 @@ pub fn check_upgrade(home: &Path) -> Result<(), DaemonError> {
     StorePool::rehearse_upgrade(home, &scratch).map_err(DaemonError::Store)
 }
 
+pub use updates::{mend, mend_every};
+
+/// End here as a program does that fails, if a test wants that of this very build.
+fn crash(ambient: &std::collections::HashMap<String, String>, at: &str) {
+    if let Some(wanted) = ambient
+        .get("SEI_TEST_CRASH")
+        .filter(|_| cfg!(debug_assertions))
+        && let Some((point, build)) = wanted.split_once(' ')
+        && point == at
+        && crate::programs::own_build() == Some(build)
+    {
+        std::process::exit(99);
+    }
+}
+
 /// Open the store. A successor waits for the daemon before it to let go of the writer lock;
 /// meanwhile requests queue at the endpoint.
 async fn open(home: &Path, succeeds: bool) -> Result<StorePool, DaemonError> {
@@ -945,7 +964,9 @@ pub async fn run(
         ),
         None => None,
     };
+    crash(&ambient, "begun");
     let store = open(home, taken.is_some()).await?;
+    crash(&ambient, "opened");
     // Every Space has its `@sei` from the start.
     let begun_ms = telemetry::now_ms();
     let space = store.init_space().await.map_err(DaemonError::Init)?;
@@ -1084,7 +1105,14 @@ pub async fn run(
     };
     let copied = crate::transfer::histories(&home);
     let telemetry = telemetry::Telemetry::new(&home, &store, &copied, &ambient, begun_ms);
-    let updates = updates::Updates::new(&home, &store, &ambient).map_err(DaemonError::Init)?;
+    let updates = updates::Updates::new(
+        &home,
+        Some(&store),
+        &ambient,
+        offline.clone(),
+        held.is_some(),
+    );
+    let updates = Arc::new(updates.map_err(DaemonError::Init)?);
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
@@ -1093,6 +1121,7 @@ pub async fn run(
         }),
         changed: Notify::new(),
         leaving: Default::default(),
+        seen: Default::default(),
         brake: Default::default(),
         closing: Default::default(),
         stops: Default::default(),
@@ -1168,9 +1197,9 @@ pub async fn run(
         eprintln!("{notice}");
         (shared.telemetry.told(&shared)).map_err(DaemonError::Init)?;
     }
-    if explicit && let Some(notice) = shared.updates.notice(&shared) {
+    if explicit && let Some(notice) = shared.updates.notice() {
         eprintln!("{notice}");
-        (shared.updates.told(&shared)).map_err(DaemonError::Init)?;
+        (shared.updates.told()).map_err(DaemonError::Init)?;
     }
     let remote = network::wanted(&shared).await.map_err(DaemonError::Init)?;
     let channels = channels::wanted(&shared).await.map_err(DaemonError::Init)?;
@@ -1475,6 +1504,17 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         return;
     }
     let _guard = keep_alive.then(|| Departure(shared.clone()));
+    // Somebody outside of this process gets at it, and it serves: only that shows that it works.
+    if matches!(caller, Caller::Local(_)) && !shared.seen.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        crash(&shared.ambient, "seen");
+        match crate::handover::over(&shared.path) {
+            Ok(()) => shared
+                .seen
+                .store(true, std::sync::atomic::Ordering::Relaxed),
+            Err(e) => crate::log!("sei: the change of version is not written down as over: {e}"),
+        }
+    }
     if params["telemetry"] == false {
         shared.telemetry.unwanted();
     }
@@ -1497,7 +1537,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
     if let (Caller::Local(_), Some(notice)) = (caller, shared.telemetry.notice(&shared)) {
         ready["telemetry_notice"] = json!(notice);
     }
-    if let (Caller::Local(_), Some(notice)) = (caller, shared.updates.notice(&shared)) {
+    if let (Caller::Local(_), Some(notice)) = (caller, shared.updates.notice()) {
         ready["update_notice"] = json!(notice);
     }
     let ready = match caller {
@@ -1664,14 +1704,11 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
                     | "session.resume"
                     | "work_item.run_again"
                     | "run.retry"
+                    | "race.start"
                     | "agent.ask"
             ) =>
         {
-            return Err(error(
-                ErrorCode::DaemonDraining,
-                "an upgrade is under way, so no new turn starts now; \
-                 try again soon, or let the input wait with `sei session send`",
-            ));
+            return Err(draining());
         }
         _ => {}
     }
@@ -1685,6 +1722,51 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
 
 /// How long commands under way may take once an upgrade refuses new ones.
 const FINISH: Duration = Duration::from_secs(5);
+
+fn draining() -> SeiError {
+    error(
+        ErrorCode::DaemonDraining,
+        "an upgrade is under way, so no new turn starts now; \
+         try again soon, or let the input wait with `sei session send`",
+    )
+}
+
+/// Nothing is wrong with what was asked for: this daemon, or the next one, does it later.
+fn put_off(e: &SeiError) -> bool {
+    matches!(
+        e.code,
+        ErrorCode::DaemonDraining | ErrorCode::DaemonShuttingDown
+    )
+}
+
+/// Something goes out of this machine as long as this is there.
+struct Outward(Arc<Shared>);
+
+impl Drop for Outward {
+    fn drop(&mut self) {
+        self.0.update(|life| life.outward -= 1);
+    }
+}
+
+/// Wait until something may be sent. Nothing is any more once a successor is about to take over, since
+/// that one could not tell whether it arrived. `None`: this daemon leaves, and the next one sends it.
+async fn outward(shared: &Arc<Shared>) -> Option<Outward> {
+    loop {
+        {
+            let mut life = shared.life.lock().unwrap();
+            match life.phase {
+                Phase::Serving | Phase::Draining => {
+                    life.outward += 1;
+                    return Some(Outward(shared.clone()));
+                }
+                Phase::Stopping => return None,
+                Phase::Closed => {}
+            }
+        }
+        // shortcut: polls, because this lasts for some seconds at most and hardly ever happens.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 
 fn shutting_down() -> SeiError {
     error(ErrorCode::DaemonShuttingDown, "the daemon is shutting down")
@@ -1719,9 +1801,17 @@ async fn yielded(stream: &mut UnixStream, shared: &Shared, id: String, params: &
         let _ = reply(stream, id, Err(error(ErrorCode::Conflict, why))).await;
         return;
     }
+    // From here on this version may be needed again, by whoever finds that the next one does not work.
+    if let Err(e) = crate::handover::begin(&shared.path, &shared.generation) {
+        shared.keep_endpoint();
+        let _ = reply(stream, id, Err(e)).await;
+        return;
+    }
     if reply(stream, id, Ok(json!({}))).await.is_ok() {
         shared.leaving.send_replace(true);
         shared.update(|life| life.phase = Phase::Stopping);
+    } else if let Err(e) = crate::handover::over(&shared.path) {
+        crate::log!("sei: the change of version is not written down as over: {e}");
     }
 }
 
@@ -1747,6 +1837,8 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
             .is_ok();
     }
     let wait = Duration::from_secs(params["wait_secs"].as_u64().unwrap_or(0));
+    // Nobody is there who agreed to lose anything: then time that is over allows nothing more.
+    let by_itself = params["by_itself"] == true;
     let deadline = tokio::time::Instant::now() + wait;
     let (read, mut write) = stream.split();
     let result = loop {
@@ -1766,9 +1858,15 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
             .filter(|turn| turn.pinned.load(std::sync::atomic::Ordering::Relaxed))
             .count();
         let over = tokio::time::Instant::now() >= deadline;
+        let live = shared.live.lock().unwrap().len();
         let requests = {
             let mut life = shared.life.lock().unwrap();
             let done = turns + life.turns + background == 0;
+            if by_itself {
+                // Beside the turns themselves, which the next version goes on with, only what can end.
+                pinned += life.outward + life.turns.max(turns).saturating_sub(live);
+            }
+            let done = done && (!by_itself || pinned == 0);
             if (done || over && pinned == 0) && life.phase == Phase::Draining {
                 life.phase = Phase::Closed;
             }
@@ -1778,6 +1876,12 @@ async fn drain(stream: &mut UnixStream, shared: &Arc<Shared>, id: String, params
             }
             life.requests - 1
         };
+        if over && pinned > 0 && by_itself {
+            break Some(Err(error(
+                ErrorCode::Conflict,
+                "something runs or is being sent that another version could not go on with",
+            )));
+        }
         if over && pinned > 0 {
             break Some(Err(error(
                 ErrorCode::Conflict,
@@ -2663,6 +2767,7 @@ async fn run_turn(
                         values,
                         &shared.path,
                         shared.window,
+                        None,
                     )
                     .map_err(internal)?
                 }
@@ -4026,6 +4131,16 @@ async fn instructions(
 }
 
 impl Shared {
+    /// [`Self::hold`] for a new turn, whoever wants it. None starts while a successor waits.
+    fn begin(&self, place: &Place) -> Result<Option<crate::checkpoint::TurnHold>, SeiError> {
+        match self.life.lock().unwrap().phase {
+            Phase::Serving => {}
+            Phase::Draining => return Err(draining()),
+            Phase::Closed | Phase::Stopping => return Err(shutting_down()),
+        }
+        self.hold(place)
+    }
+
     /// A turn's share of the lock on its files, if it has any.
     fn hold(&self, place: &Place) -> Result<Option<crate::checkpoint::TurnHold>, SeiError> {
         let hold = |checkout| self.checkpoints.hold(checkout);
@@ -4415,7 +4530,7 @@ async fn accept_resume(
         redactor,
         workspace,
     } = continuation(shared, summary, asked, params).await?;
-    let hold = shared.hold(&place)?;
+    let hold = shared.begin(&place)?;
     // Resuming only to watch is `attach`; a resumed turn always has something to send.
     let prompt = params["prompt"]
         .as_str()

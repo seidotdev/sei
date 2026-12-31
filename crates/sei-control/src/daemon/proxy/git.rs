@@ -176,8 +176,11 @@ async fn push(
         answer: Mutex::default(),
         cut,
     };
+    let outward = super::super::outward(shared).await;
+    let outward = outward.ok_or_else(|| Denied::scope("Sei is leaving; push again"))?;
     // What becomes of it is stored even if whoever pushes is gone.
     let sending = tokio::spawn(async move {
+        let _outward = outward;
         let mut done = effects::carry_out(&host.shared.store, &host, &intent).await?;
         if done.state == "pending" {
             // An emergency stop came in between, and what was to be pushed is kept nowhere.
@@ -415,7 +418,11 @@ pub(super) async fn look_up_left(shared: &Arc<Shared>) {
     let requests = requests.into_iter().map(|effect| effect.operation_id);
     super::super::requests::look_up_left(shared, requests.collect());
     let host = looking(shared);
+    let shared = shared.clone();
     tokio::spawn(async move {
+        let Some(_outward) = super::super::outward(&shared).await else {
+            return;
+        };
         if let Err(e) = effects::settle(&host.shared.store, &host, left).await {
             crate::log!("sei: earlier pushes were not looked up: {}", e.message);
         }

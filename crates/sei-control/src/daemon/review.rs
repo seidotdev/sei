@@ -170,7 +170,7 @@ pub(super) async fn look(shared: &Arc<Shared>) -> Result<(), SeiError> {
         shared.turns.lock().unwrap().spawn(async move {
             if let Some(_only) = Only::one(&own, id)
                 && let Err(e) = review(&own, id, &own.reviewers.by).await
-                && e.code != ErrorCode::DaemonShuttingDown
+                && !put_off(&e)
             {
                 crate::log!("sei: {id} was not reviewed: {}", e.message);
             }

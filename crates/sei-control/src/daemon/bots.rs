@@ -477,9 +477,7 @@ pub(super) async fn start_if_room(shared: &Arc<Shared>, task: WorkItemId) {
     let most = shared.feed.most();
     let done = match shared.store.has_room(task, most, &run).await {
         Ok(true) => match try_start(shared, task, false).await {
-            Err(e) if e.code != ErrorCode::DaemonShuttingDown => {
-                shared.store.not_begun(task, &e.message).await
-            }
+            Err(e) if !put_off(&e) => shared.store.not_begun(task, &e.message).await,
             _ => Ok(()),
         },
         Ok(false) => {
