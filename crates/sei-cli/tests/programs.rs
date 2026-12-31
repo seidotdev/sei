@@ -90,6 +90,8 @@ impl Here {
     }
 }
 
+const NAME: &str = if cfg!(windows) { "sei.exe" } else { "sei" };
+
 fn other(at: &Path) {
     fs::copy(OWN, at).unwrap();
     let file = fs::OpenOptions::new().append(true).open(at).unwrap();
@@ -97,7 +99,7 @@ fn other(at: &Path) {
 }
 
 fn own() -> PathBuf {
-    Path::new(OWN).canonicalize().unwrap()
+    sei_os::fs::full(Path::new(OWN)).unwrap()
 }
 
 #[test]
@@ -229,7 +231,7 @@ fn a_copy_of_ours_is_there_for_as_long_as_something_needs_it() {
     };
     let (one, two) = (kept(Path::new(OWN)), kept(&here.new));
     assert_eq!(kept(&here.new), two);
-    let program = one.canonicalize().unwrap().join("sei");
+    let program = sei_os::fs::full(&one).unwrap().join(NAME);
     sei_link::local::prepare_home(&here.at("a")).unwrap();
     here.done(&program, "a", &["daemon", "upgrade"]);
     // It is not removed while it is being started.
@@ -240,7 +242,7 @@ fn a_copy_of_ours_is_there_for_as_long_as_something_needs_it() {
                 tidy(&all).unwrap();
             }
         });
-        assert_eq!(here.started(OWN, "a"), one.join("sei"));
+        assert_eq!(here.started(OWN, "a"), one.join(NAME));
         done.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     for copy in [&one, &two] {
@@ -286,23 +288,23 @@ fn a_copy_of_ours_is_there_for_as_long_as_something_needs_it() {
     assert!(!one.exists() && !all.join(".gone-x").exists());
     // A copy that somebody changed is none.
     let changed = kept(&here.new);
-    here.done(changed.join("sei"), "c", &["daemon", "start"]);
+    here.done(changed.join(NAME), "c", &["daemon", "start"]);
     here.stop("c");
     #[cfg(unix)]
     fs::set_permissions(
-        changed.join("sei"),
+        changed.join(NAME),
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )
     .unwrap();
-    other(&changed.join("sei"));
+    other(&changed.join(NAME));
     let mut file = fs::OpenOptions::new()
         .append(true)
-        .open(changed.join("sei"))
+        .open(changed.join(NAME))
         .unwrap();
     std::io::Write::write_all(&mut file, b"!").unwrap();
     drop(file);
     let said = here.refused(OWN, "c", &["agents"]);
     assert!(said.contains("which is gone or was changed"), "{said}");
-    let said = here.refused(changed.join("sei"), "c", &["daemon", "run"]);
+    let said = here.refused(changed.join(NAME), "c", &["daemon", "run"]);
     assert!(said.contains("does not open it"), "{said}");
 }

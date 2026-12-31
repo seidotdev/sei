@@ -384,10 +384,13 @@ pub fn add(all: &Path, from: &Path, version: &str, launch: u32, id: &str) -> io:
     sei_os::fs::folder(&new)?;
     let made = (|| {
         let at = new.join(NAME);
-        io::copy(&mut fs::File::open(from)?, &mut sei_os::fs::create(&at)?)?;
+        // Windows only lets one that writes a file have it put on the disk.
+        let mut file = sei_os::fs::create(&at)?;
+        io::copy(&mut fs::File::open(from)?, &mut file)?;
         #[cfg(unix)]
         fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o500))?;
-        fs::File::open(&at)?.sync_all()?;
+        file.sync_all()?;
+        drop(file);
         let digest = digest(&at)?;
         let to = all.join(&digest);
         match to.exists() {
