@@ -18900,6 +18900,14 @@ mod graph {
             [t2, h2].map(|id| s.led_by(id)),
             [x, b].map(|id| id.to_string())
         );
+        // What is done again follows too, but not to a Bot that does not work there.
+        let a = s.led_by(t);
+        assert_ne!(a, x.to_string());
+        let (bind, unbind) = (vec![], vec![s.a]);
+        s.change("unbind", x, BotChange::Projects { bind, unbind })
+            .unwrap();
+        s.run(t, "T again").unwrap();
+        assert_eq!(s.led_by(t), a);
     }
 
     #[test]
@@ -19429,18 +19437,25 @@ mod graph {
         let g = s.goal("G");
         let t = s.piece(g, "T");
         s.runs(t, "t1", Outcome::Succeeded);
-        let because = |goal: WorkItemId| {
-            let plan = s
-                .pool
-                .goes_on_from(t.to_string(), Some(goal.to_string()), None, false);
+        let from = |task: WorkItemId, goal: WorkItemId| {
+            let plan = (s.pool).goes_on_from(task.to_string(), Some(goal.to_string()), None, false);
             block_on(plan).unwrap().because
         };
+        let because = |goal| from(t, goal);
         assert_eq!(because(g), None);
         // One of its Tasks became a Goal: what is in there is for another one.
         let up = s.piece(g, "up");
         s.set("promote", up, WorkItemChange::Promote).unwrap();
         assert!(because(up).unwrap().contains("the same Goal"));
         assert_eq!(because(g), None);
+        // Also for what was done below that before.
+        let whole = s.piece(g, "whole");
+        let part = s.piece(whole, "part");
+        s.piece(whole, "rest");
+        s.runs(part, "p1", Outcome::Succeeded);
+        assert_eq!(from(part, g), None);
+        s.set("split", whole, WorkItemChange::Promote).unwrap();
+        assert!(from(part, whole).unwrap().contains("the same Goal"));
         s.hands(g, x);
         assert!(because(g).unwrap().contains("did not make it"));
     }
