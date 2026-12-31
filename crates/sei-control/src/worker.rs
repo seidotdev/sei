@@ -1888,7 +1888,7 @@ mod tests {
             Post::at(dir.path(), "test"),
         );
         let queues = watch::channel(()).0;
-        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, true);
+        let turn = crate::live::Turn::new(session.session_id.agent(), session.physical_session_id, true);
         let mut host = TurnHost::new(
             &pool,
             &session,
