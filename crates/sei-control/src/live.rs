@@ -3,7 +3,7 @@
 //! after its snapshot is missed and nothing before it is repeated.
 use sei_types::{
     envelope::Position,
-    id::{AgentId, PhysicalSessionId},
+    id::{AgentId, PhysicalSessionId, SessionId},
 };
 use serde_json::{Value, json};
 use std::{
@@ -142,7 +142,7 @@ impl Turn {
         while from < text.len() {
             let to = text.floor_char_boundary(from + most);
             pieces.push(
-                json!({ "session_id": self.session, "block": block, "revision": revision,
+                json!({ "session_id": SessionId::from(self.session), "block": block, "revision": revision,
                 "offset": offset + from, "text": text[from..to] }),
             );
             from = to;

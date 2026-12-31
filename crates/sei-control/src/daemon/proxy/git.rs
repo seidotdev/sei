@@ -150,7 +150,7 @@ async fn push(
         payload: json!({ "old": push.old, "new": push.new }),
         what: format!("Push commit {} to {}", &push.new[..12], push.name),
     };
-    let what = json!({ "session_id": held.session, "to": wish.destination, "branch": push.name,
+    let what = json!({ "session_id": sei_types::id::SessionId::from(held.session), "to": wish.destination, "branch": push.name,
         "from": push.old, "commit": push.new });
     // First, so that nobody is asked to approve what comes to nothing. It holds for this push
     // only: the next one is asked about again.

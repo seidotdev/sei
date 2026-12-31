@@ -69,7 +69,10 @@ pub(super) async fn export(shared: &Shared, params: &Value) -> Result<Value, Sei
             ),
         ));
     }
-    let Conversation { events, mut loss } = shared.store.conversation(session.session_id).await?;
+    let Conversation { events, mut loss } = shared
+        .store
+        .conversation(session.session_id.agent())
+        .await?;
     let env = shared.ambient.clone();
     let dry_run = params["dry_run"] == true;
     let id = session.session_id;

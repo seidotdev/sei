@@ -343,7 +343,7 @@ fn what_is_not_a_run_is_refused_before_one_starts() {
     input["forwardedProps"] = json!({ "sei": asked });
     assert!(refused(run(home, &input), 400).contains("1.0"));
     // Its own refusals have a status too, as long as nothing has started.
-    let unknown = json!({ "session_id": "agt_01ARZ3NDEKTSV4RRFFQ69G5FAV" });
+    let unknown = json!({ "session_id": "ses_01ARZ3NDEKTSV4RRFFQ69G5FAV" });
     let why = operate(home, "command", "session.stop", "op-0", unknown);
     assert!((400..500).contains(&why.status), "{}", why.status);
 

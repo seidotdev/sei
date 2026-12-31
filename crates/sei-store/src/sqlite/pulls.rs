@@ -1,6 +1,6 @@
 //! The pull requests that Sessions opened from their own branches: what the service says became of
 //! them, and when a Session goes on with one by itself. Nothing here merges anything.
-use super::{Result, StoreError, StorePool, channels::short, feed, project::NOW};
+use super::{Result, StoreError, StorePool, channels::short, feed, project::NOW, session};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -839,7 +839,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             title: format!("{}#{}: {}", link.kept.repo, link.kept.number, link.title),
             project_id: project,
             work_item_id: Some(link.kept.task),
-            session_id: session,
+            session_id: session.as_deref().and_then(session::named),
             lead,
             options,
             details: json!({ "is": kind, "reason": why, "pull": pull }),

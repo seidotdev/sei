@@ -270,11 +270,11 @@ impl Session {
         };
         let file = folder(&spec.cwd).join(format!("{thread}.json"));
         let mut owed = None;
-        let snapshot = match &spec.resume_thread_id {
+        let snapshot = match &spec.resume_native_session_id {
             None => ThreadSnapshot::new(thread.as_str()),
             Some(_) => match fs::read(&file) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err((NotSent::ThreadGone, e));
+                    return Err((NotSent::NativeSessionGone, e));
                 }
                 Err(e) => return Err(unavailable(e)),
                 Ok(kept) => {
@@ -322,7 +322,7 @@ impl Session {
         ))
     }
 
-    pub fn thread_id(&self) -> &str {
+    pub fn native_session_id(&self) -> &str {
         &self.thread
     }
 
@@ -361,7 +361,7 @@ impl Session {
         // of what came before.
         let alone = (panels.did.is_some() || panels.alone)
             && prompt == spec.prompt
-            && spec.resume_thread_id.is_some();
+            && spec.resume_native_session_id.is_some();
         let turn = Turn {
             id: id.clone(),
             message: (!alone).then_some(message),

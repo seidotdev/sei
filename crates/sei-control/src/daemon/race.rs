@@ -276,7 +276,7 @@ pub(super) async fn may_repair(
     shared: &Shared,
     session: &DelegatedSession,
 ) -> Result<bool, SeiError> {
-    let Some((task, seat)) = shared.store.seat_of(session.session_id).await? else {
+    let Some((task, seat)) = shared.store.seat_of(session.session_id.agent()).await? else {
         return Ok(true);
     };
     if seat.repairs == 0 {

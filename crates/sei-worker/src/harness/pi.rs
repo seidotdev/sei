@@ -332,12 +332,12 @@ impl Session {
             return Err(super::no_effort(asked, why));
         }
         session.window = state["model"]["contextWindow"].as_u64();
-        if spec.resume_thread_id.is_some() {
+        if spec.resume_native_session_id.is_some() {
             let kept = session.ask(json!({ "type": "get_entries" })).await?;
             let turns = turns(&kept);
             if turns.is_empty() {
                 let gone = io::Error::other("Pi no longer has it");
-                return Err((NotSent::ThreadGone, gone));
+                return Err((NotSent::NativeSessionGone, gone));
             }
             let last = spec.last_turn_id.as_deref();
             if last.is_some_and(|last| !turns.contains(last)) {
@@ -358,7 +358,7 @@ impl Session {
         answer.map_err(unavailable)
     }
 
-    pub fn thread_id(&self) -> &str {
+    pub fn native_session_id(&self) -> &str {
         &self.thread
     }
 

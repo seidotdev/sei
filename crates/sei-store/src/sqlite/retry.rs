@@ -160,23 +160,23 @@ pub(super) fn record(
     let agent = agent.to_string();
     verify_chain(tx, op, req, closed)?;
     let binding = closed.target.physical_session_id.to_string();
-    let row=tx.query_row("SELECT e.payload_json,e.content_sha256 FROM agent_queue_items q
+    let row=tx.query_row(&format!("SELECT e.payload_json,e.content_sha256 FROM agent_queue_items q
         JOIN agents a ON a.id=q.agent_id JOIN space_state s ON s.singleton=1
         JOIN physical_sessions p ON p.id=a.active_physical_session_id AND p.agent_id=a.id
         JOIN physical_sessions old ON old.id=? AND old.agent_id=a.id
         JOIN timeline_events e ON e.id=q.input_event_id AND e.agent_id=a.id
-        LEFT JOIN agents owner ON owner.id=a.parent_agent_id
+        LEFT JOIN agents owner ON owner.id={}
         LEFT JOIN work_items task ON task.id=q.target_task_id
         WHERE s.space_id=? AND s.space_generation=? AND s.transfer_state='normal' AND s.estop_at IS NULL
         AND p.id=? AND p.status='active' AND p.provider=old.provider AND old.provider=? AND p.account_ref IS old.account_ref
-        AND (p.native_session_id IS NOT NULL OR p.native_thread_id IS NOT NULL)
+        AND p.native_session_id IS NOT NULL
         AND a.status='idle' AND a.deleted_at IS NULL AND q.agent_id=? AND q.id=? AND q.status='dispatched'
         AND q.input_event_id=? AND q.target_task_id IS ? AND q.content IS NULL AND q.channel=?
         AND e.kind='message.user' AND e.actor_kind='user' AND e.codec=0 AND e.schema_version=1
         AND e.channel=q.channel AND e.subagent_key IS NULL AND e.segment_id=?
         AND e.seq>max(a.context_reset_seq,coalesce(owner.context_reset_seq,0),coalesce(task.context_reset_seq,0))
         AND NOT EXISTS(SELECT 1 FROM gates g WHERE g.status='pending' AND coalesce(g.payload_json->'$.conflict',g.payload_json->'$.stuck',g.payload_json->'$.look',g.payload_json->'$.plan') IS NULL AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
-        AND NOT EXISTS(SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')",
+        AND NOT EXISTS(SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')", super::forest::lead("a")),
         params![binding,closed.space.to_string(),i64::try_from(target.space_generation.get()).map_err(|_|StoreError::Conflict)?,
         target.physical_session_id.to_string(),closed.provider,agent,target.queue_item_id.to_string(),input.to_string(),
         target.task.as_ref().map(|t|t.task_id.to_string()),serde_json::to_value(op.channel)?.as_str(),op.expected.head_segment_id],
@@ -366,11 +366,11 @@ fn check_budget(
 ) -> Result<()> {
     let task = target.task.as_ref();
     let (owner,account,policy,goal,explicit): (String,Option<String>,Option<String>,Option<String>,bool) = tx.query_row(
-        "SELECT owner.id,p.account_ref,owner.policy_json,a.goal_id,
+        &format!("SELECT owner.id,p.account_ref,owner.policy_json,a.goal_id,
             w.budget_json IS NOT NULL OR g.budget_json IS NOT NULL OR r.budget_json IS NOT NULL
-         FROM agents a JOIN agents owner ON owner.id=coalesce(a.parent_agent_id,a.id)
+         FROM agents a JOIN agents owner ON owner.id={}
          JOIN physical_sessions p ON p.id=a.active_physical_session_id LEFT JOIN work_items w ON w.id=?2
-         LEFT JOIN work_items g ON g.id=a.goal_id LEFT JOIN runs r ON r.id=?3 WHERE a.id=?1",
+         LEFT JOIN work_items g ON g.id=a.goal_id LEFT JOIN runs r ON r.id=?3 WHERE a.id=?1", super::forest::lead("a")),
         params![agent,task.map(|t|t.task_id.to_string()),task.map(|t|&t.run_id)],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let policy: sei_types::policy::Policy = serde_json::from_str(policy.as_deref().unwrap_or("{}"))

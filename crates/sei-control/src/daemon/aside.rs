@@ -55,21 +55,25 @@ pub(super) async fn alone(
 ) -> Option<Result<String, SeiError>> {
     let about = asked.about;
     let session = DelegatedSession {
-        session_id: fresh("agt_"),
+        session_id: fresh("ses_"),
         physical_session_id: fresh("psn_"),
         coordinator_id: about,
         workspace_id: None,
         fresh: true,
         status: "running".into(),
         prompt_event_id: None,
-        resume_thread_id: None,
+        resume_native_session_id: None,
         last_turn_id: None,
         model: asked.choice.model.clone(),
         returning_to: None,
         previous: None,
         previous_choice: None,
     };
-    let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, true);
+    let turn = crate::live::Turn::new(
+        session.session_id.agent(),
+        session.physical_session_id,
+        true,
+    );
     // It never goes on under another daemon.
     let (_stays, leaving) = tokio::sync::watch::channel(false);
     let zone = &view.derived.zone;
@@ -220,14 +224,14 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         _ => return Err(invalid("mode is btw or ephemeral")),
     };
     let about = target.session_id;
-    if view.store.stopped(about).await? {
+    if view.store.stopped(about.agent()).await? {
         return Err(error(
             ErrorCode::Conflict,
             "an emergency stop is in force; `sei estop release` ends it",
         ));
     }
     let bot = match target.bot {
-        Some(_) => Some(bots::one(view, &about.to_string()).await?),
+        Some(_) => Some(bots::one(view, &about.agent().to_string()).await?),
         None => None,
     };
     let choice = choice(view, params, &target, bot.as_ref()).await?;
@@ -255,7 +259,7 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         prompt.push_str(&format!("<board>\n{board:#}\n</board>\n\n"));
     }
     if beside {
-        let record = record(&view.store, about, SHOWN, &within).await?;
+        let record = record(&view.store, about.agent(), SHOWN, &within).await?;
         prompt.push_str(&format!("<record>\n{}\n</record>\n\n", record));
     }
     let earlier = (earlier.iter())
@@ -281,7 +285,7 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
     }
     let (cwd, limits) = room(view)?;
     Ok(Asked {
-        about,
+        about: about.agent(),
         purpose: "question",
         counts_for: None,
         choice,
@@ -316,7 +320,7 @@ async fn choice(
     if bots::contained(&target.next.provider).is_ok() {
         return Ok(target.next.clone());
     }
-    let lead = view.store.lead_of(target.session_id).await?;
+    let lead = view.store.lead_of(target.session_id.agent()).await?;
     let lead = match lead {
         Some(lead) => bots::one(view, &lead.to_string()).await?.choice,
         None => None,
@@ -385,7 +389,8 @@ pub(super) async fn record(
             let text = match whole {
                 false => entry.text.clone(),
                 true => {
-                    let mut part = json!({ "agent_id": source, "event_id": entry.id });
+                    let mut part =
+                        json!({ "session_id": SessionId::from(source), "event_id": entry.id });
                     match entry.kind.as_str() {
                         // The end says how it went.
                         "tool.result" => part["tail"] = json!(20),

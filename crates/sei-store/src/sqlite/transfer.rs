@@ -174,7 +174,7 @@ impl StorePool {
     }
 
     /// Go on as the only host of this Space. The one before it is behind by a generation, vendor
-    /// threads stay where they were made, and what waited goes out only when it is released.
+    /// native sessions stay where they were made, and what waited goes out only when it is released.
     pub fn take_over(&self) -> Result<()> {
         self.writer.transaction(None, |tx: &Transaction<'_>| {
             super::steps::drop_all(tx, "the Space went to another host; run the Task again")?;

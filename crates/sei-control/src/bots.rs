@@ -58,7 +58,7 @@ pub async fn answer(
     tool: Option<&str>,
     asked: &Value,
 ) -> Result<Value, SeiError> {
-    let id = session.session_id.to_string();
+    let id = session.session_id.agent().to_string();
     let bot = store.bots(Some(&id)).await?.pop();
     let bot = bot.ok_or_else(|| invalid("no such tool"))?;
     let all = its_projects(store, &bot).await?;
@@ -533,7 +533,7 @@ pub async fn about(
     store.read_tasks(turn, vec![task]).await?;
     Ok((
         SliceReader::Task { turn, task },
-        session.ok_or_else(not_yours)?,
+        session.ok_or_else(not_yours)?.agent(),
     ))
 }
 

@@ -534,7 +534,7 @@ impl Asked {
             plugin: plugin.map(|plugin| (plugin.id, plugin.generation)),
             capability: self.capability.clone(),
             version: self.version,
-            session: self.session,
+            session: self.session.map(Into::into),
         }
     }
 }
@@ -1041,7 +1041,7 @@ async fn sent(
         project,
         plugin,
         operation: format!("req_{}", ulid::Ulid::generate()),
-        by: sei_types::store::RequestBy::Call(noted.session),
+        by: sei_types::store::RequestBy::Call(noted.session.map(SessionId::agent)),
         send,
     };
     let operation = new.operation.clone();

@@ -1,7 +1,7 @@
 //! Which projects the context of a specialist may hold. It is one Bot with one conversation for its
 //! owner, but what it reads in one project does not go along into another. So each of its turns has a
 //! scope from before anything is loaded: no project, one, or all of a Goal that it leads. A turn is
-//! given only what was said in turns whose scope is within its own, and goes on only in a thread of
+//! given only what was said in turns whose scope is within its own, and goes on only in a native session of
 //! exactly its own.
 use super::{Result, StoreError, StorePool, bots, memory, queue};
 use rusqlite::{Connection, OptionalExtension, Transaction};

@@ -1,7 +1,7 @@
 //! Tasks, and the runs that carry them out one at a time in the Task's own Session.
 use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
-    estop, failures, feed, followup, graph, handed, handoff, inputs, origins, patrols,
+    estop, failures, feed, followup, forest, graph, handed, handoff, inputs, origins, patrols,
     project::{NOW, new_id},
     race, reach, review, schedule, seal, session, steps, ways,
 };
@@ -621,7 +621,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         original.session.fresh = false;
         original.session.status = tx.query_row(
             "SELECT status FROM agents WHERE id=?",
-            [original.session.session_id.to_string()],
+            [original.session.session_id.agent().to_string()],
             |r| r.get(0),
         )?;
         return Ok(original);
@@ -735,7 +735,17 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         )?;
         Ok::<_, StoreError>(())
     };
-    let mut session = match &task.bound {
+    let isolated = match &task.bound {
+        Some(agent) => forest::isolated(tx, agent)?,
+        None => false,
+    };
+    if isolated
+        && (req.retry.is_some()
+            || dispatch::unresolved(tx, task.bound.as_deref().unwrap_or_default())?)
+    {
+        forest::known(tx, task.bound.as_deref().unwrap_or_default())?;
+    }
+    let mut session = match task.bound.as_ref().filter(|_| !isolated) {
         Some(agent) => {
             at_rest(tx, agent, req)?;
             admit(agent)?;
@@ -771,8 +781,9 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
                 choice,
                 task.goal.as_deref(),
                 task.owner.as_deref(),
+                Some((&id, batch.as_deref())),
             )?;
-            let agent = session.session_id.to_string();
+            let agent = session.session_id.agent().to_string();
             // From here on this is the Task's Session, whatever becomes of the run.
             tx.execute(
                 "UPDATE work_items SET bound_agent_id=?,workspace_id=? WHERE id=?",
@@ -782,7 +793,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             session
         }
     };
-    let (agent, physical) = (session.session_id, session.physical_session_id);
+    let (agent, physical) = (session.session_id.agent(), session.physical_session_id);
     tx.execute(
         &format!("INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,execution_host_id,generation,reason,started_at)
          SELECT r.id,r.attempt_no,p.id,p.host_id,r.generation,CASE r.attempt_no WHEN 1 THEN 'first' ELSE 'retry' END,{NOW}
@@ -881,8 +892,10 @@ pub(super) fn end(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<RunS
     )?;
     // Guidance the run never took was meant for it alone. Its sender decides what becomes of it.
     tx.execute(
-        &format!("UPDATE agent_queue_items SET target_task_id=NULL,urgency='queued',status='paused',updated_at={NOW}
-         WHERE agent_id=? AND target_task_id=? AND status IN ('pending','paused')"),
+        &format!(
+            "UPDATE agent_queue_items SET target_task_id=NULL,status='paused',updated_at={NOW}
+         WHERE agent_id=? AND target_task_id=? AND status IN ('pending','paused')"
+        ),
         (&agent, &task),
     )?;
     handed::ending(tx, run, &task)?;
@@ -983,7 +996,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             done_when: r.get(9)?,
             verify,
             workspace_id: text(11)?.and_then(|v| v.parse().ok()),
-            session_id: text(12)?.and_then(|v| v.parse().ok()),
+            session_id: text(12)?.and_then(|v| session::named(&v)),
             runs: Vec::new(),
             budget: None,
             bot_id: text(14)?.and_then(|v| v.parse().ok()),

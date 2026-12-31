@@ -79,12 +79,6 @@ pub struct HostOperation {
     pub occurred_at: String,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-pub enum NativeHandleKind {
-    Session,
-    Thread,
-}
-
 #[derive(Debug, Serialize)]
 pub enum BindingAction {
     Begin {
@@ -104,7 +98,6 @@ pub enum BindingAction {
 #[derive(Debug, Serialize)]
 pub struct SessionSwitch {
     pub previous: Option<PhysicalSessionId>,
-    pub handle_kind: NativeHandleKind,
     pub action: BindingAction,
     pub handoff: crate::event::Handoff,
 }
@@ -435,7 +428,7 @@ pub struct DiarySearch {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DiaryMatch {
-    pub agent_id: String,
+    pub session_id: crate::id::SessionId,
     /// Or the ID of an archived stretch, which is found by its title and last report.
     pub event_id: String,
     pub seq: i64,
@@ -627,7 +620,7 @@ pub struct PurgeReview {
     pub events: u64,
     /// How many snapshots of the code go with a Session.
     pub snapshots: u64,
-    /// The harnesses' own threads that were given it. Purging does not reach what they keep.
+    /// The harnesses' own native sessions that were given it. Purging does not reach what they keep.
     pub copies: Vec<VendorCopy>,
 }
 
@@ -944,11 +937,11 @@ pub struct SessionDelegation {
 }
 
 /// Another turn on an existing delegated Session. On the harness and model of its last turn it
-/// continues that vendor thread; on others it hands the conversation over.
+/// continues that native session; on others it hands the conversation over.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionResumption {
     pub idempotency_key: String,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -969,10 +962,32 @@ pub struct SessionResumption {
     pub rebuild: bool,
 }
 
+/// What made a Session. None of it ever changes, whoever is in charge of its work later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    /// The Agent that made it. `None` if nobody can prove which one it was.
+    pub parent_agent_id: Option<AgentId>,
+    /// The Session of that Agent.
+    pub parent_session_id: Option<crate::id::SessionId>,
+    /// Where in that history it was made, and its number among those made there. `None` for one
+    /// from before this was kept.
+    pub at: Option<MadeAt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeAt {
+    pub event_id: EventId,
+    pub seq: i64,
+    pub ordinal: i64,
+}
+
 /// One delegated Session as `sei agents` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
+    /// Where in the tree of its creators it hangs. A Bot has none: it is a root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<Made>,
     /// Set for the conversation of a Bot: what it is addressed by, without the `@`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot: Option<String>,
@@ -990,7 +1005,7 @@ pub struct SessionSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegatedSession {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub physical_session_id: crate::id::PhysicalSessionId,
     /// The Bot in charge. A Bot is in charge of its own conversation.
     pub coordinator_id: AgentId,
@@ -1003,17 +1018,17 @@ pub struct DelegatedSession {
     /// The turn's `message.user`, linked to this vendor session and settled by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_event_id: Option<EventId>,
-    /// Set on a resumed turn: the vendor thread to continue.
+    /// Set on a resumed turn: the native session to continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_thread_id: Option<String>,
-    /// The last turn that thread confirmed. A thread without it no longer holds what this
+    pub resume_native_session_id: Option<String>,
+    /// The last turn that native session confirmed. A native session without it no longer holds what this
     /// Session believes it does, whatever its ID says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Set when the Session comes back to a thread it had left: the account that thread belongs
-    /// to. Under another account, or when the thread is gone, a new one takes its place.
+    /// Set when the Session comes back to a native session it had left: the account that native session belongs
+    /// to. Under another account, or when the native session is gone, a new one takes its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returning_to: Option<String>,
     /// The binding a switch leaves with this turn. It is the Session's again if nothing is sent.
@@ -1024,15 +1039,15 @@ pub struct DelegatedSession {
     pub previous_choice: Option<Choice>,
 }
 
-/// What a harness said about itself once its thread was open, before anything was sent.
+/// What a harness said about itself once its native session was open, before anything was sent.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Opened {
-    /// It continues the thread it was asked to continue.
+    /// It continues the native session it was asked to continue.
     pub resumed: bool,
-    /// Which account and endpoint the thread belongs to, as a digest. `None` when unknown.
+    /// Which account and endpoint the native session belongs to, as a digest. `None` when unknown.
     #[serde(default)]
     pub account_ref: Option<String>,
-    /// Who is signed in to the harness, whoever pays for this thread. `None` when unknown.
+    /// Who is signed in to the harness, whoever pays for this native session. `None` when unknown.
     #[serde(default)]
     pub who: Option<String>,
     #[serde(default)]
@@ -1043,7 +1058,7 @@ pub struct Opened {
     /// A plan pays for it. What is not known to be paid that way counts as paid by use.
     #[serde(default)]
     pub subscription: bool,
-    /// This thread replaces one whose context window is full or fuller than the user wants.
+    /// This native session replaces one whose context window is full or fuller than the user wants.
     #[serde(default)]
     pub rollover: bool,
     /// Where the harness sends what the model is told, by its own settings. `None` when unknown.
@@ -1071,10 +1086,10 @@ pub struct Route {
     pub to: Destination,
 }
 
-/// What a thread has not seen of its Session. It is delivered once or not at all.
+/// What a native session has not seen of its Session. It is delivered once or not at all.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Handover {
-    /// Messages to add to the thread before the prompt.
+    /// Messages to add to the native session before the prompt.
     #[serde(default)]
     pub items: Vec<Said>,
     /// Or text to put in front of the prompt.
@@ -1094,7 +1109,7 @@ pub struct Said {
     pub text: String,
 }
 
-/// What became of messages added to a thread.
+/// What became of messages added to a native session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoverState {
@@ -1180,7 +1195,7 @@ pub struct UsageTotal {
     pub output_tokens_per_second: Option<f64>,
 }
 
-/// How full a Session's thread was after its last turn.
+/// How full a Session's native session was after its last turn.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ContextUse {
     pub tokens: i64,
@@ -1250,7 +1265,7 @@ pub struct TurnSettlement {
     pub outcome: crate::event::Outcome,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_thread_id: Option<String>,
+    pub native_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     /// The model that answered, when the harness named it.
@@ -1294,8 +1309,8 @@ pub trait SessionStore {
         session: &DelegatedSession,
         settlement: TurnSettlement,
     ) -> StoreResult<()>;
-    /// The harness and ID of the vendor thread the Session goes on in, if there is one.
-    async fn thread(&self, agent: AgentId) -> StoreResult<Option<(String, String)>>;
+    /// The harness and ID of the native session the Session goes on in, if there is one.
+    async fn native_session(&self, agent: AgentId) -> StoreResult<Option<(String, String)>>;
     /// The stream position a Worker appends after.
     async fn stream_head(&self, agent: AgentId) -> StoreResult<ExpectedHead>;
     /// Append a Worker's batch. Refused unless `fence` is still the Session's active vendor
@@ -1305,7 +1320,7 @@ pub trait SessionStore {
         fence: PhysicalSessionId,
         expected: ExpectedHead,
         events: Vec<NewEvent>,
-    ) -> StoreResult<CommitReceipt>;
+    ) -> StoreResult<(CommitReceipt, i64)>;
     /// Settle every turn a previous daemon left running, as lost, except those whose Worker was
     /// found and joined. Nothing is run again. Returns the Sessions settled.
     async fn reconcile_sessions(
@@ -1329,7 +1344,7 @@ pub trait SessionStore {
         session: AgentId,
         choice: &Choice,
     ) -> StoreResult<SessionSummary>;
-    /// Record which thread the turn got and freeze what it has not seen of the Session. The
+    /// Record which native session the turn got and freeze what it has not seen of the Session. The
     /// intent is committed before the content is handed out.
     async fn hand_over(&self, turn: &DelegatedSession, opened: &Opened) -> StoreResult<Handover>;
     /// Record what became of the messages handed out for this turn. After `Unsent` the same
@@ -1338,14 +1353,14 @@ pub trait SessionStore {
         &self,
         turn: &DelegatedSession,
         state: HandoverState,
-        native_thread_id: &str,
+        native_session_id: &str,
     ) -> StoreResult<Handover>;
     /// What turns used.
     async fn usage(&self, query: UsageQuery) -> StoreResult<Vec<UsageTotal>>;
-    /// `None` when its harness did not report it, and for a Session that has no thread to go on.
+    /// `None` when its harness did not report it, and for a Session that has no native session to go on.
     async fn context_use(&self, session: AgentId) -> StoreResult<Option<ContextUse>>;
-    /// Whether the thread `turn` continues took up `limit` tokens or more. `None` when the
-    /// Session may not move to a new thread by itself.
+    /// Whether the native session `turn` continues took up `limit` tokens or more. `None` when the
+    /// Session may not move to a new native session by itself.
     async fn over_context(
         &self,
         turn: &DelegatedSession,
@@ -1372,14 +1387,13 @@ pub trait SessionStore {
 #[derive(Clone, Debug)]
 pub struct QueueInput {
     pub idempotency_key: String,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub content: String,
     pub attach: Vec<Attach>,
     /// Names of the variables its turn asks for. Their approval is checked when it is sent.
     pub pass_env: Vec<String>,
     pub origin: InputOrigin,
-    /// Guidance for the turn that runs when it is accepted. With no turn running it is an
-    /// ordinary input.
+    /// Guidance for the turn that runs when it is accepted, and for no other. Refused when none does.
     pub steer: bool,
     /// The turn the sender was looking at. Any other one refuses the input.
     pub turn: Option<PhysicalSessionId>,
@@ -1443,7 +1457,7 @@ impl ToolProgress {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QueueEntry {
     pub queue_item_id: crate::id::QueueItemId,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub position: i64,
     pub status: crate::schema::QueueItemStatus,
     /// The harness and model it was queued for.
@@ -1616,6 +1630,8 @@ pub trait QueueStore {
         item: crate::id::QueueItemId,
         turn: Option<crate::id::PhysicalSessionId>,
     ) -> StoreResult<QueueEntry>;
+    /// Send guidance that never reached its turn as an ordinary input after all.
+    async fn send_draft(&self, item: crate::id::QueueItemId) -> StoreResult<QueueEntry>;
     /// Commit the next guidance for exactly this running turn and hand it out once. `None`
     /// when there is none or it must wait, such as behind an open approval.
     async fn take_steer(&self, turn: &DelegatedSession) -> StoreResult<Option<Steer>>;
@@ -2004,7 +2020,7 @@ pub struct LeftMessage {
 /// What going back to a point would do. Looking changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cut {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub at_seq: i64,
     /// With `last_seq`, what the caller looked at. A change of either needs another look.
     pub path_version: i64,
@@ -2022,7 +2038,7 @@ pub struct Cut {
 #[derive(Clone, Debug)]
 pub struct SessionFork {
     pub idempotency_key: String,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub at_seq: i64,
     /// Where the new Session works. `None` shares the source's workspace.
     pub workspace_id: Option<crate::id::WorkspaceId>,
@@ -2037,14 +2053,14 @@ pub struct SessionFork {
 impl SessionFork {
     /// What a retry must repeat. How the code came back is a result, not part of the request.
     pub fn identity(&self) -> Value {
-        serde_json::json!({ "session_id": self.session_id, "at_seq": self.at_seq, "code": self.with_code })
+        serde_json::json!({ "session_id": self.session_id.agent(), "at_seq": self.at_seq, "code": self.with_code })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forked {
-    pub session_id: AgentId,
-    pub source_session_id: AgentId,
+    pub session_id: crate::id::SessionId,
+    pub source_session_id: crate::id::SessionId,
     pub workspace_id: crate::id::WorkspaceId,
     pub operation_id: EventId,
     pub at_seq: i64,
@@ -2055,7 +2071,7 @@ pub struct Forked {
 #[derive(Clone, Debug)]
 pub struct SessionRewind {
     pub idempotency_key: String,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub point: CutPoint,
     pub path_version: i64,
     pub last_seq: i64,
@@ -2067,14 +2083,14 @@ pub struct SessionRewind {
 
 impl SessionRewind {
     pub fn identity(&self) -> Value {
-        serde_json::json!({ "session_id": self.session_id, "point": self.point, "chat": self.chat,
+        serde_json::json!({ "session_id": self.session_id.agent(), "point": self.point, "chat": self.chat,
             "code": self.with_code })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rewound {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     /// `None` when only the code went back.
     pub operation_id: Option<EventId>,
     pub at_seq: i64,
@@ -2089,7 +2105,7 @@ pub struct Rewound {
 pub struct OperationRecord {
     pub id: EventId,
     pub seq: i64,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub occurred_at: String,
     pub operation: Value,
 }
@@ -2139,7 +2155,7 @@ pub trait BranchStore {
         caller: &StoreCaller,
         request: &SessionFork,
     ) -> StoreResult<Forked>;
-    /// Move a Session at rest to the cut. Its vendor threads are never used again and what
+    /// Move a Session at rest to the cut. Its native sessions are never used again and what
     /// waits in its queue is paused, in the same transaction.
     async fn rewind_session(
         &self,
@@ -2231,9 +2247,9 @@ pub struct GoesOn {
     pub project_id: Option<crate::id::ProjectId>,
     pub goal_id: Option<crate::id::WorkItemId>,
     /// The Session of that Task.
-    pub was_in: Option<AgentId>,
+    pub was_in: Option<crate::id::SessionId>,
     /// The same, if it goes on in there. Otherwise a new one is made once the work can start.
-    pub session_id: Option<AgentId>,
+    pub session_id: Option<crate::id::SessionId>,
     /// Its workspace then.
     pub workspace_id: Option<crate::id::WorkspaceId>,
     pub lead: Option<AgentId>,
@@ -2249,7 +2265,7 @@ pub struct LedTo {
     pub work_item_id: String,
     pub title: Option<String>,
     /// Once it runs.
-    pub session_id: Option<AgentId>,
+    pub session_id: Option<crate::id::SessionId>,
 }
 
 /// What a Task is for, if it is not ordinary work.
@@ -2326,7 +2342,7 @@ pub struct Delegated {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DelegatedBy {
     pub work_item_id: String,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     /// It goes on without the result then.
     pub until: String,
     pub waits: bool,
@@ -2646,7 +2662,7 @@ pub struct HandedOver {
     pub project_id: Option<String>,
     pub revision: i64,
     /// The Session that works on it, which goes on as it is.
-    pub session_id: Option<String>,
+    pub session_id: Option<crate::id::SessionId>,
     pub running: bool,
     /// It waits for this many answers of the user.
     pub questions: i64,
@@ -2901,7 +2917,7 @@ pub struct GateView {
     pub status: String,
     pub title: String,
     pub work_item_id: Option<String>,
-    pub session_id: Option<AgentId>,
+    pub session_id: Option<crate::id::SessionId>,
     /// The run that goes on, or ends, with the answer.
     pub run_id: Option<String>,
     /// What nobody followed up on in time. An approval wakes the Bot for it again.
@@ -2956,7 +2972,7 @@ pub struct FeedCard {
     pub title: String,
     pub project_id: Option<String>,
     pub work_item_id: Option<String>,
-    pub session_id: Option<String>,
+    pub session_id: Option<crate::id::SessionId>,
     /// The Bot in charge now, which goes on with the answer.
     pub lead: Option<String>,
     pub options: Vec<CardOption>,
@@ -2975,7 +2991,7 @@ impl FeedCard {
             "gate" | "queue" | "background" | "client_call"
         );
         match (&self.session_id, &self.project_id) {
-            (Some(session), _) if about_session => session.parse().ok().map(Agent),
+            (Some(session), _) if about_session => Some(Agent(session.agent())),
             (_, Some(project)) => project.parse().ok().map(Project),
             _ => None,
         }
@@ -3082,7 +3098,7 @@ pub struct Guess {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Guessable {
     pub gate_id: crate::id::GateId,
-    pub session_id: crate::id::AgentId,
+    pub session_id: crate::id::SessionId,
     pub task_id: crate::id::WorkItemId,
     pub task: String,
     pub requests: Value,
@@ -3321,7 +3337,7 @@ pub trait OutcomeStore {
 pub struct GateAnswered {
     pub gate_id: crate::id::GateId,
     pub status: String,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub run: Option<RunState>,
     /// Tasks that are to be stopped now, because the other Goal counts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3344,7 +3360,7 @@ pub struct RunState {
 /// A step that is to be carried out now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DueStep {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub launch: Value,
 }
 
@@ -3396,7 +3412,7 @@ pub struct WorkItemView {
     pub verify: Option<Value>,
     pub workspace_id: Option<crate::id::WorkspaceId>,
     /// The Session every run of the Task uses.
-    pub session_id: Option<AgentId>,
+    pub session_id: Option<crate::id::SessionId>,
     /// Newest first.
     pub runs: Vec<RunView>,
     pub budget: Option<BudgetView>,
@@ -3551,7 +3567,7 @@ pub struct Origin {
     pub of: Option<String>,
     /// The conversation that the message is in. To read it takes the right to that.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<AgentId>,
+    pub session_id: Option<crate::id::SessionId>,
     /// The work was made for this. Otherwise it was said later, or along with it.
     pub began: bool,
     /// What of the message the Task repeats.
@@ -3757,7 +3773,7 @@ pub struct CandidateView {
     pub task_id: String,
     pub harness: String,
     pub model: Option<String>,
-    pub session_id: Option<AgentId>,
+    pub session_id: Option<crate::id::SessionId>,
     pub workspace_id: Option<crate::id::WorkspaceId>,
     /// `waiting`, `running`, `checking`, `not_started`, `cancelled`, `passed`, `failed`,
     /// `failed_at_start`, `changed_check`, `conflict`, `timed_out`, `unverified` or `unchecked`.
@@ -4207,7 +4223,7 @@ pub struct Takeover {
     pub held_at: String,
     pub work_item_id: crate::id::WorkItemId,
     pub title: String,
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     /// The Bot that goes on with the Task after it.
     pub lead: Option<AgentId>,
 }
@@ -4639,7 +4655,7 @@ pub struct PluginCall {
     pub plugin: Option<(crate::id::PluginId, i64)>,
     pub capability: String,
     pub version: u32,
-    pub session: Option<AgentId>,
+    pub session: Option<crate::id::SessionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4851,7 +4867,7 @@ pub struct DueFlow {
     pub digest: Option<String>,
     pub asked: Value,
     /// Where its Task is at work, if it has one.
-    pub session: Option<AgentId>,
+    pub session: Option<crate::id::SessionId>,
 }
 
 /// What came of a step.
@@ -5028,7 +5044,7 @@ pub struct NewCall {
 #[derive(Clone, Debug, Serialize)]
 pub struct ClientCall {
     pub id: crate::id::EffectId,
-    pub session: AgentId,
+    pub session: crate::id::SessionId,
     /// All that one turn asked for goes back together.
     pub set: crate::id::EffectId,
     pub turn: PhysicalSessionId,
@@ -5342,7 +5358,7 @@ pub trait LinkStore {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Linked {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub title: String,
     pub status: String,
     /// It runs in a sandbox. Only a person gives work to one that does not.
@@ -5736,7 +5752,7 @@ pub struct SessionImport {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Imported {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub workspace_id: crate::id::WorkspaceId,
     pub operation_id: EventId,
     pub events: u64,
@@ -5966,7 +5982,7 @@ pub enum StopScope {
 /// A turn that was at work when an emergency stop was set.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StoppedTurn {
-    pub session_id: AgentId,
+    pub session_id: crate::id::SessionId,
     pub turn: PhysicalSessionId,
     pub title: String,
     /// `stopped` once its own process said how it ended, `unknown` if nobody saw that, and
@@ -6144,12 +6160,12 @@ pub trait MemoryStore {
         turn: PhysicalSessionId,
         wanted: crate::memory::Wanted,
     ) -> StoreResult<crate::memory::Noted>;
-    /// The Bot is told this at the start of a conversation. In one that goes on in `thread`, only
+    /// The Bot is told this at the start of a conversation. In one that goes on in `native_session`, only
     /// what is new since its last turn there is returned, and nothing in front of a command.
     async fn tell(
         &self,
         turn: PhysicalSessionId,
-        thread: Option<String>,
+        native_session: Option<String>,
         told: crate::memory::Told,
         input: &str,
     ) -> StoreResult<Option<crate::memory::News>>;

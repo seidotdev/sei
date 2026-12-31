@@ -3,7 +3,7 @@
 use super::{
     Result, StoreError, StorePool, effects, feed,
     project::{NOW, new_id},
-    schedule,
+    schedule, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_plugin::{
@@ -285,7 +285,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             title: format!("Nobody knows whether this arrived: {name}"),
             project_id: Some(project.to_owned()),
             work_item_id: r.get(5)?,
-            session_id: r.get(4)?,
+            session_id: (r.get::<_, Option<String>>(4)?).and_then(|id| session::named(&id)),
             lead: None,
             options: vec![
                 feed::option("arrived", "It arrived", None),

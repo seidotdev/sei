@@ -1,7 +1,7 @@
 //! How much a person can look at. What nobody asked for by hand waits while too much waits for
 //! them, or while more runs than they allowed for the time that they are away. It decides nothing
 //! in their place.
-use super::{Result, StoreError, StorePool, budget, estop, feed, project::NOW, schedule};
+use super::{Result, StoreError, StorePool, budget, estop, feed, project::NOW, schedule, session};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::GateId,
@@ -267,7 +267,7 @@ fn to_guess(db: &Connection) -> Result<Vec<Guessable>> {
         let bad = |_| StoreError::Reconcile;
         Ok(Guessable {
             gate_id: gate.parse().map_err(bad)?,
-            session_id: session.parse().map_err(bad)?,
+            session_id: session::of(&session)?,
             task_id: task_id.parse().map_err(|_| StoreError::Reconcile)?,
             task,
             requests: serde_json::from_str(&requests)?,

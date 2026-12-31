@@ -55,7 +55,7 @@ fn one_event_goes_only_when_somebody_permits_exactly_it_and_then_confirms() {
     assert_eq!(go_on(dir, &log, &id, "fake:edit two", &[]).0, 0);
     let (event, other): (String, String) = {
         let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
-        let nth = "SELECT id FROM timeline_events WHERE agent_id=? AND kind='message.user' ORDER BY seq LIMIT 1 OFFSET ?";
+        let nth = "SELECT id FROM timeline_events WHERE agent_id='agt_'||substr(?,5) AND kind='message.user' ORDER BY seq LIMIT 1 OFFSET ?";
         let get = |n: i64| {
             db.query_row(nth, rusqlite::params![id, n], |r| r.get(0))
                 .unwrap()
@@ -71,7 +71,7 @@ fn one_event_goes_only_when_somebody_permits_exactly_it_and_then_confirms() {
     let native: String = rusqlite::Connection::open(dir.join("space/sei.db"))
         .unwrap()
         .query_row(
-            "SELECT native_thread_id FROM physical_sessions WHERE agent_id=?",
+            "SELECT native_session_id FROM physical_sessions WHERE agent_id='agt_'||substr(?,5)",
             [&id],
             |r| r.get(0),
         )

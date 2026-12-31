@@ -43,7 +43,7 @@ fn spec(dir: &Path, like: &str, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         cwd: work,
         prompt: prompt.into(),
         instructions: Some("Answer in English.".into()),
-        resume_thread_id: None,
+        resume_native_session_id: None,
         last_turn_id: None,
         returning_to: None,
         rollover: None,
@@ -187,9 +187,9 @@ async fn acp_capability_probe_degrades_gracefully_without_guessing_quota_or_cost
     // What it cannot do is not tried: the prompt stays here.
     let dir = tempfile::tempdir().unwrap();
     let (mut spec, _outs) = spec(dir.path(), "", "more");
-    spec.resume_thread_id = Some("ses-1".into());
+    spec.resume_native_session_id = Some("ses-1".into());
     let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
-    assert_eq!(outcome.not_sent, Some(NotSent::ThreadGone));
+    assert_eq!(outcome.not_sent, Some(NotSent::NativeSessionGone));
     let log = log(dir.path());
     assert!(!log.contains("session/"), "{log}");
 }
@@ -211,7 +211,7 @@ async fn a_turn_costs_what_the_session_cost_more_and_only_if_both_are_known() {
     runtime.take().unwrap().stop().await;
     // What the session had cost when another process went on with it, nobody said.
     let (mut spec, _outs) = spec(dir.path(), "resume", "fake:cost 0.5");
-    spec.resume_thread_id = Some("ses-1".into());
+    spec.resume_native_session_id = Some("ses-1".into());
     let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
     assert_eq!(outcome.end, TurnEnd::Completed);
     assert_eq!(spent(outcome), None);
@@ -227,11 +227,11 @@ async fn a_session_is_continued_only_the_way_the_engine_offers() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut spec, outs) = spec(dir.path(), like, "hi");
-        spec.resume_thread_id = Some("ses-old".into());
+        spec.resume_native_session_id = Some("ses-old".into());
         let mut runtime = None;
         let outcome = run_turn(&mut runtime, spec, pending()).await.unwrap();
         assert_eq!(outcome.end, TurnEnd::Completed, "{like}");
-        assert_eq!(outcome.thread_id.as_deref(), Some("ses-old"));
+        assert_eq!(outcome.native_session_id.as_deref(), Some("ses-old"));
         // What was played back is no part of this turn.
         let said = texts(&facts(outs), "message.assistant", "text");
         assert_eq!(said, ["Hello."]);
@@ -241,13 +241,13 @@ async fn a_session_is_continued_only_the_way_the_engine_offers() {
         assert_eq!(log.matches("ses-old").count(), 2, "{log}");
     }
     for (like, why) in [
-        ("resume,lost", NotSent::ThreadGone),
+        ("resume,lost", NotSent::NativeSessionGone),
         ("resume,v2", NotSent::Unavailable),
         ("resume,silent", NotSent::Unavailable),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut spec, _outs) = spec(dir.path(), like, "hi");
-        spec.resume_thread_id = Some("ses-old".into());
+        spec.resume_native_session_id = Some("ses-old".into());
         let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
         assert_eq!(outcome.not_sent, Some(why), "{like}");
         assert!(!log(dir.path()).contains("session/prompt"));

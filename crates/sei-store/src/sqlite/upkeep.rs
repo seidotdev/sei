@@ -217,7 +217,7 @@ fn tell(tx: &Transaction<'_>) -> Result<()> {
             true => format!("{helped} {held}"),
             false => format!(
                 "Sei started @{slug} over, as you allowed: two turns of it in a row failed and ended \
-                 its thread. {helped} Its history, notes and Tasks are as they were. Its model no longer \
+                 its native session. {helped} Its history, notes and Tasks are as they were. Its model no longer \
                  has what was only said in the conversation, so say again what still counts. {held} \
                  All that was said: `sei logs @{slug}`. Why it was done: {gate}."
             ),

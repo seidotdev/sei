@@ -1,6 +1,6 @@
 //! A person takes a Task over from its Bot, and gives it back. To look at a Session or to write to it
 //! is neither.
-use super::{Result, StoreError, StorePool, duties, handoff, project::NOW};
+use super::{Result, StoreError, StorePool, duties, handoff, project::NOW, session};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::store::{StoreResult, Takeover, TakeoverStore};
 
@@ -50,7 +50,7 @@ fn view(db: &Connection, task: &str) -> Result<Option<Takeover>> {
                     held_at,
                     work_item_id: task?.parse().ok()?,
                     title,
-                    session_id: session?.parse().ok()?,
+                    session_id: session::named(&session?)?,
                     lead: lead.map(|lead| lead.parse()).transpose().ok()?,
                 })
             };

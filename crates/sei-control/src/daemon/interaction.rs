@@ -642,7 +642,7 @@ async fn observe(
 ) -> Result<Response<Body>, SeiError> {
     view(shared, caller, "session.attach", &mut params).await?;
     let target = params["target"].as_str().unwrap_or_default();
-    let session = listener(&shared.store, target).await?.session_id;
+    let session = listener(&shared.store, target).await?.session_id.agent();
     let cursor = params["cursor"].as_str().map(str::to_owned);
     let input = params["input"].as_str().map(str::to_owned);
     if cursor.is_some() != input.is_some_and(|input| input.parse::<EventId>().is_ok()) {
@@ -657,7 +657,7 @@ async fn observe(
     let (mut out, response) = begun.open(true);
     out.teller.all(params["input"].as_str().map(str::to_owned));
     out.due = true;
-    let mut talk = Follow::new(&session.to_string(), cursor);
+    let mut talk = Follow::new(&SessionId::from(session).to_string(), cursor);
     let shared = shared.clone();
     tokio::spawn(async move {
         let mut changed = shared.queues.subscribe();
@@ -758,7 +758,7 @@ async fn watch(
             "session.attach" => {
                 view(shared, caller, "session.attach", &mut params).await?;
                 let target = params["target"].as_str().unwrap_or_default();
-                Some(listener(&shared.store, target).await?.session_id)
+                Some(listener(&shared.store, target).await?.session_id.agent())
             }
             "panel.open" => {
                 let id = params["panel_id"].as_str().unwrap_or_default().to_owned();
@@ -934,7 +934,8 @@ async fn watch_one(
 /// Whom a thread is with. A client that knows nothing of Sei makes up its threads, and all of
 /// those are with the Bot that is always there.
 fn with(thread: &str) -> &str {
-    match thread.starts_with('@') || thread.parse::<AgentId>().is_ok() {
+    let known = thread.parse::<AgentId>().is_ok() || thread.parse::<SessionId>().is_ok();
+    match thread.starts_with('@') || known {
         true => thread,
         false => "@sei",
     }
@@ -957,8 +958,8 @@ async fn converse(
     });
     let session = session?;
     let elsewhere = session.provider.starts_with(sei_types::policy::AGENT);
-    let session = session.session_id;
-    let mut params = json!({ "target": session, "background": true });
+    let mut params = json!({ "target": session.session_id, "background": true });
+    let session = session.session_id.agent();
     // Before anything is taken in.
     view(shared, caller, "agent.send", &mut params).await?;
     let before = tip(&shared.store, session).await?;
@@ -1048,7 +1049,7 @@ async fn given(
     let none = |_| error(ErrorCode::InvalidParams, "there is no such call");
     let id: sei_types::id::EffectId = id.map_err(none)?;
     let call = shared.store.client_call(id).await?;
-    if call.session != session {
+    if call.session != session.into() {
         return Err(error(ErrorCode::InvalidParams, "there is no such call"));
     }
     if !call.over && !call.settled() {
@@ -1098,7 +1099,7 @@ async fn waits(
         return Ok(true);
     }
     let ids: Vec<_> = mine.iter().map(|one| one.id.to_string()).collect();
-    let mut result = json!({ "sessionId": session, "waiting": waiting });
+    let mut result = json!({ "sessionId": SessionId::from(session), "waiting": waiting });
     if !questions.is_empty() {
         // An end with questions has no field for the calls.
         result["pendingToolCallIds"] = json!(ids);
@@ -1122,7 +1123,7 @@ async fn answered(
     let known = shared.store.queue_item(item).await?.input_event_id;
     let before = before.filter(|_| known.is_none());
     let (out, response) = begun.open(false);
-    let follow = Follow::new(&session.to_string(), before);
+    let follow = Follow::new(&SessionId::from(session).to_string(), before);
     tokio::spawn(tell(shared.clone(), caller, session, item, follow, out));
     Ok(response)
 }
@@ -1236,7 +1237,7 @@ async fn tell(
         Err(e) => return out.finish(End::Failed(&e)).await,
     };
     use sei_types::event::Outcome;
-    let result = json!({ "sessionId": session, "queueItemId": item, "cursor": talk.cursor(),
+    let result = json!({ "sessionId": SessionId::from(session), "queueItemId": item, "cursor": talk.cursor(),
         "input": entry.input_event_id });
     if entry.outcome == Some(Outcome::Succeeded)
         && let Some(turn) = entry.physical_session_id

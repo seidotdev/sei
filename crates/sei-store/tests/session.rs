@@ -167,7 +167,7 @@ fn a_late_fact_that_is_told_twice_is_stored_once() {
     let end = TurnSettlement {
         outcome: Outcome::Succeeded,
         reason: "test".into(),
-        native_thread_id: Some("t1".into()),
+        native_session_id: Some("t1".into()),
         turn_id: Some("u1".into()),
         model: None,
         verification: None,
@@ -178,7 +178,7 @@ fn a_late_fact_that_is_told_twice_is_stored_once() {
     let tell = |ids: &[&str]| {
         let facts = ids.iter().map(|id| message(&session, id, id)).collect();
         block_on(pool.append_late(&session, facts)).unwrap();
-        block_on(pool.stream_head(session.session_id))
+        block_on(pool.stream_head(session.session_id.agent()))
             .unwrap()
             .stream_seq
     };
@@ -194,20 +194,20 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
     let space = dir.path().join("space");
     let (pool, session) = open(&space);
     let fence = session.physical_session_id;
-    let head = block_on(pool.stream_head(session.session_id)).unwrap();
+    let head = block_on(pool.stream_head(session.session_id.agent())).unwrap();
     // The turn's prompt was committed when it was accepted.
     assert_eq!(head.stream_seq, 1);
     let batch = || vec![message(&session, E1, "one"), message(&session, E2, "two")];
 
-    let first = block_on(pool.append_turn(fence, head, batch())).unwrap();
+    let first = block_on(pool.append_turn(fence, head, batch())).unwrap().0;
     // The acknowledgement was lost; the Worker sends the same batch again and gets the same
     // receipt, with nothing appended twice.
-    let again = block_on(pool.append_turn(fence, head, batch())).unwrap();
+    let again = block_on(pool.append_turn(fence, head, batch())).unwrap().0;
     assert_eq!(first.appended, again.appended);
     let mut moved = head;
     moved.stream_seq = 3;
     assert_eq!(
-        block_on(pool.stream_head(session.session_id))
+        block_on(pool.stream_head(session.session_id.agent()))
             .unwrap()
             .stream_seq,
         3
@@ -238,11 +238,11 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
         db.execute("INSERT INTO segment_paths VALUES(?1,?1,NULL)", [other])
             .unwrap();
         let switch = "UPDATE agents SET head_segment_id=?, path_version=path_version+1 WHERE id=?";
-        db.execute(switch, (other, session.session_id.to_string()))
+        db.execute(switch, (other, session.session_id.agent().to_string()))
             .unwrap();
         db.execute(
             switch,
-            (head.head_segment_id, session.session_id.to_string()),
+            (head.head_segment_id, session.session_id.agent().to_string()),
         )
         .unwrap();
     }
@@ -254,7 +254,7 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
         ErrorCode::Conflict,
         "the old path version is stale"
     );
-    let current = block_on(pool.stream_head(session.session_id)).unwrap();
+    let current = block_on(pool.stream_head(session.session_id.agent())).unwrap();
     assert_eq!(
         (current.path_version, current.stream_seq),
         (moved.path_version + 2, 3)
@@ -264,7 +264,7 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
     let settled = TurnSettlement {
         outcome: Outcome::Cancelled,
         reason: "test".into(),
-        native_thread_id: Some("t1".into()),
+        native_session_id: Some("t1".into()),
         turn_id: Some("u1".into()),
         model: None,
         verification: None,
@@ -272,7 +272,7 @@ fn event_batch_commit_rejects_stale_expected_end_seq_and_old_fencing_token() {
         cause: None,
     };
     block_on(pool.finish_session(&session, settled.clone())).unwrap();
-    let after = block_on(pool.stream_head(session.session_id)).unwrap();
+    let after = block_on(pool.stream_head(session.session_id.agent())).unwrap();
     assert_eq!(after.stream_seq, 4, "the settlement is one host fact");
     let err =
         block_on(pool.append_turn(fence, after, vec![message(&session, E3, "late")])).unwrap_err();
@@ -295,7 +295,7 @@ fn a_turn_left_running_by_a_stopped_daemon_is_settled_as_lost_once() {
     let dir = tempfile::tempdir().unwrap();
     let space = dir.path().join("space");
     let (pool, session) = open(&space);
-    let head = block_on(pool.stream_head(session.session_id)).unwrap();
+    let head = block_on(pool.stream_head(session.session_id.agent())).unwrap();
     block_on(pool.append_turn(
         session.physical_session_id,
         head,
@@ -306,7 +306,7 @@ fn a_turn_left_running_by_a_stopped_daemon_is_settled_as_lost_once() {
     let pool = StorePool::open(&space).unwrap();
     assert_eq!(
         block_on(pool.reconcile_sessions(&[])).unwrap(),
-        vec![session.session_id]
+        vec![session.session_id.agent()]
     );
     assert!(
         block_on(pool.reconcile_sessions(&[])).unwrap().is_empty(),
@@ -317,7 +317,7 @@ fn a_turn_left_running_by_a_stopped_daemon_is_settled_as_lost_once() {
     let (status, physical): (String, String) = db
         .query_row(
             "SELECT a.status,p.status FROM agents a JOIN physical_sessions p ON p.id=a.active_physical_session_id WHERE a.id=?",
-            [session.session_id.to_string()],
+            [session.session_id.agent().to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
@@ -325,7 +325,7 @@ fn a_turn_left_running_by_a_stopped_daemon_is_settled_as_lost_once() {
     let (kind, payload): (String, String) = db
         .query_row(
             "SELECT kind,payload_json FROM timeline_events WHERE agent_id=? ORDER BY stream_seq DESC LIMIT 1",
-            [session.session_id.to_string()],
+            [session.session_id.agent().to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
@@ -382,7 +382,7 @@ mod queue {
         let end = TurnSettlement {
             outcome,
             reason: "test".into(),
-            native_thread_id: Some("t1".into()),
+            native_session_id: Some("t1".into()),
             turn_id: turn.map(str::to_owned),
             model: None,
             verification: None,
@@ -395,7 +395,7 @@ mod queue {
     fn next(pool: &StorePool, session: &DelegatedSession) -> Option<(DelegatedSession, String)> {
         // As the daemon does: a refused input is paused, and the one behind it is tried.
         loop {
-            let waiting = block_on(pool.queue(session.session_id)).unwrap();
+            let waiting = block_on(pool.queue(session.session_id.agent())).unwrap();
             let first = (waiting.iter()).find(|e| e.status == QueueItemStatus::Pending)?;
             let sent = block_on(pool.dispatch(first.queue_item_id)).unwrap();
             if sent.is_some() || status(pool, first.queue_item_id) == QueueItemStatus::Pending {
@@ -437,7 +437,7 @@ mod queue {
 
         let (turn, text) = next(&pool, &first).unwrap();
         assert_eq!(text, "other");
-        assert_eq!(turn.resume_thread_id.as_deref(), Some("t1"));
+        assert_eq!(turn.resume_native_session_id.as_deref(), Some("t1"));
         assert_eq!(turn.last_turn_id.as_deref(), Some("u1"));
         assert!(next(&pool, &first).is_none(), "one at a time");
         let late = block_on(pool.recall(c)).unwrap();
@@ -492,7 +492,7 @@ mod queue {
             let (turn, _) = next(&pool, &first).unwrap();
             end(&pool, &turn, outcome, Some("u2"));
             assert_eq!(status(&pool, b), Paused);
-            assert!(!block_on(pool.queue(first.session_id)).unwrap()[0].needs_review);
+            assert!(!block_on(pool.queue(first.session_id.agent())).unwrap()[0].needs_review);
             if outcome == Outcome::Failed {
                 // Its thread cannot go on, so nothing can wait for it.
                 let waits = input(&first, "c", "c", me());
@@ -500,7 +500,7 @@ mod queue {
                     block_on(pool.enqueue(&waits)).unwrap_err().code,
                     ErrorCode::Conflict
                 );
-                assert!(block_on(pool.resume_queue(first.session_id)).is_err());
+                assert!(block_on(pool.resume_queue(first.session_id.agent())).is_err());
                 continue;
             }
             let c = send(&pool, &first, "c", "c");
@@ -511,7 +511,9 @@ mod queue {
             );
             assert!(next(&pool, &first).is_none());
             assert_eq!(
-                block_on(pool.resume_queue(first.session_id)).unwrap().len(),
+                block_on(pool.resume_queue(first.session_id.agent()))
+                    .unwrap()
+                    .len(),
                 2
             );
             let (turn, text) = next(&pool, &first).unwrap();
@@ -541,7 +543,7 @@ mod queue {
             (Some(Outcome::Unknown), false)
         );
         assert_eq!(status(&pool, b), Paused);
-        let resume = || block_on(pool.resume_queue(first.session_id));
+        let resume = || block_on(pool.resume_queue(first.session_id.agent()));
         assert_eq!(resume().unwrap_err().code, ErrorCode::QueuePaused);
         assert_eq!(send(&pool, &first, "a", "a"), a, "a retry sends nothing");
         assert!(
@@ -604,13 +606,13 @@ mod queue {
         db.execute(
             "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
              VALUES(?,'task','owner','T',?,'now','now')",
-            (task, turn.session_id.to_string()),
+            (task, turn.session_id.agent().to_string()),
         )
         .unwrap();
         db.execute(
             "INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,created_at)
              VALUES(?,?,'approval','owner','Run it?','{}','now')",
-            (gate, turn.session_id.to_string()),
+            (gate, turn.session_id.agent().to_string()),
         )
         .unwrap();
         let queued = send(&pool, &turn, "q", "later");
@@ -663,10 +665,20 @@ mod queue {
             ErrorCode::Conflict,
             "a Worker whose turn is over gets nothing"
         );
-        // The same Task goes on, so it opens the next turn as an ordinary input.
+        // It stays as a draft: nothing sends it, and nothing waits behind it.
+        let draft = block_on(pool.queue_item(late)).unwrap();
+        assert_eq!((draft.status, draft.steer), (Paused, None));
+        assert_eq!(draft.content.as_deref(), Some("too late"));
+        send(&pool, &first, "plain", "go on");
+        block_on(pool.resume_queue(first.session_id.agent())).unwrap();
+        assert_eq!(
+            status(&pool, late),
+            Paused,
+            "not by letting the queue go on"
+        );
         let (second, text) = next(&pool, &first).unwrap();
-        assert_eq!(text, "too late");
-        assert_eq!(block_on(pool.queue_item(late)).unwrap().steer, None);
+        assert_eq!(text, "go on");
+        assert_eq!(block_on(pool.take_steer(&second)).unwrap(), None);
 
         let stale = QueueInput {
             attach: Vec::new(),
@@ -684,13 +696,48 @@ mod queue {
         db.execute(
             "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
              VALUES('wrk_01KD0000000000000000000002','task','owner','New',?,'now','now')",
-            [first.session_id.to_string()],
+            [first.session_id.agent().to_string()],
         )
         .unwrap();
         assert_eq!(block_on(pool.take_steer(&second)).unwrap(), None);
         end(&pool, &second, Outcome::Succeeded, Some("u2"));
         assert_eq!(status(&pool, moved), Paused);
         assert!(next(&pool, &first).is_none(), "nothing is sent by itself");
+        db.execute(
+            "UPDATE work_items SET active_agent_id=NULL WHERE id='wrk_01KD0000000000000000000002'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            block_on(pool.enqueue(&QueueInput {
+                turn: None,
+                ..stale
+            }))
+            .is_err(),
+            "no turn runs"
+        );
+        // Only a person makes a message of it, once.
+        let sent = block_on(pool.send_draft(late)).unwrap();
+        assert_eq!(
+            (sent.status, block_on(pool.send_draft(late)).unwrap()),
+            (Pending, sent)
+        );
+        let (third, text) = next(&pool, &first).unwrap();
+        assert_eq!(text, "too late");
+        // The other goes to the turn that runs now, if they say that.
+        block_on(pool.steer(moved, Some(third.physical_session_id))).unwrap();
+        assert_eq!(
+            block_on(pool.take_steer(&third)).unwrap().unwrap().content,
+            "for the old Task"
+        );
+        assert!(
+            block_on(pool.send_draft(moved)).is_err(),
+            "nobody knows yet whether it arrived"
+        );
+        block_on(pool.note_steer(&third, moved, SteerState::NotTaken, "busy".into())).unwrap();
+        end(&pool, &third, Outcome::Succeeded, Some("u3"));
+        block_on(pool.send_draft(moved)).unwrap();
+        assert_eq!(next(&pool, &first).unwrap().1, "for the old Task");
     }
 
     #[test]
@@ -756,7 +803,7 @@ mod queue {
                ('wrk_01KD0000000000000000000001','task','owner','Old',NULL,'now','now'),
                ('wrk_01KD0000000000000000000002','task','owner','New','{}','now','now');
              UPDATE agent_queue_items SET target_task_id='wrk_01KD0000000000000000000001' WHERE id='{d}'",
-            turn.session_id
+            turn.session_id.agent()
         ))
         .unwrap();
         assert_eq!(steer(d, &second), Err(ErrorCode::Conflict));
@@ -825,7 +872,7 @@ mod queue {
         let a = block_on(pool.queue_item(a)).unwrap();
         assert_eq!((a.outcome, a.needs_review), (Some(Outcome::NotRun), false));
         assert!(next(&pool, &first).is_none());
-        block_on(pool.resume_queue(first.session_id)).unwrap();
+        block_on(pool.resume_queue(first.session_id.agent())).unwrap();
         assert_eq!(next(&pool, &first).unwrap().1, "b");
     }
 
@@ -867,7 +914,7 @@ mod queue {
         ended("b", Some(Some(&json!({ "of": "something else" }))));
 
         let event = first.prompt_event_id.unwrap();
-        erase(&pool, &dir, first.session_id, event);
+        erase(&pool, &dir, first.session_id.agent(), event);
         assert_eq!(begin("host", "a", 1, "up2").unwrap(), Begun::Done(None));
         assert!(matches!(
             begin("host", "b", 1, "up2").unwrap(),
@@ -953,10 +1000,11 @@ mod queue {
                 |r| r.get(0),
             )
             .unwrap();
-        let cut = block_on(pool.preview_cut(first.session_id, CutPoint::At(before))).unwrap();
+        let cut =
+            block_on(pool.preview_cut(first.session_id.agent(), CutPoint::At(before))).unwrap();
         let left = &cut.messages[0];
         assert_eq!((left.event_id, left.attachments.len()), (Some(event), 1));
-        erase(&pool, &dir, first.session_id, event);
+        erase(&pool, &dir, first.session_id.agent(), event);
         assert!(refused("late", vec![mine]).contains("not here any more"));
         let gone = block_on(pool.queue_item(taken.queue_item_id)).unwrap();
         assert_eq!(gone.attachments[0].blob_sha256, None);
@@ -1107,7 +1155,7 @@ mod queue {
         end(&pool, &first, Outcome::Succeeded, Some("u1"));
         let (second, _) = next(&pool, &first).unwrap();
         let running = Some(second.physical_session_id);
-        let stop = |turn| block_on(pool.pause_queue(first.session_id, turn)).unwrap();
+        let stop = |turn| block_on(pool.pause_queue(first.session_id.agent(), turn)).unwrap();
         assert_eq!(stop(Some(first.physical_session_id)), running);
         assert_eq!(status(&pool, waits), Pending);
         assert_eq!(stop(running), running);
@@ -1120,7 +1168,7 @@ mod queue {
         use sei_types::schema::{GrantTarget, PairedDevice, Permission, RevocationReason};
         let dir = tempfile::tempdir().unwrap();
         let (pool, first) = open(&dir.path().join("space"));
-        let target = GrantTarget::Agent(first.session_id);
+        let target = GrantTarget::Agent(first.session_id.agent());
         let pair = |id: &str, permissions: &[Permission]| {
             let space = block_on(pool.space_id()).unwrap();
             let grants: Vec<_> = (permissions.iter())
@@ -1147,16 +1195,16 @@ mod queue {
         );
         let all = |pool: &StorePool| {
             [
-                block_on(pool.segments(first.session_id)).map(drop),
-                block_on(pool.queue(first.session_id)).map(drop),
-                block_on(pool.progress(first.session_id)).map(drop),
-                block_on(pool.operations(first.session_id)).map(drop),
+                block_on(pool.segments(first.session_id.agent())).map(drop),
+                block_on(pool.queue(first.session_id.agent())).map(drop),
+                block_on(pool.progress(first.session_id.agent())).map(drop),
+                block_on(pool.operations(first.session_id.agent())).map(drop),
                 block_on(pool.list_sessions()).map(drop),
             ]
         };
         assert!(all(&reads).iter().all(Result::is_ok));
-        block_on(writes.pause_queue(first.session_id, None)).unwrap();
-        block_on(writes.resume_queue(first.session_id)).unwrap();
+        block_on(writes.pause_queue(first.session_id.agent(), None)).unwrap();
+        block_on(writes.resume_queue(first.session_id.agent())).unwrap();
         // What it may do is part of what is checked, not only who it is.
         let err = block_on(pool.acting(reader, write, target, false).recall(waits)).unwrap_err();
         assert_eq!(err.code, ErrorCode::ScopeForbidden);
@@ -1167,7 +1215,7 @@ mod queue {
         }
         for refused in [
             block_on(writes.recall(waits)).map(drop),
-            block_on(writes.resume_queue(first.session_id)).map(drop),
+            block_on(writes.resume_queue(first.session_id.agent())).map(drop),
             block_on(writes.enqueue(&input(&first, "b", "b", InputOrigin::Device(writer))))
                 .map(drop),
         ] {
@@ -1183,7 +1231,7 @@ mod queue {
         let known = block_on(pool.device_by_key("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV")).unwrap();
         assert!(known.unwrap().revoked_at.is_some());
         end(&pool, &first, Outcome::Succeeded, Some("u1"));
-        block_on(pool.resume_queue(first.session_id)).unwrap();
+        block_on(pool.resume_queue(first.session_id.agent())).unwrap();
         assert!(next(&pool, &first).is_none());
         assert_eq!(status(&pool, waits), Paused);
     }
@@ -1205,13 +1253,13 @@ mod queue {
             let id: String = db
                 .query_row(
                     "SELECT project_id FROM agents WHERE id=?",
-                    [first.session_id.to_string()],
+                    [first.session_id.agent().to_string()],
                     |r| r.get(0),
                 )
                 .unwrap();
             id.parse().unwrap()
         };
-        let now = || block_on(pool.outbound_now(Some(project), first.session_id));
+        let now = || block_on(pool.outbound_now(Some(project), first.session_id.agent()));
         let grant: sei_types::policy::OutboundGrant =
             serde_json::from_value(json!("llm:work:m1")).unwrap();
         assert!(now().unwrap().is_empty());
@@ -1290,7 +1338,7 @@ mod queue {
             // The queue is shown as it was, and nothing in it is sent.
             assert_eq!(status(&pool, waits), Pending);
             assert!(block_on(pool.dispatch(waits)).is_err());
-            assert!(block_on(pool.stream_head(first.session_id)).is_ok());
+            assert!(block_on(pool.stream_head(first.session_id.agent())).is_ok());
             block_on(pool.devices()).unwrap()[0].revoked_at.is_some()
         };
         // Sei's own copies say what they are. One made by hand is found out by the revocation.
@@ -1350,7 +1398,7 @@ mod queue {
             .unwrap();
         assert_eq!(threads, 0);
         // It goes on once its Owner lets it.
-        block_on(pool.resume_queue(first.session_id)).unwrap();
+        block_on(pool.resume_queue(first.session_id.agent())).unwrap();
         assert!(next(&pool, &first).is_some());
     }
 
@@ -1417,7 +1465,7 @@ mod handover {
         let end = TurnSettlement {
             outcome,
             reason: "test".into(),
-            native_thread_id: sent.then(|| thread.into()),
+            native_session_id: sent.then(|| thread.into()),
             turn_id: sent.then(|| format!("u-{}", turn.physical_session_id)),
             model: None,
             verification: None,
@@ -1456,7 +1504,7 @@ mod handover {
             who: None,
             subscription: false,
             rollover: false,
-            resumed: turn.resume_thread_id.is_some(),
+            resumed: turn.resume_native_session_id.is_some(),
             account_ref: Some("me".into()),
             model: Some("m".into()),
             injects,
@@ -1511,7 +1559,7 @@ mod handover {
     }
 
     fn say(pool: &StorePool, turn: &DelegatedSession, events: Vec<NewEvent>) {
-        let head = block_on(pool.stream_head(turn.session_id)).unwrap();
+        let head = block_on(pool.stream_head(turn.session_id.agent())).unwrap();
         block_on(pool.append_turn(turn.physical_session_id, head, events)).unwrap();
     }
 
@@ -1531,7 +1579,7 @@ mod handover {
         end(&pool, &first, Outcome::Succeeded, "t1");
         let choose = |key: &str, provider: &str| {
             let choice = on(provider);
-            let chosen = pool.choose(&StoreCaller::Host, key, first.session_id, &choice);
+            let chosen = pool.choose(&StoreCaller::Host, key, first.session_id.agent(), &choice);
             block_on(chosen)
                 .map(|s| s.next.provider)
                 .map_err(|e| e.code)
@@ -1546,7 +1594,7 @@ mod handover {
         db.execute(
             "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
              VALUES('wrk_01KD0000000000000000000001','task','owner','T',?,'now','now')",
-            [first.session_id.to_string()],
+            [first.session_id.agent().to_string()],
         )
         .unwrap();
         assert_eq!(choose("bot", "claude"), Ok("claude".into()));
@@ -1587,7 +1635,7 @@ mod handover {
         );
         hold(Some("owner@local"));
         let back = resume(&pool, &first, "codex", "three").unwrap();
-        assert_eq!(back.resume_thread_id.as_deref(), Some("t1"));
+        assert_eq!(back.resume_native_session_id.as_deref(), Some("t1"));
         assert_eq!(back.previous, None, "it had not left");
     }
 
@@ -1605,7 +1653,7 @@ mod handover {
         let back = resume(&pool, &first, "codex", "three").unwrap();
         assert_eq!(
             (
-                back.resume_thread_id.as_deref(),
+                back.resume_native_session_id.as_deref(),
                 back.returning_to.as_deref()
             ),
             (Some("t1"), Some("me"))
@@ -1628,7 +1676,7 @@ mod handover {
         // No row of that thread can be continued.
         let usable: i64 = db
             .query_row(
-                "SELECT count(*) FROM physical_sessions WHERE native_thread_id='t1' AND status NOT IN ('failed','expired')",
+                "SELECT count(*) FROM physical_sessions WHERE native_session_id='t1' AND status NOT IN ('failed','expired')",
                 [],
                 |r| r.get(0),
             )
@@ -1654,7 +1702,7 @@ mod handover {
             ))
             .unwrap();
         let back = resume(&pool, &first, "codex", "three").unwrap();
-        assert_eq!(back.resume_thread_id, None);
+        assert_eq!(back.resume_native_session_id, None);
         assert_eq!(texts(&given(&pool, &back, true)).last(), Some(&"two"));
     }
 
@@ -1679,7 +1727,7 @@ mod handover {
             )
             .unwrap();
             let back = resume(&pool, &first, "codex", "three").unwrap();
-            assert_eq!(back.resume_thread_id, None);
+            assert_eq!(back.resume_native_session_id, None);
             let handover = given(&pool, &back, true);
             assert_eq!(
                 texts(&handover)[1..],
@@ -1697,7 +1745,7 @@ mod handover {
         // A block needs its key, and a key needs its block.
         let mut lone = context(&id(0), "goal", "live", "x");
         lone.is_state_block = false;
-        let head = block_on(pool.stream_head(first.session_id)).unwrap();
+        let head = block_on(pool.stream_head(first.session_id.agent())).unwrap();
         assert!(block_on(pool.append_turn(first.physical_session_id, head, vec![lone])).is_err());
         say(
             &pool,
@@ -1774,7 +1822,7 @@ mod handover {
         type Answer<T> = Result<T, sei_types::error::SeiError>;
 
         fn look(pool: &StorePool, turn: &DelegatedSession, point: CutPoint) -> Answer<Cut> {
-            block_on(pool.preview_cut(turn.session_id, point))
+            block_on(pool.preview_cut(turn.session_id.agent(), point))
         }
 
         fn end_of(pool: &StorePool, turn: &DelegatedSession) -> i64 {
@@ -1816,7 +1864,9 @@ mod handover {
         fn shown(db: &Connection, agent: impl ToString) -> Vec<String> {
             let sql = "SELECT id FROM agent_events WHERE agent_id=? ORDER BY seq";
             let mut query = db.prepare(sql).unwrap();
-            let rows = query.query_map([agent.to_string()], |r| r.get(0)).unwrap();
+            let rows = query
+                .query_map([agent.to_string().replace("ses_", "agt_")], |r| r.get(0))
+                .unwrap();
             rows.map(Result::unwrap).collect()
         }
 
@@ -1954,13 +2004,13 @@ mod handover {
                 rows.map(Result::unwrap).collect()
             };
             assert_eq!(left, vec![("expired".into(), "none".into()); 2]);
-            let queue = block_on(pool.queue(first.session_id)).unwrap();
+            let queue = block_on(pool.queue(first.session_id.agent())).unwrap();
             assert_eq!(queue[0].status, sei_types::schema::QueueItemStatus::Paused);
             block_on(pool.recall(queue[0].queue_item_id)).unwrap();
 
             // On either harness it starts over, with what was kept and nothing else.
             let back = resume(&pool, &first, "codex", "three").unwrap();
-            assert_eq!(back.resume_thread_id, None);
+            assert_eq!(back.resume_native_session_id, None);
             assert_eq!(texts(&given(&pool, &back, true))[1..], ["fix the build"]);
         }
 
@@ -2014,7 +2064,7 @@ mod handover {
                  INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,generation,reason,started_at)
                    VALUES('run_1',1,'{1}',1,'first','now'),('run_2',1,'{2}',1,'first','now'),('run_2',2,'{3}',2,'retry','now');
                  UPDATE work_items SET held_by_member_id='owner@local'",
-                first.session_id, first.physical_session_id, second.physical_session_id, third.physical_session_id
+                first.session_id.agent(), first.physical_session_id, second.physical_session_id, third.physical_session_id
             ))
             .unwrap();
             let refused = |at: i64, why: &str| {
@@ -2075,31 +2125,31 @@ mod handover {
             rewind(&pool, "k", &cut, CutPoint::At(kept)).unwrap();
             assert!(!shown(&db(&dir), first.session_id).contains(&E1.to_owned()));
 
-            erase(&pool, &dir, first.session_id, E1.parse().unwrap());
+            erase(&pool, &dir, first.session_id.agent(), E1.parse().unwrap());
 
             let cut = look(&pool, &first, CutPoint::Undo).unwrap();
             rewind(&pool, "u", &cut, CutPoint::Undo).unwrap();
             assert!(shown(&db(&dir), first.session_id).contains(&E1.to_owned()));
-            let path = block_on(pool.segments(first.session_id)).unwrap();
+            let path = block_on(pool.segments(first.session_id.agent())).unwrap();
             let read = path.iter().flat_map(|segment| {
                 let all = std::num::NonZeroU32::new(100).unwrap();
-                block_on(pool.read_page(first.session_id, segment, 0, all)).unwrap()
+                block_on(pool.read_page(first.session_id.agent(), segment, 0, all)).unwrap()
             });
             let read = serde_json::to_string(&read.collect::<Vec<_>>()).unwrap();
             assert!(
                 read.contains("two") && !read.contains("THE-SECRET"),
                 "{read}"
             );
-            let left = looked_up(&pool, SliceReader::Owner, first.session_id).unwrap();
+            let left = looked_up(&pool, SliceReader::Owner, first.session_id.agent()).unwrap();
             assert!(!left.concat().contains("THE-SECRET"), "{left:?}");
             let whole = block_on(pool.diary_event(
                 SliceReader::Owner,
-                first.session_id,
+                first.session_id.agent(),
                 E1.parse().unwrap(),
             ));
             assert!(!format!("{whole:?}").contains("THE-SECRET"), "{whole:?}");
             // The undone rewind and its undo are both on record, whichever path is shown.
-            let done = block_on(pool.operations(first.session_id)).unwrap();
+            let done = block_on(pool.operations(first.session_id.agent())).unwrap();
             let actions: Vec<_> = done.iter().map(|op| &op.operation["action"]).collect();
             assert_eq!(actions, ["rewind", "rewind"]);
             assert_eq!(done[1].operation["undoes"], json!(done[0].id));
@@ -2113,7 +2163,7 @@ mod handover {
                 let new = sei_types::store::NewCheckpoint {
                     id: format!("cpk_{}", ulid::Ulid::generate()).parse().unwrap(),
                     workspace_id: turn.workspace_id.unwrap(),
-                    agent_id: turn.session_id,
+                    agent_id: turn.session_id.agent(),
                     turn_id: None,
                     kind,
                     refs_json: json!({}),
@@ -2179,13 +2229,13 @@ mod handover {
             given(&pool, &first, true);
             say(&pool, &first, vec![message(&first, E1, "one")]);
             assert_eq!(
-                looked_up(&pool, me(&first), own).unwrap(),
+                looked_up(&pool, me(&first), own.agent()).unwrap(),
                 ["fix the build", "one"]
             );
             end(&pool, &first, Outcome::Succeeded, "t1");
             let one = end_of(&pool, &first);
             // Its turn is over, so whatever is left of that process gets nothing more.
-            let late = looked_up(&pool, me(&first), own).unwrap_err();
+            let late = looked_up(&pool, me(&first), own.agent()).unwrap_err();
             assert_eq!(late.code, ErrorCode::Conflict);
 
             // The end of the next input is unknown. Another model must not take it up again.
@@ -2205,36 +2255,38 @@ mod handover {
             };
             let third = block_on(pool.resume_session(&StoreCaller::Host, &third)).unwrap();
             assert_eq!(
-                looked_up(&pool, me(&third), own).unwrap(),
+                looked_up(&pool, me(&third), own.agent()).unwrap(),
                 ["fix the build", "one", "three"]
             );
             assert_eq!(
-                looked_up(&pool, SliceReader::Owner, own).unwrap(),
+                looked_up(&pool, SliceReader::Owner, own.agent()).unwrap(),
                 ["fix the build", "one", "LOST", "three"]
             );
 
             // Every word must be there, whatever the case.
-            let found = |words: &[&str]| with_words(&pool, me(&third), own, words).unwrap();
+            let found = |words: &[&str]| with_words(&pool, me(&third), own.agent(), words).unwrap();
             assert_eq!(found(&["BUILD", "fix"]), ["fix the build"]);
             assert!(found(&["fix", "three"]).is_empty());
 
             // A fork reads what it took over, not what its source did later.
             let forked = fork(&pool, &first, "f", one).unwrap().session_id;
             assert_eq!(
-                looked_up(&pool, SliceReader::Owner, forked).unwrap(),
+                looked_up(&pool, SliceReader::Owner, forked.agent()).unwrap(),
                 ["fix the build", "one"]
             );
             let open = |reader, source, event: &str| {
                 block_on(pool.diary_event(reader, source, event.parse().unwrap())).map(drop)
             };
-            open(SliceReader::Owner, forked, E1).unwrap();
+            open(SliceReader::Owner, forked.agent(), E1).unwrap();
             // One turn's word opens no other Session, the fork included.
             assert_eq!(
-                looked_up(&pool, me(&third), forked).unwrap_err().code,
+                looked_up(&pool, me(&third), forked.agent())
+                    .unwrap_err()
+                    .code,
                 ErrorCode::Conflict
             );
-            open(me(&third), own, E1).unwrap();
-            assert!(open(me(&third), forked, E1).is_err());
+            open(me(&third), own.agent(), E1).unwrap();
+            assert!(open(me(&third), forked.agent(), E1).is_err());
             // What the list leaves out does not open by its ID either.
             let hidden: String = db(&dir)
                 .query_row(
@@ -2243,20 +2295,23 @@ mod handover {
                     |r| r.get(0),
                 )
                 .unwrap();
-            open(SliceReader::Owner, own, &hidden).unwrap();
-            assert!(open(me(&third), own, &hidden).is_err());
+            open(SliceReader::Owner, own.agent(), &hidden).unwrap();
+            assert!(open(me(&third), own.agent(), &hidden).is_err());
 
             // A reset puts everything before it out of the model's reach, not out of the user's.
             db(&dir)
                 .execute(
                     "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,bound_agent_id,context_reset_seq,created_at,updated_at)
                        VALUES('wrk_01KD0000000000000000000001','task','owner','T',?2,?2,?1,'now','now')",
-                    (one, own.to_string()),
+                    (one, own.agent().to_string()),
                 )
                 .unwrap();
-            assert_eq!(looked_up(&pool, me(&third), own).unwrap(), ["three"]);
-            assert!(open(me(&third), own, E1).is_err());
-            open(SliceReader::Owner, own, E1).unwrap();
+            assert_eq!(
+                looked_up(&pool, me(&third), own.agent()).unwrap(),
+                ["three"]
+            );
+            assert!(open(me(&third), own.agent(), E1).is_err());
+            open(SliceReader::Owner, own.agent(), E1).unwrap();
         }
 
         const TASK: &str = "wrk_01KD0000000000000000000001";
@@ -2275,7 +2330,7 @@ mod handover {
                  INSERT INTO budget_ledgers(scope_kind,scope_id,window_key,limit_microusd,spent_microusd,updated_at)
                    VALUES('work_item','{TASK}','lifetime',100,80,'now');
                  UPDATE work_items SET held_by_member_id='owner@local';",
-                turn.session_id, turn.physical_session_id
+                turn.session_id.agent(), turn.physical_session_id
             ))
             .unwrap();
             DispatchTask {
@@ -2319,7 +2374,7 @@ mod handover {
             let task = with_task(&db, &first);
 
             // Not while a turn may still act on what it was given.
-            let running = reset(&pool, "r", own, Some(&task), 0).unwrap_err();
+            let running = reset(&pool, "r", own.agent(), Some(&task), 0).unwrap_err();
             assert_eq!(running.code, ErrorCode::Conflict);
             end(&pool, &away, Outcome::Succeeded, "c1");
             let waits = QueueInput {
@@ -2335,13 +2390,16 @@ mod handover {
             };
             let waits = block_on(pool.enqueue(&waits)).unwrap().queue_item_id;
 
-            let done = reset(&pool, "r", own, Some(&task), 0).unwrap();
+            let done = reset(&pool, "r", own.agent(), Some(&task), 0).unwrap();
             let next = done.task.clone().unwrap();
             assert_eq!((next.attempt_no.get(), next.generation.get()), (2, 2));
-            assert_eq!(reset(&pool, "r", own, Some(&task), 0).unwrap(), done);
+            assert_eq!(
+                reset(&pool, "r", own.agent(), Some(&task), 0).unwrap(),
+                done
+            );
             // Made from an old view: of the attempt, or of the boundary.
             for (key, task, previous) in [("a", &task, done.context_reset_seq), ("b", &next, 0)] {
-                let err = reset(&pool, key, own, Some(task), previous).unwrap_err();
+                let err = reset(&pool, key, own.agent(), Some(task), previous).unwrap_err();
                 assert_eq!(err.code, ErrorCode::Conflict, "{key}");
             }
             let attempts: String = db
@@ -2370,7 +2428,7 @@ mod handover {
                 )
                 .unwrap();
             assert_eq!(counted, (1, 80, 1));
-            let queue = block_on(pool.queue(own)).unwrap();
+            let queue = block_on(pool.queue(own.agent())).unwrap();
             assert_eq!(queue[0].status, QueueItemStatus::Paused);
             block_on(pool.recall(waits)).unwrap();
 
@@ -2379,7 +2437,7 @@ mod handover {
                 let text = format!("NEW {provider} {thread} {}", shown(&db, own).len());
                 let turn = resume(&pool, &first, provider, &text).unwrap();
                 assert!(!matches!(
-                    turn.resume_thread_id.as_deref(),
+                    turn.resume_native_session_id.as_deref(),
                     Some("t1" | "c1")
                 ));
                 let handover = given(&pool, &turn, true);
@@ -2387,21 +2445,22 @@ mod handover {
                 if !handover.items.is_empty() {
                     block_on(pool.note_handover(&turn, Delivered, thread)).unwrap();
                 }
-                let found = looked_up(&pool, me(&turn), own).unwrap();
+                let found = looked_up(&pool, me(&turn), own.agent()).unwrap();
                 assert!(found.iter().all(|t| t.starts_with("NEW")), "{found:?}");
                 assert!(
-                    with_words(&pool, me(&turn), own, &["OLD"])
+                    with_words(&pool, me(&turn), own.agent(), &["OLD"])
                         .unwrap()
                         .is_empty()
                 );
-                block_on(pool.diary_event(me(&turn), own, E1.parse().unwrap())).unwrap_err();
+                block_on(pool.diary_event(me(&turn), own.agent(), E1.parse().unwrap()))
+                    .unwrap_err();
                 end(&pool, &turn, Outcome::Succeeded, thread);
             }
-            let exported = block_on(pool.conversation(own)).unwrap().events;
+            let exported = block_on(pool.conversation(own.agent())).unwrap().events;
             let exported = serde_json::to_string(&exported).unwrap();
             assert!(exported.contains("NEW") && !exported.contains("OLD"));
             // The user still sees all of it.
-            let all = looked_up(&pool, SliceReader::Owner, own).unwrap();
+            let all = looked_up(&pool, SliceReader::Owner, own.agent()).unwrap();
             assert!(all.contains(&"OLD".to_owned()) && all.contains(&"OLD away".to_owned()));
             let cut = look(&pool, &first, CutPoint::At(0)).unwrap();
             assert!(
@@ -2418,7 +2477,7 @@ mod handover {
                 ..first.clone()
             };
             let again = fork(&pool, &again, "ff", end_of(&pool, &again)).unwrap();
-            reset(&pool, "r2", own, Some(&next), before).unwrap();
+            reset(&pool, "r2", own.agent(), Some(&next), before).unwrap();
             for session in [forked.session_id, again.session_id] {
                 let turn = DelegatedSession {
                     session_id: session,
@@ -2429,10 +2488,10 @@ mod handover {
                 let told = texts(&handover);
                 assert!(told.iter().any(|t| t.contains("NEW")), "{told:?}");
                 assert!(!told.iter().any(|t| t.contains("OLD")), "{told:?}");
-                let all = looked_up(&pool, SliceReader::Owner, session).unwrap();
+                let all = looked_up(&pool, SliceReader::Owner, session.agent()).unwrap();
                 assert!(all.contains(&"OLD".to_owned()));
                 assert!(
-                    looked_up(&pool, me(&turn), session)
+                    looked_up(&pool, me(&turn), session.agent())
                         .unwrap()
                         .iter()
                         .all(|t| !t.contains("OLD"))
@@ -2456,7 +2515,7 @@ mod handover {
             let task = with_task(&db, &first);
             let before = shown(&db, own);
             let refused = |why: &str, task: Option<&DispatchTask>| {
-                let err = reset(&pool, why, own, task, 0).unwrap_err();
+                let err = reset(&pool, why, own.agent(), task, 0).unwrap_err();
                 let same = (task_reset(&db), shown(&db, own));
                 assert_eq!(same, (0, before.clone()), "{why}");
                 let open: i64 = db
@@ -2475,7 +2534,7 @@ mod handover {
                 db.execute(
                     "INSERT INTO effect_receipts(id,operation_id,request_sha256,action,destination,payload_json,state,agent_id,work_item_id,created_at,updated_at)
                      VALUES('eff_'||?1,'op_'||?1,printf('%064d',0),'mail','x','{}',?1,?2,?3,'now','now')",
-                    (state, own.to_string(), TASK),
+                    (state, own.agent().to_string(), TASK),
                 )
                 .unwrap();
                 assert_eq!(refused(state, Some(&task)), ErrorCode::ResyncRequired);
@@ -2498,7 +2557,7 @@ mod handover {
             end(&pool, &first, Outcome::Unknown, "t1");
             let task = with_task(&db(&dir), &first);
             let own = first.session_id;
-            let refused = reset(&pool, "early", own, Some(&task), 0).unwrap_err();
+            let refused = reset(&pool, "early", own.agent(), Some(&task), 0).unwrap_err();
             assert_eq!(refused.code, ErrorCode::ResyncRequired);
             // Asking for a new thread says that somebody looked.
             let looked = SessionResumption {
@@ -2516,7 +2575,7 @@ mod handover {
             let second = block_on(pool.resume_session(&StoreCaller::Host, &looked)).unwrap();
             given(&pool, &second, false);
             end(&pool, &second, Outcome::Succeeded, "t2");
-            reset(&pool, "late", own, Some(&task), 0).unwrap();
+            reset(&pool, "late", own.agent(), Some(&task), 0).unwrap();
         }
 
         #[test]
@@ -2545,10 +2604,10 @@ mod handover {
             let pool = StorePool::open(&space).unwrap();
             block_on(pool.reconcile_sessions(&[])).unwrap();
             let task = with_task(&db(&dir), &first);
-            let refused = reset(&pool, "early", own, Some(&task), 0).unwrap_err();
+            let refused = reset(&pool, "early", own.agent(), Some(&task), 0).unwrap_err();
             assert_eq!(refused.code, ErrorCode::ResyncRequired);
             block_on(pool.review(item)).unwrap();
-            reset(&pool, "late", own, Some(&task), 0).unwrap();
+            reset(&pool, "late", own.agent(), Some(&task), 0).unwrap();
         }
 
         #[test]
@@ -2646,11 +2705,11 @@ mod handover {
                  AND json_extract(r.payload_json,'$.tool_call_id')=json_extract(c.payload_json,'$.tool_call_id')
                WHERE c.kind='tool.call' AND c.agent_id<>?1 AND c.batch_end_stream_seq<>r.batch_end_stream_seq";
             let apart: i64 = db
-                .query_row(apart, [turn.session_id.to_string()], |r| r.get(0))
+                .query_row(apart, [turn.session_id.agent().to_string()], |r| r.get(0))
                 .unwrap();
             assert_eq!(apart, 0);
             // It speaks for nobody, and nothing waits, runs or is owed because of it.
-            let ours = format!("agent_id='{}'", made.session_id);
+            let ours = format!("agent_id='{}'", made.session_id.agent());
             let posing =
                 "kind<>'branch.created' AND (actor_kind<>'external' OR acts_for_role<>'unknown')";
             assert_eq!(
@@ -2697,7 +2756,7 @@ mod handover {
                 "storage state has changed",
             );
             refused(
-                &|new| new.bot = Some(turn.session_id),
+                &|new| new.bot = Some(turn.session_id.agent()),
                 "storage state has changed",
             );
             db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
@@ -2718,7 +2777,7 @@ mod handover {
             end(&pool, &first, Outcome::Succeeded, "t1");
             let one = end_of(&pool, &first);
             let held = || {
-                let all = block_on(pool.conversation(first.session_id)).unwrap();
+                let all = block_on(pool.conversation(first.session_id.agent())).unwrap();
                 let text = all.events.iter().map(|e| match &e.data {
                     sei_types::transcript::Content::Message(m) => serde_json::to_value(m).unwrap()
                         ["text"]
@@ -2745,7 +2804,7 @@ mod handover {
             db.execute(
                 "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,bound_agent_id,context_reset_seq,held_by_member_id,created_at,updated_at)
                  VALUES('wrk_01KD0000000000000000000001','task','owner','T',?1,?1,?2,'owner@local','now','now')",
-                (first.session_id.to_string(), one),
+                (first.session_id.agent().to_string(), one),
             )
             .unwrap();
             assert_eq!(held().0, Vec::<String>::new());
@@ -2867,7 +2926,7 @@ mod handover {
             TurnSettlement {
                 outcome,
                 reason: "test".into(),
-                native_thread_id: Some("t1".into()),
+                native_session_id: Some("t1".into()),
                 turn_id: None,
                 model: None,
                 verification: None,
@@ -2930,9 +2989,9 @@ mod handover {
 
             finish(&pool, &first.session, failed, Some(now("repair"))).unwrap();
             let session = first.session.session_id;
-            block_on(pool.open_step(session)).unwrap_err();
+            block_on(pool.open_step(session.agent())).unwrap_err();
             assert_eq!(closed(&pool, &first), None);
-            block_on(pool.drop_step(session, false, "no room")).unwrap();
+            block_on(pool.drop_step(session.agent(), false, "no room")).unwrap();
             assert_eq!(closed(&pool, &first).as_deref(), Some("failed"));
         }
 
@@ -2961,7 +3020,7 @@ mod handover {
             let mut end = settled(Outcome::Failed, 10);
             end.usage = Some(used(Some(calls)));
             finish(&pool, &first.session, end, Some(now("repair"))).unwrap();
-            let (second, _) = block_on(pool.open_step(first.session.session_id)).unwrap();
+            let (second, _) = block_on(pool.open_step(first.session.session_id.agent())).unwrap();
             take(&pool, &second).unwrap();
             let mut end = settled(Outcome::Succeeded, 10);
             end.usage = Some(used(None));
@@ -2977,7 +3036,7 @@ mod handover {
                 rollover: false,
             };
             block_on(pool.record_aside(
-                first.session.session_id,
+                first.session.session_id.agent(),
                 Some(task),
                 "review",
                 "codex".into(),
@@ -3026,7 +3085,10 @@ mod handover {
             assert_eq!(spent.sum::<i64>(), 300);
             // The run by itself, the Session, and all of it after a restart.
             assert_eq!(all(&pool, &first.run_id), traces);
-            assert_eq!(all(&pool, &first.session.session_id.to_string()), traces);
+            assert_eq!(
+                all(&pool, &first.session.session_id.agent().to_string()),
+                traces
+            );
             let sent = block_on(pool.spent_after(0, 50)).unwrap();
             let mine: Vec<_> = (sent.iter())
                 .filter(|(_, t)| t.session_id == trace.session_id)
@@ -3047,7 +3109,7 @@ mod handover {
             // The same figures, summed up in each way.
             let by = |by, zone: &str| {
                 block_on(pool.usage(UsageQuery {
-                    agent: Some(first.session.session_id),
+                    agent: Some(first.session.session_id.agent()),
                     by,
                     zone: zone.into(),
                     ..UsageQuery::default()
@@ -3153,7 +3215,7 @@ mod handover {
             let prompt = resume(&pool, &first.session, "codex", "on top").unwrap_err();
             assert_eq!(prompt.code, ErrorCode::Conflict);
             assert_eq!(closed(&pool, &first), None);
-            let (again, _) = block_on(pool.open_step(first.session.session_id)).unwrap();
+            let (again, _) = block_on(pool.open_step(first.session.session_id.agent())).unwrap();
             end(&pool, &again, Outcome::Succeeded, "t1");
             assert_eq!(closed(&pool, &first).as_deref(), Some("completed"));
             assert_eq!(run(&pool, &one).unwrap().session.status, "idle");
@@ -3284,7 +3346,7 @@ mod handover {
             let failed = settled(Outcome::Failed, 1);
             finish(&pool, &first.session, failed, Some(now("repair"))).unwrap();
             assert!(block_on(pool.dispatch(steer)).unwrap().is_none());
-            let (repair, _) = block_on(pool.open_step(session)).unwrap();
+            let (repair, _) = block_on(pool.open_step(session.agent())).unwrap();
             end(&pool, &repair, Outcome::Succeeded, "t1");
             let entry = block_on(pool.queue_item(steer)).unwrap();
             assert_eq!(json!(entry.status), "paused");
@@ -3309,7 +3371,10 @@ mod handover {
             };
             let second = run(&pool, &request(task, "two", None)).unwrap();
             assert_eq!(second.session.session_id, session);
-            assert_eq!(second.session.resume_thread_id.as_deref(), Some("t1"));
+            assert_eq!(
+                second.session.resume_native_session_id.as_deref(),
+                Some("t1")
+            );
             assert!(
                 second.prompt.starts_with("Tidy more\n\nRemove"),
                 "{}",
@@ -3323,7 +3388,7 @@ mod handover {
             assert_eq!(
                 (
                     third.session.session_id,
-                    third.session.resume_thread_id.clone()
+                    third.session.resume_native_session_id.clone()
                 ),
                 (session, None)
             );
@@ -3335,7 +3400,10 @@ mod handover {
             );
             block_on(pool.note_handover(&third.session, HandoverState::Delivered, "c1")).unwrap();
             // Nobody may copy the thread while a turn works in it.
-            assert_eq!(block_on(pool.thread(session)).unwrap(), None);
+            assert_eq!(
+                block_on(pool.native_session(session.agent())).unwrap(),
+                None
+            );
             end(&pool, &third.session, Outcome::Cancelled, "c1");
             assert_eq!(closed(&pool, &third).as_deref(), Some("cancelled"));
 
@@ -3348,7 +3416,7 @@ mod handover {
             assert_eq!(
                 (
                     fourth.session.session_id,
-                    fourth.session.resume_thread_id.clone()
+                    fourth.session.resume_native_session_id.clone()
                 ),
                 (session, None)
             );
@@ -3426,7 +3494,10 @@ mod handover {
                 (&first.run_id, &first.prompt, 1)
             );
             assert_eq!(again.session.session_id, first.session.session_id);
-            assert_eq!(again.session.resume_thread_id.as_deref(), Some("t1"));
+            assert_eq!(
+                again.session.resume_native_session_id.as_deref(),
+                Some("t1")
+            );
             // Asked twice, or long after, it is the same attempt.
             db.execute(
                 "UPDATE rpc_idempotency_receipts SET expires_at='2020-01-01' WHERE expires_at IS NOT NULL AND method<>'project.register'",
@@ -3531,7 +3602,7 @@ mod handover {
             };
             let again = run(&pool, &retry("r")).unwrap();
             assert_eq!(again.run_id, first.run_id);
-            assert_eq!(again.session.resume_thread_id, None);
+            assert_eq!(again.session.resume_native_session_id, None);
             // Split up since, it only groups its parts.
             end(&pool, &again.session, Outcome::Failed, "t2");
             let part = WorkItemDraft {
@@ -3573,9 +3644,19 @@ mod handover {
             };
             assert_eq!((copies("dead code"), copies("Other")), (1, 1));
             let agent = first.session.session_id;
-            erase(&pool, &dir, agent, first.session.prompt_event_id.unwrap());
+            erase(
+                &pool,
+                &dir,
+                agent.agent(),
+                first.session.prompt_event_id.unwrap(),
+            );
             assert_eq!((copies("dead code"), copies("Other")), (0, 1));
-            erase(&pool, &dir, agent, second.session.prompt_event_id.unwrap());
+            erase(
+                &pool,
+                &dir,
+                agent.agent(),
+                second.session.prompt_event_id.unwrap(),
+            );
             assert_eq!(copies("Other"), 0);
             let retry = RunRequest {
                 retry: Some(second.run_id.clone()),
@@ -3630,7 +3711,7 @@ mod handover {
                 assert_eq!(goes_on.outcome, None);
                 // The repair is a turn of the same attempt, and its check is the one that counts.
                 let (repair, prompt) =
-                    block_on(pool.open_step(started.session.session_id)).unwrap();
+                    block_on(pool.open_step(started.session.session_id.agent())).unwrap();
                 assert_eq!(prompt, "fix it");
                 let ended = settle(&repair, check.map(verified), None);
                 assert_eq!(ended.outcome.as_deref(), Some(said), "{check:?}");
@@ -3890,9 +3971,9 @@ mod handover {
             let due = block_on(pool.due_steps(true)).unwrap();
             assert_eq!(due.len(), 1);
             assert_eq!(due[0].launch, json!({ "place": "there" }));
-            let (turn, prompt) = block_on(pool.open_step(session)).unwrap();
+            let (turn, prompt) = block_on(pool.open_step(session.agent())).unwrap();
             assert_eq!(prompt, "it was approved\n\nThe user adds:\nmind the step");
-            assert_eq!(turn.resume_thread_id.as_deref(), Some("t1"));
+            assert_eq!(turn.resume_native_session_id.as_deref(), Some("t1"));
             take(&pool, &turn).unwrap();
             assert!(block_on(pool.due_steps(true)).unwrap().is_empty());
             finish(&pool, &turn, settled(Outcome::Succeeded, 1), None).unwrap();
@@ -3932,11 +4013,16 @@ mod handover {
                         ("failed", "denied")
                     }
                     "stop" => {
-                        block_on(pool.drop_step(session, true, "stopped")).unwrap();
+                        block_on(pool.drop_step(session.agent(), true, "stopped")).unwrap();
                         ("cancelled", "cancelled")
                     }
                     _ => {
-                        erase(&pool, &dir, session, run_.session.prompt_event_id.unwrap());
+                        erase(
+                            &pool,
+                            &dir,
+                            session.agent(),
+                            run_.session.prompt_event_id.unwrap(),
+                        );
                         ("failed", "cancelled")
                     }
                 };
@@ -3964,7 +4050,7 @@ mod handover {
             };
             assert!(kept().contains("make release") && kept().contains("mind the step"));
             let input = run.session.prompt_event_id.unwrap();
-            erase(&pool, &dir, run.session.session_id, input);
+            erase(&pool, &dir, run.session.session_id.agent(), input);
             assert!(!kept().contains("make release") && !kept().contains("mind the step"));
         }
 
@@ -3978,12 +4064,12 @@ mod handover {
             db.execute(
                 "INSERT INTO standing_grants(id,bot_id,scope,model,grant_kind,policy_json,granted_by_member,expires_at,created_at)
                  VALUES('grt_1',?,'post','m','outbound_action','{\"destinations\":[\"here\"]}','owner','2999-01-01T00:00:00Z','now')",
-                [turn.session_id.to_string()],
+                [turn.session_id.agent().to_string()],
             )
             .unwrap();
             let effect = |id: &str| EffectIntent {
                 operation_id: id.into(),
-                agent_id: turn.session_id,
+                agent_id: turn.session_id.agent(),
                 task_id: Some(task),
                 run_id: Some(run_.run_id.clone()),
                 action: "post".into(),
@@ -4065,7 +4151,7 @@ mod handover {
             let (pool, _, run) = started(&space);
             let session = run.session.session_id;
             let left = |pool: &StorePool| block_on(pool.due_steps(true)).unwrap();
-            let open = |pool: &StorePool| block_on(pool.open_step(session)).unwrap();
+            let open = |pool: &StorePool| block_on(pool.open_step(session.agent())).unwrap();
 
             // It was accepted and never carried out: the next daemon does that, in the same turn.
             drop(pool);
@@ -4084,7 +4170,7 @@ mod handover {
                 .query_row("SELECT state_json FROM run_steps", [], |r| r.get(0))
                 .unwrap();
             assert!(!kept.contains("Remove dead code"), "{kept}");
-            assert!(block_on(pool.open_step(session)).is_err());
+            assert!(block_on(pool.open_step(session.agent())).is_err());
             assert!(left(&pool).is_empty());
 
             // Its end and what follows are one: a daemon that dies then goes on with the repair.
@@ -4230,7 +4316,7 @@ mod handover {
             assert_eq!(closed(&pool, &run).as_deref(), Some("faulted"));
 
             let before = (steps(&pool, &run), token());
-            let head = block_on(pool.stream_head(run.session.session_id)).unwrap();
+            let head = block_on(pool.stream_head(run.session.session_id.agent())).unwrap();
             let late = || vec![message(&run.session, E1, "it is done")];
             let stale = pool.append_turn(run.session.physical_session_id, head, late());
             assert_eq!(block_on(stale).unwrap_err().code, ErrorCode::Conflict);
@@ -4362,11 +4448,11 @@ mod handover {
                     // Nothing else runs in its Session meanwhile.
                     let other = resume(&pool, &turn, "codex", "on top").unwrap_err();
                     assert_eq!(other.code, ErrorCode::Conflict);
-                    assert!(block_on(pool.open_step(id)).is_err());
+                    assert!(block_on(pool.open_step(id.agent())).is_err());
                     assert_eq!(block_on(pool.due_steps(false)).unwrap().len(), 1);
-                    let (opened, prompt) = block_on(pool.open_step(id)).unwrap();
+                    let (opened, prompt) = block_on(pool.open_step(id.agent())).unwrap();
                     assert_eq!(prompt, "go on");
-                    assert_eq!(opened.resume_thread_id.as_deref(), Some("t1"));
+                    assert_eq!(opened.resume_native_session_id.as_deref(), Some("t1"));
                     turn = opened;
                 }
             }
@@ -4412,9 +4498,13 @@ mod handover {
                     }
                     None => {
                         let id = run.session.session_id;
-                        let dropped = block_on(pool.drop_step(id, true, "stopped")).unwrap();
+                        let dropped =
+                            block_on(pool.drop_step(id.agent(), true, "stopped")).unwrap();
                         assert_eq!(dropped.unwrap().outcome.as_deref(), Some("cancelled"));
-                        assert_eq!(block_on(pool.drop_step(id, true, "stopped")).unwrap(), None);
+                        assert_eq!(
+                            block_on(pool.drop_step(id.agent(), true, "stopped")).unwrap(),
+                            None
+                        );
                         assert_eq!(block_on(pool.next_wake()).unwrap(), None);
                     }
                 }
@@ -4813,7 +4903,8 @@ mod handover {
                 assert_eq!(block_on(pool.due_steps(false)).unwrap().len(), 1);
                 let seen = super::of(&pool, &first.run_id);
                 assert_eq!((seen.attempts.len(), seen.steps[1].restarts), (1, 0));
-                let (turn, prompt) = block_on(pool.open_step(first.session.session_id)).unwrap();
+                let (turn, prompt) =
+                    block_on(pool.open_step(first.session.session_id.agent())).unwrap();
                 assert_eq!(prompt, "repair");
                 end(&pool, &turn, Outcome::Succeeded, "t1");
 
@@ -4855,7 +4946,7 @@ mod handover {
                     )
                     .unwrap()
                     .query_map(
-                        (whole.to_string(), task.to_string(), first.session.session_id.to_string()),
+                        (whole.to_string(), task.to_string(), first.session.session_id.agent().to_string()),
                         |r| r.get(0),
                     )
                     .unwrap()
@@ -4876,7 +4967,10 @@ mod handover {
                 let elsewhere = create(&pool, draft(&pool, "elsewhere")).unwrap();
                 db.execute(
                     "UPDATE work_items SET bound_agent_id=? WHERE id=?",
-                    (first.session.session_id.to_string(), elsewhere.to_string()),
+                    (
+                        first.session.session_id.agent().to_string(),
+                        elsewhere.to_string(),
+                    ),
                 )
                 .unwrap();
                 says(
@@ -5412,7 +5506,7 @@ mod handover {
                         turn: None,
                     };
                     block_on(pool.enqueue(&waits)).unwrap();
-                    let queued = || block_on(pool.queue(runs.session.session_id)).unwrap();
+                    let queued = || block_on(pool.queue(runs.session.session_id.agent())).unwrap();
                     assert_eq!(queued()[0].status, QueueItemStatus::Pending);
                     change(&pool, "x", whole, Cancel).unwrap();
                     assert_eq!(open(), 26);
@@ -5425,7 +5519,7 @@ mod handover {
                     assert_eq!(go_on().left, 10);
                     // What is still at work is not said to have stopped, nor is what it is a part of.
                     let left = go_on();
-                    let its = (parts[0].to_string(), runs.session.session_id);
+                    let its = (parts[0].to_string(), runs.session.session_id.agent());
                     assert_eq!((left.left, &left.running), (3, &vec![its]));
                     assert_eq!(go_on(), left);
                     assert_eq!(queued()[0].status, QueueItemStatus::Paused);
@@ -5716,7 +5810,7 @@ mod handover {
                 let dir = tempfile::tempdir().unwrap();
                 let (pool, task, first) = started(&dir.path().join("space"));
                 let session = first.session.session_id;
-                let held = || block_on(pool.circuit_open(session)).unwrap();
+                let held = || block_on(pool.circuit_open(session.agent())).unwrap();
                 let ends = |turn: &DelegatedSession, cause| {
                     let mut end = settled(Outcome::Failed, 1);
                     end.cause = cause;
@@ -5738,7 +5832,7 @@ mod handover {
                 // A prompt that was not sent tells nothing about the model.
                 block_on(pool.finish_session(&fifth, settled(Outcome::NotRun, 0))).unwrap();
                 assert!(held());
-                block_on(pool.close_circuit(session)).unwrap();
+                block_on(pool.close_circuit(session.agent())).unwrap();
                 assert!(!held());
                 assert_eq!(may(&pool, &turn("six"), false, 9.0), None);
             }
@@ -5868,7 +5962,7 @@ mod handover {
             ) -> Answer<Forked> {
                 let request = SessionFork {
                     idempotency_key: key.into(),
-                    session_id,
+                    session_id: session_id.into(),
                     at_seq,
                     workspace_id: None,
                     code: None,
@@ -5901,7 +5995,7 @@ mod handover {
                 let dir = tempfile::tempdir().unwrap();
                 let space = dir.path().join("space");
                 let (pool, _, first) = finished(&space);
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 let db = db(&dir);
                 let mine = format!(
                     "SELECT count(*) FROM timeline_events e JOIN agents a ON a.head_segment_id=e.segment_id WHERE a.id='{id}'"
@@ -5970,7 +6064,7 @@ mod handover {
                 use sei_types::trace::Verdict::*;
                 let dir = tempfile::tempdir().unwrap();
                 let (pool, _, first) = finished(&dir.path().join("space"));
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 let replay = || block_on(pool.replay(id)).unwrap();
                 let hot = replay();
                 assert_eq!((hot.verdict, &hot.faults), (Same, &vec![]));
@@ -6057,16 +6151,21 @@ mod handover {
                 archived(resume(&pool, turn, "codex", "go on").map(drop));
                 archived(block_on(pool.enqueue(&input(turn))).map(drop));
                 archived(
-                    block_on(pool.choose(&StoreCaller::Host, "c", turn.session_id, &on("claude")))
-                        .map(drop),
+                    block_on(pool.choose(
+                        &StoreCaller::Host,
+                        "c",
+                        turn.session_id.agent(),
+                        &on("claude"),
+                    ))
+                    .map(drop),
                 );
                 // A process that comes back late can neither write nor end anything.
-                let head = block_on(pool.stream_head(turn.session_id)).unwrap();
+                let head = block_on(pool.stream_head(turn.session_id.agent())).unwrap();
                 let late = vec![message(turn, E3, "late")];
                 let late = block_on(pool.append_turn(turn.physical_session_id, head, late));
                 late.unwrap_err();
-                assert_eq!(status(&db(&dir), turn.session_id), "archived");
-                assert_eq!(all(&pool, turn.session_id).last().unwrap(), "two");
+                assert_eq!(status(&db(&dir), turn.session_id.agent()), "archived");
+                assert_eq!(all(&pool, turn.session_id.agent()).last().unwrap(), "two");
             }
 
             #[test]
@@ -6119,8 +6218,8 @@ mod handover {
                             .unwrap();
                         }
                         "forked" => {
-                            let at = after(&db, turn.session_id, E1);
-                            fork(&pool, turn.session_id, "f", at).unwrap();
+                            let at = after(&db, turn.session_id.agent(), E1);
+                            fork(&pool, turn.session_id.agent(), "f", at).unwrap();
                         }
                         "waits" => {
                             block_on(pool.enqueue(&input(turn))).unwrap();
@@ -6129,7 +6228,7 @@ mod handover {
                     }
                     let block = blocks.iter().find(|block| block.0 == why);
                     if let Some((_, block, _)) = block {
-                        let made = db.execute(block, [turn.session_id.to_string()]);
+                        let made = db.execute(block, [turn.session_id.agent().to_string()]);
                         assert_eq!(made.unwrap(), 1, "{why}");
                     }
                     assert_eq!(archive(&pool), 0, "{why}");
@@ -6178,7 +6277,7 @@ mod handover {
                         || block_on(pool.archive_next(Duration::ZERO, Vec::new())),
                     );
                     assert_eq!(answer.unwrap_err().code, ErrorCode::Conflict, "{change}");
-                    assert_eq!(status(&db, first.session.session_id), "idle");
+                    assert_eq!(status(&db, first.session.session_id.agent()), "idle");
                     assert_eq!(count(&db, "SELECT count(*) FROM timeline_events"), rows);
                     assert!(files(&space).is_empty(), "{change}");
                 }
@@ -6196,7 +6295,7 @@ mod handover {
                 let second = run(&pool, &second).unwrap();
                 given(&pool, &second.session, true);
                 end(&pool, &second.session, Outcome::Succeeded, "t2");
-                let first = first.session.session_id;
+                let first = first.session.session_id.agent();
                 let db = db(&dir);
                 db.execute_batch(&format!(
                     "CREATE TRIGGER bad AFTER INSERT ON session_seals WHEN NEW.agent_id='{first}' BEGIN
@@ -6205,7 +6304,10 @@ mod handover {
                 ))
                 .unwrap();
                 let next = || block_on(pool.archive_next(Duration::ZERO, Vec::new()));
-                assert_eq!(next().unwrap(), Some(second.session.session_id));
+                assert_eq!(
+                    next().unwrap(),
+                    Some(second.session.session_id).map(|s| s.agent())
+                );
                 next().unwrap_err();
                 assert_eq!(status(&db, first), "idle");
                 assert_eq!(all(&pool, first).last().unwrap(), "two");
@@ -6218,7 +6320,7 @@ mod handover {
                 let (pool, _, first) = finished(&space);
                 let db = db(&dir);
                 // A step whose end is not there.
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 db.execute_batch(&format!(
                     "DROP TRIGGER trg_timeline_events_no_update;
                      UPDATE timeline_events SET batch_end_stream_seq=99 WHERE stream_seq=
@@ -6261,7 +6363,7 @@ mod handover {
                          UPDATE session_seals SET max_schema_version=99;",
                     )
                     .unwrap();
-                let head = block_on(pool.stream_head(turn.session_id)).unwrap();
+                let head = block_on(pool.stream_head(turn.session_id.agent())).unwrap();
                 let more = vec![message(&turn, E3, "three")];
                 let more = block_on(pool.append_turn(turn.physical_session_id, head, more));
                 assert_eq!(more.unwrap_err().code, ErrorCode::SchemaReadOnly);
@@ -6280,7 +6382,10 @@ mod handover {
                 };
                 let refused = run(&pool, &retry).unwrap_err();
                 assert!(refused.message.contains("archived"), "{}", refused.message);
-                assert_eq!(status(&db(&dir), first.session.session_id), "archived");
+                assert_eq!(
+                    status(&db(&dir), first.session.session_id.agent()),
+                    "archived"
+                );
             }
 
             #[test]
@@ -6292,7 +6397,7 @@ mod handover {
                 given(&pool, &turn, true);
                 say(&pool, &turn, vec![message(&turn, E3, "three")]);
                 end(&pool, &turn, Outcome::Succeeded, "t2");
-                let (db, id) = (db(&dir), first.session.session_id);
+                let (db, id) = (db(&dir), first.session.session_id.agent());
                 let three = after(&db, id, E3);
                 let before = count(&db, "SELECT count(*) FROM segments");
                 let begun = std::time::Instant::now();
@@ -6327,11 +6432,14 @@ mod handover {
                 let dir = tempfile::tempdir().unwrap();
                 let space = dir.path().join("space");
                 let (pool, task, first) = finished(&space);
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 assert_eq!(archive(&pool), 1);
                 let again = run(&pool, &request(task, "again", None)).unwrap();
                 let turn = &again.session;
-                assert_eq!((turn.session_id, &turn.resume_thread_id), (id, &None));
+                assert_eq!(
+                    (turn.session_id, &turn.resume_native_session_id),
+                    (id.into(), &None)
+                );
                 // The new thread gets the last report and where to look, not the old text.
                 let told = given(&pool, turn, true);
                 let told = texts(&told).join("\n");
@@ -6359,7 +6467,7 @@ mod handover {
                 given(&pool, &first.session, true);
                 long(&pool, &first.session, 4500);
                 end(&pool, &first.session, Outcome::Succeeded, "t1");
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 let before = all(&pool, id);
                 assert_eq!(archive(&pool), 3);
                 assert_eq!(all(&pool, id), before);
@@ -6383,7 +6491,7 @@ mod handover {
                 let dir = tempfile::tempdir().unwrap();
                 let space = dir.path().join("space");
                 let (pool, task, first) = finished(&space);
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 let db = db(&dir);
                 let (one, two) = (after(&db, id, E1), after(&db, id, E2));
                 archive(&pool);
@@ -6397,7 +6505,7 @@ mod handover {
                 end(&pool, &again.session, Outcome::Succeeded, "t2");
                 let three = after(&db, id, E3);
                 let ends = |fork: Forked, with: &str| {
-                    let told = all(&pool, fork.session_id);
+                    let told = all(&pool, fork.session_id.agent());
                     assert_eq!(told.last().unwrap(), with, "{told:?}");
                     assert!(told.contains(&"one".into()));
                     fork.session_id
@@ -6405,14 +6513,14 @@ mod handover {
                 let short = ends(fork(&pool, id, "old", one).unwrap(), "one");
                 let whole = ends(fork(&pool, id, "new", three).unwrap(), "three");
                 // A fork of the fork still reads through to the archive.
-                let nested = ends(fork(&pool, whole, "nested", two).unwrap(), "two");
-                assert_eq!(all(&pool, nested).last().unwrap(), "two");
+                let nested = ends(fork(&pool, whole.agent(), "nested", two).unwrap(), "two");
+                assert_eq!(all(&pool, nested.agent()).last().unwrap(), "two");
                 // The Session itself cannot go back: its history is no longer all here.
                 let cut = block_on(pool.preview_cut(id, CutPoint::At(three))).unwrap();
                 for point in [one, three] {
                     let back = SessionRewind {
                         idempotency_key: format!("back {point}"),
-                        session_id: id,
+                        session_id: id.into(),
                         point: CutPoint::At(point),
                         path_version: cut.path_version,
                         last_seq: cut.last_seq,
@@ -6440,7 +6548,8 @@ mod handover {
                 }
                 let last = fork(&pool, id, "whole", three).unwrap().session_id;
                 // Everybody who can read the archive is part of the purge.
-                let readers = [id, short, whole, nested, last];
+                let readers =
+                    [id.into(), short, whole, nested, last].map(sei_types::id::SessionId::agent);
                 let seal_id: String = db
                     .query_row("SELECT seal_id FROM session_seals", [], |r| r.get(0))
                     .unwrap();
@@ -6456,7 +6565,7 @@ mod handover {
                 let dir = tempfile::tempdir().unwrap();
                 let space = dir.path().join("space");
                 let (pool, task, first) = finished(&space);
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 let index = sei_store::sqlite::SearchDb::open(&pool, "UTC").unwrap();
                 let hits = |index: &sei_store::sqlite::SearchDb, word: &str| {
                     block_on(index.flush()).unwrap();
@@ -6483,13 +6592,16 @@ mod handover {
                     };
                     block_on(index.search_all(&search)).unwrap()
                 };
-                assert_eq!(anywhere(None, "two")[0].agent_id, id.to_string());
+                assert_eq!(
+                    anywhere(None, "two")[0].session_id,
+                    sei_types::id::SessionId::from(id)
+                );
                 assert_eq!(anywhere(Some(id), "two"), anywhere(None, "two"));
                 // The report is younger than the point where this fork left.
                 let early = fork(&pool, id, "early", one).unwrap().session_id;
-                let by_early = index.search(early, "two", 9.try_into().unwrap());
+                let by_early = index.search(early.agent(), "two", 9.try_into().unwrap());
                 assert!(block_on(by_early).unwrap().is_empty());
-                assert!(anywhere(Some(early), "two").is_empty());
+                assert!(anywhere(Some(early.agent()), "two").is_empty());
                 drop(index);
                 for name in ["search.db", "search.db-wal", "search.db-shm"] {
                     let _ = fs::remove_file(space.join(name));
@@ -6501,7 +6613,7 @@ mod handover {
                 let target = PurgeTarget::Seal {
                     seal_id: seal_id.clone(),
                 };
-                erase_target(&pool, &dir, &[id, early], target);
+                erase_target(&pool, &dir, &[id, early.agent()], target);
                 assert!(files(&space).is_empty());
                 assert!(hits(&index, "two").is_empty());
                 assert!(all(&pool, id).is_empty());
@@ -6509,7 +6621,7 @@ mod handover {
                 assert!(e.unwrap_err().message.contains("purged"));
                 // The Task goes on in the same Session, and is not told what was purged.
                 let again = run(&pool, &request(task, "again", None)).unwrap();
-                assert_eq!(again.session.session_id, id);
+                assert_eq!(again.session.session_id, id.into());
                 let turn = &again.session;
                 let told = given(&pool, turn, true);
                 let told = texts(&told).join("\n");
@@ -6570,7 +6682,7 @@ mod handover {
                 let dir = tempfile::tempdir().unwrap();
                 let (hot, cold) = (dir.path().join("space"), dir.path().join("cold"));
                 let (pool, _, first) = finished(&hot);
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 let before = all(&pool, id);
                 drop(pool);
                 copy(&hot, &cold);
@@ -6650,7 +6762,7 @@ mod handover {
                 given(&pool, &first.session, true);
                 long(&pool, &first.session, 9000);
                 end(&pool, &first.session, Outcome::Succeeded, "t1");
-                let id = first.session.session_id;
+                let id = first.session.session_id.agent();
                 let before = pages(&pool, id);
                 drop(pool);
                 let mut partly = 0;
@@ -6771,7 +6883,8 @@ mod handover {
                     let dir = tempfile::tempdir().unwrap();
                     let space = dir.path().join("space");
                     let (pool, _, first) = started(&space);
-                    let (turn, db, id) = (&first.session, db(&dir), first.session.session_id);
+                    let (turn, db, id) =
+                        (&first.session, db(&dir), first.session.session_id.agent());
                     let object = |name: &str| {
                         space.join(format!("blobs/{}/{}/{name}", &name[..2], &name[2..4]))
                     };
@@ -6891,7 +7004,7 @@ mod handover {
 
                     // The rest goes once the fork that reads it is to lose it too.
                     let review = look(&pool, id, true).unwrap();
-                    assert!(review.scope.readers().contains(&reader.session_id));
+                    assert!(review.scope.readers().contains(&reader.session_id.agent()));
                     assert_eq!(review.snapshots, 1);
                     purge(&pool, id, true, &review).unwrap();
                     assert!(
@@ -6906,7 +7019,7 @@ mod handover {
                     let dir = tempfile::tempdir().unwrap();
                     let space = dir.path().join("space");
                     let (pool, task, first) = spoken(&space);
-                    let (db, id) = (db(&dir), first.session.session_id);
+                    let (db, id) = (db(&dir), first.session.session_id.agent());
                     let one = after(&db, id, E1);
                     let early = fork(&pool, id, "early", one).unwrap().session_id;
                     let waits = QueueInput {
@@ -6936,7 +7049,7 @@ mod handover {
                         [id.to_string()],
                     );
                     assert_eq!(reported.unwrap(), 1);
-                    titled(early, "SHARED title (fork)");
+                    titled(early.agent(), "SHARED title (fork)");
                     let review = look(&pool, id, false).unwrap();
                     let PurgeScope::Session {
                         kept_for, readers, ..
@@ -6944,7 +7057,10 @@ mod handover {
                     else {
                         panic!("{review:?}");
                     };
-                    assert_eq!((&kept_for[..], &readers[..]), (&[early][..], &[id][..]));
+                    assert_eq!(
+                        (&kept_for[..], &readers[..]),
+                        (&[early.agent()][..], &[id][..])
+                    );
                     assert!(review.events > 0);
                     let theirs: Vec<_> =
                         review.copies.iter().map(|c| c.native_id.as_str()).collect();
@@ -6959,13 +7075,13 @@ mod handover {
                     );
                     db.execute(
                         "UPDATE agents SET deleted_at='now' WHERE id=?",
-                        [late.to_string()],
+                        [late.agent().to_string()],
                     )
                     .unwrap();
-                    titled(late, "");
+                    titled(late.agent(), "");
                     purge(&pool, id, false, &review).unwrap();
                     assert!(!holds(&space, "SECRET"));
-                    assert_eq!(all(&pool, early).last().unwrap(), "SHARED one");
+                    assert_eq!(all(&pool, early.agent()).last().unwrap(), "SHARED one");
                     assert_eq!(last(&db, id), "session_purged");
                     let item = block_on(pool.queue_item(waits)).unwrap();
                     assert_eq!(json!(item)["status"], "cancelled");
@@ -6976,7 +7092,7 @@ mod handover {
                     assert_eq!(count(&db, told), 0);
                     // The next turn starts from nothing, and it works.
                     let again = run(&pool, &request(task, "again", None)).unwrap();
-                    assert_eq!(again.session.resume_thread_id, None);
+                    assert_eq!(again.session.resume_native_session_id, None);
                     let told = texts(&given(&pool, &again.session, true)).join("\n");
                     assert!(!told.contains("SECRET"), "{told}");
                     say(
@@ -6987,12 +7103,12 @@ mod handover {
                     end(&pool, &again.session, Outcome::Succeeded, "t2");
                     // And what they share goes only when that is asked for.
                     let review = look(&pool, id, true).unwrap();
-                    let mut both = vec![id, early];
+                    let mut both = vec![id, early.agent()];
                     both.sort_by_key(ToString::to_string);
                     assert_eq!(review.scope.readers(), both);
                     purge(&pool, id, true, &review).unwrap();
                     assert!(!holds(&space, "SHARED"));
-                    assert!(!all(&pool, early).contains(&"SHARED one".to_owned()));
+                    assert!(!all(&pool, early.agent()).contains(&"SHARED one".to_owned()));
                 }
 
                 #[test]
@@ -7000,7 +7116,7 @@ mod handover {
                     let dir = tempfile::tempdir().unwrap();
                     let space = dir.path().join("space");
                     let (pool, task, first) = spoken(&space);
-                    let (db, id) = (db(&dir), first.session.session_id);
+                    let (db, id) = (db(&dir), first.session.session_id.agent());
                     let one = after(&db, id, E1);
                     archive(&pool);
                     let again = run(&pool, &request(task, "again", None)).unwrap();
@@ -7013,14 +7129,14 @@ mod handover {
                     assert!(review.scope.seals().is_empty());
                     purge(&pool, id, false, &review).unwrap();
                     assert!(!holds(&space, "LATER"));
-                    assert_eq!(all(&pool, early).last().unwrap(), "SHARED one");
+                    assert_eq!(all(&pool, early.agent()).last().unwrap(), "SHARED one");
                     assert_eq!(files(&space).len(), 1);
                     let review = look(&pool, id, true).unwrap();
                     assert_eq!(review.scope.seals().len(), 1);
                     purge(&pool, id, true, &review).unwrap();
                     assert!(!holds(&space, "SECRET") && !holds(&space, "SHARED"));
                     assert!(files(&space).is_empty());
-                    assert!(all(&pool, early).is_empty());
+                    assert!(all(&pool, early.agent()).is_empty());
                     // One that is wholly archived, purged at rest, still takes a new run.
                     let turn = run(&pool, &request(task, "third", None)).unwrap().session;
                     given(&pool, &turn, true);
@@ -7048,7 +7164,7 @@ mod handover {
                     given(&pool, &turn, true);
                     say(&pool, &turn, vec![message(&turn, E1, "SHARED one")]);
                     end(&pool, &turn, Outcome::Succeeded, "t1");
-                    let id = turn.session_id;
+                    let id = turn.session_id.agent();
                     let one = block_on(pool.preview_cut(id, CutPoint::Latest)).unwrap();
                     let turn = resume(&pool, &turn, "codex", "more").unwrap();
                     given(&pool, &turn, true);
@@ -7059,7 +7175,7 @@ mod handover {
                         let cut = block_on(pool.preview_cut(id, point)).unwrap();
                         let back = SessionRewind {
                             idempotency_key: format!("back {id}").replace(' ', "-"),
-                            session_id: id,
+                            session_id: id.into(),
                             point,
                             path_version: cut.path_version,
                             last_seq: cut.last_seq,
@@ -7073,11 +7189,11 @@ mod handover {
                     let db = db(&dir);
                     let reader = fork(&pool, id, "fork", after(&db, id, E2)).unwrap();
                     let before = look(&pool, id, false).unwrap().scope_sha256;
-                    back(reader.session_id);
+                    back(reader.session_id.agent());
                     assert_eq!(look(&pool, id, false).unwrap().scope_sha256, before);
                     db.execute(
                         "UPDATE agents SET deleted_at='now' WHERE id=?",
-                        [reader.session_id.to_string()],
+                        [reader.session_id.agent().to_string()],
                     )
                     .unwrap();
                     back(id);
@@ -7093,7 +7209,7 @@ mod handover {
                     let dir = tempfile::tempdir().unwrap();
                     let space = dir.path().join("space");
                     let (pool, task, first) = spoken(&space);
-                    let (db, id) = (db(&dir), first.session.session_id);
+                    let (db, id) = (db(&dir), first.session.session_id.agent());
                     let turn = run(&pool, &request(task, "again", None)).unwrap().session;
                     let review = look(&pool, id, false).unwrap();
                     let refused = purge(&pool, id, false, &review).unwrap_err();
@@ -7134,7 +7250,7 @@ mod handover {
                     drop(pool);
                     copy(&space, &old);
                     let pool = StorePool::open(&space).unwrap();
-                    let id = turn.session_id;
+                    let id = turn.session_id.agent();
                     let review = look(&pool, id, false).unwrap();
                     assert!(review.events > 4500, "{}", review.events);
                     purge(&pool, id, false, &review).unwrap();
@@ -7174,7 +7290,7 @@ mod recovery {
         let end = TurnSettlement {
             outcome,
             reason: "test".into(),
-            native_thread_id: Some(thread.into()),
+            native_session_id: Some(thread.into()),
             turn_id: Some(format!("u-{}", turn.physical_session_id)),
             model: None,
             verification: None,
@@ -7213,7 +7329,7 @@ mod recovery {
         Opened {
             endpoint: None,
             who: None,
-            resumed: turn.resume_thread_id.is_some() && !rollover,
+            resumed: turn.resume_native_session_id.is_some() && !rollover,
             account_ref: Some("me".into()),
             model: Some("m".into()),
             injects: true,
@@ -7237,14 +7353,14 @@ mod recovery {
         let session = first.session_id;
         let totals = |provider: Option<&str>| {
             block_on(pool.usage(UsageQuery {
-                agent: Some(session),
+                agent: Some(session.agent()),
                 provider: provider.map(str::to_owned),
                 ..UsageQuery::default()
             }))
             .unwrap()
         };
         assert!(totals(None).is_empty());
-        assert_eq!(block_on(pool.context_use(session)).unwrap(), None);
+        assert_eq!(block_on(pool.context_use(session.agent())).unwrap(), None);
         block_on(pool.hand_over(&first, &opened(&first, false))).unwrap();
         let used = Usage {
             input_tokens: Some(1000),
@@ -7257,7 +7373,9 @@ mod recovery {
             calls: None,
         };
         settle(&pool, &first, "t1", Some(used.clone()), None);
-        let context = block_on(pool.context_use(session)).unwrap().unwrap();
+        let context = block_on(pool.context_use(session.agent()))
+            .unwrap()
+            .unwrap();
         assert_eq!((context.tokens, context.ratio), (620, Some(0.0031)));
         // A turn that took no time, one nobody reported on, and one with a figure that cannot be.
         let odd = [
@@ -7291,7 +7409,9 @@ mod recovery {
         assert_eq!(all.cost_microusd, Some(1500));
         assert_eq!(all.output_tokens_per_second, Some(25.0));
         // Unknown is not zero, and no window means no ratio.
-        let context = block_on(pool.context_use(session)).unwrap().unwrap();
+        let context = block_on(pool.context_use(session.agent()))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (context.tokens, context.window, context.ratio),
             (1, None, None)
@@ -7302,7 +7422,7 @@ mod recovery {
         let end = TurnSettlement {
             outcome: Outcome::NotRun,
             reason: "test".into(),
-            native_thread_id: None,
+            native_session_id: None,
             turn_id: None,
             model: None,
             verification: None,
@@ -7333,14 +7453,14 @@ mod recovery {
             settle(&pool, &second, "t1", None, Some(cause));
             let next = resume(&pool, &first, "codex", "three", false);
             if kept {
-                let thread = next.unwrap().resume_thread_id;
+                let thread = next.unwrap().resume_native_session_id;
                 assert_eq!(thread.as_deref(), Some("t1"), "{cause:?}");
                 continue;
             }
             // Its earlier turns are no reason to try the same thread again.
             assert!(next.is_err(), "{cause:?}");
             let rebuilt = resume(&pool, &first, "codex", "four", true).unwrap();
-            assert_eq!(rebuilt.resume_thread_id, None);
+            assert_eq!(rebuilt.resume_native_session_id, None);
             assert_eq!(rebuilt.session_id, first.session_id);
             let given = block_on(pool.hand_over(&rebuilt, &opened(&rebuilt, false))).unwrap();
             let texts: Vec<_> = given.items.iter().map(|i| i.text.as_str()).collect();
@@ -7370,7 +7490,7 @@ mod recovery {
         block_on(pool.note_handover(&turn, Delivered, "t2")).unwrap();
         settle(&pool, &turn, "t2", context(10, 200_000), None);
         let rows: Vec<(String, String, Option<String>)> = db
-            .prepare("SELECT native_thread_id,status,handoff_strategy FROM physical_sessions WHERE provider='codex' ORDER BY ordinal")
+            .prepare("SELECT native_session_id,status,handoff_strategy FROM physical_sessions WHERE provider='codex' ORDER BY ordinal")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
@@ -7390,13 +7510,13 @@ mod recovery {
             .unwrap();
         assert_eq!(phases, "intent,unsent,intent,delivered");
         let next = resume(&pool, &first, "codex", "three", false).unwrap();
-        assert_eq!(next.resume_thread_id.as_deref(), Some("t2"));
+        assert_eq!(next.resume_native_session_id.as_deref(), Some("t2"));
 
         // Somebody else's Task: only a reset or a new run may give it a new thread.
         db.execute(
             "INSERT INTO work_items(id,kind,origin_role,title,active_agent_id,created_at,updated_at)
              VALUES('wrk_01KD0000000000000000000001','task','owner','T',?,'now','now')",
-            [first.session_id.to_string()],
+            [first.session_id.agent().to_string()],
         )
         .unwrap();
         assert_eq!(block_on(pool.over_context(&next, Some(1))).unwrap(), None);
@@ -7423,7 +7543,7 @@ mod recovery {
             }
             settle(&pool, &turn, thread, None, None);
             let back = resume(&pool, &first, "codex", "four", false).unwrap();
-            assert_eq!(back.resume_thread_id.is_none(), rollover);
+            assert_eq!(back.resume_native_session_id.is_none(), rollover);
         }
     }
 
@@ -7468,7 +7588,7 @@ mod recovery {
             block_on(pool.note_handover(&away, Delivered, "c1")).unwrap();
             settle(&pool, &away, "c1", None, None);
             let back = resume(&pool, &first, "codex", "three", false).unwrap();
-            assert_eq!(back.resume_thread_id.is_some(), kept, "{tokens}");
+            assert_eq!(back.resume_native_session_id.is_some(), kept, "{tokens}");
         }
     }
 }

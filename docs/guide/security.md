@@ -57,7 +57,7 @@ A purge writes the database anew, so for a short time it needs free disk space o
 
 #### After a purge
 
-The next turn of every Session that could read the text starts in a new harness thread, which never knew it. Clients that show the history load it again. Queued inputs, saved run inputs, titles made of the text, search results and the daily Markdown files are cleared too.
+The next turn of every Session that could read the text starts in a new native session, which never knew it. Clients that show the history load it again. Queued inputs, saved run inputs, titles made of the text, search results and the daily Markdown files are cleared too.
 
 **Retry** closes for runs that need purged input. **Run Again** can use a complete, independent current task definition. Supply missing input yourself. Sei will not recover it from an old provider conversation.
 

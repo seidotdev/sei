@@ -20,7 +20,7 @@ A **Bot** is a long-lived agent in your Space with its own identity, instruction
 
 ## Delegated Sessions & Lightweight Modes
 
-Every persisted **Session** belongs to the Bot that created it and runs focused work inside a Workspace:
+Every **Session** is the one of an agent, and keeps the place in the history of the Bot or agent that made it. Another Bot in charge, another harness or a reset does not move it. It runs focused work inside a Workspace:
 
 - Investigating a bug or answering a repository-level question (short-lived read-only investigation Session that releases its process as soon as it reports back)
 - Implementing a feature, fixing a bug, or preparing a verified report (formal leaf Task bound to one logical Session across runs and retries)
@@ -33,7 +33,7 @@ You can click any running or sleeping delegated Session to inspect its timeline,
 
 - **Reading works as before.** `sei logs`, `sei diary read` and `sei session fork` use the file when they need it. Search finds an archived stretch by the Session's title and its last report, not by every word.
 - **An archived Session takes no prompt.** It cannot be switched or rewound, and its last run cannot be retried. Sei says so and sends nothing.
-- **`sei tasks run` opens it again.** The run gets a new harness thread, which is told the last report and that earlier history can be looked up, not the old text itself.
+- **`sei tasks run` opens it again.** The run gets a new native session, which is told the last report and that earlier history can be looked up, not the old text itself.
 - **A damaged or missing file is reported, never skipped.** Include the whole Space directory in backups, not just the database.
 
 ### Lightweight & Incognito Modes
@@ -180,7 +180,7 @@ A file that you once took over with `sei bot memory import` stays what it is: Se
 - **Quota-Bucket Cooldowns & Cache-Aware Failover**: Rate limits and hard quota exhaustion are tracked per account and provider quota bucket rather than freezing unrelated model pools on the same account, while hard exhaustion (such as exhausted monthly credits or spend caps) stops blind timed retries immediately. Switching accounts or models mid-session discards the prompt cache, so when a transient limit resets soon, Sei waits for the reset and automatically wakes parked runs instead of switching. Automatic failover only rotates at clean boundaries between authorized sibling accounts of the same model and data destination — it never switches models silently — and returns to the original account after the reset. Sei also checks quota headroom before starting delegated work.
 - **Paced Resume**: When a quota resets, paused agents resume gradually in priority order, so they do not use up the new window in minutes.
 - **No Silent Downgrades**: Sei checks which models and reasoning levels each CLI version and account supports. If it ever falls back to a different model or a lower reasoning level, you see a Feed notice and a permanent record.
-- **Context Window Cap**: Put `context_limit_tokens = 200000` in `config.toml` in the Space directory to stay below a long-context price step. The limit holds for every Session you control: once a turn ends at or above it, the next one starts a new harness thread, which is told the latest part of the conversation. At least 50000 is needed.
-- **Full Context Window**: If the harness says that the conversation no longer fits, and the turn had not run a tool, started other work or taken guidance, Sei sends the prompt once more to a new thread and says so. It never tries a third time. If the turn had done something, nothing is sent again.
-- **Model Failures Are Told Apart**: An answer cut off at the output limit is not a full window, and leaves the thread as it is. So do a rate limit, used-up quota, a missing sign-in and an outage: Sei names the cause and what can help, and sends nothing by itself. Only the run of a Task that stopped at a usage limit goes on: at once if [another account](../cli/commands.md#when-an-account-is-at-its-limit) may pay for it, or when the limit is over. If a tool was still running when the connection broke, its result is unknown, and Sei runs nothing again.
+- **Context Window Cap**: Put `context_limit_tokens = 200000` in `config.toml` in the Space directory to stay below a long-context price step. The limit holds for every Session you control: once a turn ends at or above it, the next one starts a new native session, which is told the latest part of the conversation. At least 50000 is needed.
+- **Full Context Window**: If the harness says that the conversation no longer fits, and the turn had not run a tool, started other work or taken guidance, Sei sends the prompt once more to a new native session and says so. It never tries a third time. If the turn had done something, nothing is sent again.
+- **Model Failures Are Told Apart**: An answer cut off at the output limit is not a full window, and leaves the native session as it is. So do a rate limit, used-up quota, a missing sign-in and an outage: Sei names the cause and what can help, and sends nothing by itself. Only the run of a Task that stopped at a usage limit goes on: at once if [another account](../cli/commands.md#when-an-account-is-at-its-limit) may pay for it, or when the limit is over. If a tool was still running when the connection broke, its result is unknown, and Sei runs nothing again.
 - **Retries Never Double-Bill**: Retrying a launch that may already have started returns the original run instead of starting a second paid one.

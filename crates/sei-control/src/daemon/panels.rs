@@ -444,7 +444,7 @@ impl Taker {
     pub(super) fn new(shared: &Arc<Shared>, session: &sei_types::store::DelegatedSession) -> Self {
         Self {
             shared: shared.clone(),
-            session: session.session_id,
+            session: session.session_id.agent(),
             of: (session.physical_session_id, session.prompt_event_id),
         }
     }
@@ -549,7 +549,7 @@ pub(super) async fn there(
     let panel = shared.store.panel(id).await?.ok_or_else(none)?;
     let (method, mut about) = match panel.is.maker {
         Maker::Plugin { id, .. } => ("plugin.panel", json!({ "plugin_id": id })),
-        Maker::Agent(id) => ("session.attach", json!({ "target": id })),
+        Maker::Agent(id) => ("session.attach", json!({ "target": SessionId::from(id) })),
     };
     view(shared, caller, method, &mut about).await?;
     Ok(panel)
@@ -558,7 +558,7 @@ pub(super) async fn there(
 fn source(panel: &PanelView) -> Value {
     match panel.is.maker {
         Maker::Plugin { id, .. } => json!({ "kind": "plugin", "pluginId": id }),
-        Maker::Agent(id) => json!({ "kind": "agent", "sessionId": id }),
+        Maker::Agent(id) => json!({ "kind": "agent", "sessionId": SessionId::from(id) }),
     }
 }
 
@@ -725,7 +725,7 @@ async fn send(
     name: &str,
     (act, models, draft): (&Act, Option<Value>, Option<DraftSeen>),
 ) -> Result<Did, SeiError> {
-    let mut params = json!({ "target": session, "background": true });
+    let mut params = json!({ "target": SessionId::from(session), "background": true });
     let _request = admit(shared, "agent.send")?;
     let view = view(shared, caller, "agent.send", &mut params).await?;
     let along = drafts::along(shared, session, models.as_ref().unwrap_or(&Value::Null)).await?;

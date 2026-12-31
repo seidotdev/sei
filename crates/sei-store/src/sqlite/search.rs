@@ -555,7 +555,8 @@ impl SearchDb {
             ))?;
             let matches = statement.query_map(params.as_slice(), |r| {
                 Ok(DiaryMatch {
-                    agent_id: r.get(0)?,
+                    session_id: super::session::of(&r.get::<_, String>(0)?)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
                     event_id: r.get(1)?,
                     seq: r.get(2)?,
                     date: r.get(3)?,

@@ -144,7 +144,7 @@ fn a_harness_gets_work_only_after_it_was_seen_to_do_all_that_it_must_the_way_it_
     replace(&program);
     let threads = || {
         let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
-        let sql = "SELECT count(*),max(native_thread_id) FROM physical_sessions WHERE status='closed' AND native_thread_id IS NOT NULL";
+        let sql = "SELECT count(*),max(native_session_id) FROM physical_sessions WHERE status='closed' AND native_session_id IS NOT NULL";
         db.query_row(sql, [], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })

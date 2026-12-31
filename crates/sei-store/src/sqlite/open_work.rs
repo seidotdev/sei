@@ -20,7 +20,7 @@ const EACH: usize = 500;
 const SAID: i64 = 3;
 
 /// The last summary or new start on the Bot's path that has no reminder after it that the vendor
-/// confirmed to have. A summary is one of a thread, and each scope has threads of its own.
+/// confirmed to have. A summary is one of a native session, and each scope has native sessions of its own.
 const OWED: &str = "WITH path AS (
     SELECT e.seq,e.kind,e.physical_session_id,e.payload_json->>'$.state_key.name' AS name FROM agents a
     JOIN segment_paths p ON p.segment_id=a.head_segment_id
@@ -130,11 +130,12 @@ pub(super) fn remind(
     section(
         &mut all,
         "Actions towards the outside whose result is not known yet, so never ask for them again",
-        list(
+        list(&format!(
             "SELECT f.action||' to '||f.destination||': '||f.state||' ('||f.operation_id||')',coalesce(f.work_item_id,(SELECT t.id FROM work_items t WHERE t.bound_agent_id=f.agent_id LIMIT 1)) FROM effect_receipts f
              LEFT JOIN work_items w ON w.id=f.work_item_id LEFT JOIN agents a ON a.id=f.agent_id
-             WHERE ?1 IN (w.owner_agent_id,a.id,a.parent_agent_id) AND f.state IN ('pending','sending','unknown') ORDER BY f.rowid DESC",
-        )?,
+             WHERE ?1 IN (w.owner_agent_id,a.id,{}) AND f.state IN ('pending','sending','unknown') ORDER BY f.rowid DESC",
+            super::forest::lead("a")
+        ))?,
     );
     let mut query = tx.prepare(&format!(
         "SELECT e.payload_json->>'$.text' FROM agents a JOIN segment_paths p ON p.segment_id=a.head_segment_id
@@ -212,7 +213,7 @@ fn due(
     on_record(tx, bot, turn, "due-work", line).map(Some)
 }
 
-/// It holds for this moment only, so a new thread does not take it over as still in force.
+/// It holds for this moment only, so a new native session does not take it over as still in force.
 fn on_record(
     tx: &Transaction<'_>,
     bot: &str,

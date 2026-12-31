@@ -362,7 +362,7 @@ enum Command_ {
         #[arg(long, value_name = "ID")]
         turn: Option<String>,
     },
-    /// Continue a Session's vendor thread with another prompt, sent once it resumed.
+    /// Continue a Session with another prompt, sent once its native session resumed.
     Resume {
         session_id: String,
         prompt: String,
@@ -376,7 +376,7 @@ enum Command_ {
         /// Have the model think this much from now on, as in `sei exec`.
         #[arg(long)]
         effort: Option<String>,
-        /// Go on in a new vendor thread, because the old one is gone. It starts from the end
+        /// Go on in a new native session, because the old one is gone. It starts from the end
         /// of the stored history.
         #[arg(long)]
         rebuild: bool,
@@ -503,7 +503,7 @@ enum Session {
         #[arg(long, requires = "harness")]
         model: Option<String>,
         /// `steer` adds the input to the turn that runs now, without stopping it. Where that is
-        /// not possible, the input opens the next turn and the command says so.
+        /// not possible, nothing is sent and the command says so.
         #[arg(long, value_parser = ["queued", "steer"], default_value = "queued")]
         urgency: String,
         /// Steer this turn only, as shown by `sei session status`. If it is over, nothing is sent.
@@ -764,13 +764,16 @@ enum Queue {
     /// Put a waiting input first.
     Jump { item: String },
     /// Add a waiting input to the turn that runs now, without stopping it. It is still the
-    /// same input. Where that is not possible, it goes on waiting.
+    /// same input. Where that is not possible, it goes on waiting. If the turn ends before it
+    /// takes it, it stays as a draft.
     Steer {
         item: String,
         /// This turn only, as shown by `sei session status`.
         #[arg(long, value_name = "TURN-ID")]
         turn: Option<String>,
     },
+    /// Send guidance that did not reach its turn as a message of its own.
+    Send { item: String },
     /// Let paused inputs go on after a stop, a failure or a lost turn.
     Resume {
         target: String,
@@ -787,7 +790,7 @@ enum Queue {
 enum Diary {
     /// Show what a Session or Bot said and did, newest first.
     Read {
-        /// The full ID.
+        /// The full ID of the Session or Bot.
         #[arg(long)]
         agent: String,
         /// Only this day, as YYYY-MM-DD.
@@ -840,9 +843,9 @@ enum Checkpoint {
         /// A note to keep with it.
         #[arg(long)]
         note: Option<String>,
-        /// The agent whose series it joins. Defaults to the last one that worked here.
+        /// The Session whose series it joins. Defaults to the last one that worked here.
         #[arg(long = "agent")]
-        agent_id: Option<String>,
+        session_id: Option<String>,
     },
     /// Put the code back as it was. The current state is saved first, so this can be undone;
     /// with several repositories or changes made outside Sei, it restores into a new directory.
@@ -1285,11 +1288,11 @@ fn run() -> ExitCode {
                     }
                     Checkpoint::Create {
                         workspace_id,
-                        agent_id,
+                        session_id,
                         note,
                     } => (
                         "checkpoint.create",
-                        json!({ "workspace_id": workspace_id, "agent_id": agent_id, "note": note }),
+                        json!({ "workspace_id": workspace_id, "session_id": session_id.as_deref().map(session_of), "note": note }),
                     ),
                     Checkpoint::Diff { from, to } => {
                         ("checkpoint.diff", json!({ "from": from, "to": to }))
@@ -1605,9 +1608,9 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
     let reason = (result["outcome"]["end"]["reason"].as_str()).unwrap_or_default();
     match result["outcome"]["end"]["status"].as_str() {
         Some("completed") => {
-            if result["outcome"]["left_thread"].is_string() {
+            if result["outcome"]["left_native_session"].is_string() {
                 eprintln!(
-                    "note: the {vendor} thread was full, so this turn ran in a new one that got \
+                    "note: the native session of {vendor} was full, so this turn ran in a new one that got \
                      the end of the conversation"
                 );
             }
@@ -1656,22 +1659,26 @@ fn outcome_exit(result: &serde_json::Value) -> Result<(), (u8, String)> {
                  next inputs run on what `sei session status` shows"
             ),
         )),
-        _ if matches!(not_sent, "thread_gone" | "history_changed") => Err((
+        _ if matches!(not_sent, "native_session_gone" | "history_changed") => Err((
             1,
             format!(
                 "{vendor} no longer has {}, so the prompt was not sent. The Session's history is \
-                 kept. `sei resume --rebuild` goes on in a new {vendor} thread that starts from \
+                 kept. `sei resume --rebuild` goes on in a new native session of {vendor} that starts from \
                  the end of that history, 32 KiB at most; everything else {vendor} knew is lost",
                 match not_sent {
-                    "thread_gone" => "this thread",
-                    _ => "this thread as it was: the last turn is missing from it",
+                    "native_session_gone" => "this native session",
+                    _ => "this native session as it was: the last turn is missing from it",
                 }
             ),
         )),
-        _ if not_sent == "unavailable" && result["session"]["resume_thread_id"].is_string() => {
+        _ if not_sent == "unavailable"
+            && result["session"]["resume_native_session_id"].is_string() =>
+        {
             Err((
                 1,
-                format!("{reason}. The {vendor} thread is kept; fix the cause and resume again"),
+                format!(
+                    "{reason}. The native session of {vendor} is kept; fix the cause and resume again"
+                ),
             ))
         }
         _ if !not_sent.is_empty() => Err((1, format!("the prompt was not sent: {reason}"))),
@@ -1751,7 +1758,7 @@ async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
             limit,
             json,
         } => {
-            let params = json!({ "query": query, "agent_id": agent, "from": from, "to": to,
+            let params = json!({ "query": query, "session_id": agent.as_deref().map(session_of), "from": from, "to": to,
                 "limit": limit });
             ("diary.search", params, json)
         }
@@ -1762,7 +1769,7 @@ async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
             limit,
             json,
         } => {
-            let params = json!({ "agent_id": agent, "date_from": date, "date_to": date,
+            let params = json!({ "session_id": session_of(&agent), "date_from": date, "date_to": date,
                 "before_seq": before_seq, "limit": limit });
             ("diary.read", params, json)
         }
@@ -1792,12 +1799,21 @@ async fn diary(home: &Path, action: Diary) -> Result<(), (u8, String)> {
         println!(
             "{}  {}  {}: {}",
             text("date"),
-            text("agent_id"),
+            text("session_id"),
             text("sender"),
             text("excerpt").replace(char::is_control, " ")
         );
     }
     Ok(())
+}
+
+/// The Session of the Bot whose ID this is. Anything else is a Session's own.
+pub(crate) fn session_of(named: &str) -> String {
+    let bot = named.parse::<sei_types::id::AgentId>();
+    bot.map_or_else(
+        |_| named.into(),
+        |id| sei_types::id::SessionId::from(id).to_string(),
+    )
 }
 
 fn here() -> std::io::Result<String> {
@@ -1887,9 +1903,6 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
             }
             if sent["redacted"] == true {
                 eprintln!("a secret was removed from this input; the harness gets it without");
-            }
-            if let Some(why) = sent["next_turn"].as_str() {
-                eprintln!("not added to a running turn: {why}");
             }
             if sent["status"] == "paused" {
                 eprintln!(
@@ -2213,6 +2226,7 @@ async fn session(home: &Path, action: Session) -> Result<(), (u8, String)> {
                 json!({ "queue_item_id": item, "turn": turn }),
                 None,
             ),
+            Queue::Send { item } => ("agent.queue_send", json!({ "queue_item_id": item }), None),
             Queue::Resume {
                 target,
                 reviewed,
@@ -2258,7 +2272,10 @@ fn operation_line(done: &serde_json::Value) -> String {
             let from = op["source"]["harness"].as_str().unwrap_or_default();
             format!("imported from {from}")
         }
-        Some("fork") => format!("forked at {} into {}", op["at_seq"], op["to"]["agent_id"]),
+        Some("fork") => {
+            let into = session_of(op["to"]["agent_id"].as_str().unwrap_or_default());
+            format!("forked at {} into {into}", op["at_seq"])
+        }
         Some("rewind") if op["undoes"].is_string() => format!("rewind undone, to {}", op["at_seq"]),
         Some("rewind") => format!("rewound to {}", op["at_seq"]),
         _ => "code restored".into(),
@@ -2306,7 +2323,7 @@ async fn rewind(
         }
         eprintln!(
             "{} messages and {} tool calls leave; what the tools did outside stays done. \
-             The next input starts a new vendor thread from what is kept.",
+             The next input starts a new native session from what is kept.",
             left.len(),
             cut["tool_calls"]
         );
@@ -2405,25 +2422,33 @@ fn remedy(cause: &str, vendor: &str) -> String {
     match cause {
         "context_full" => format!(
             "The conversation no longer fits the model. `sei resume --rebuild` goes on in a new \
-             {vendor} thread that starts from the end of the stored history"
+             native session of {vendor} that starts from the end of the stored history"
         ),
         "output_cut" => "The answer hit the model's output limit, so it is incomplete; what \
-             arrived is kept. The thread is kept: ask it to go on"
+             arrived is kept. The native session is kept: ask it to go on"
             .into(),
-        "rate_limited" => "The thread is kept: try again later, or go on with another harness \
+        "rate_limited" => {
+            "The native session is kept: try again later, or go on with another harness \
              with `sei session switch`"
-            .into(),
-        "quota_used_up" => "The thread is kept: go on once there is quota again, or with another \
+                .into()
+        }
+        "quota_used_up" => {
+            "The native session is kept: go on once there is quota again, or with another \
              harness with `sei session switch`"
-            .into(),
-        "not_signed_in" => format!("The thread is kept: sign in to {vendor}, then resume"),
-        "timed_out" => "The thread is kept, and nothing was sent again. After two such turns in a \
+                .into()
+        }
+        "not_signed_in" => format!("The native session is kept: sign in to {vendor}, then resume"),
+        "timed_out" => {
+            "The native session is kept, and nothing was sent again. After two such turns in a \
              row only somebody at a terminal can go on with this Session"
-            .into(),
-        "too_long" => "The thread is kept: check what the turn did, then resume. `turn_limits` in \
+                .into()
+        }
+        "too_long" => {
+            "The native session is kept: check what the turn did, then resume. `turn_limits` in \
              config.toml sets how much one turn may take"
-            .into(),
-        "service_down" => "The thread is kept: check what the turn did, then resume".into(),
+                .into()
+        }
+        "service_down" => "The native session is kept: check what the turn did, then resume".into(),
         _ => String::new(),
     }
 }
@@ -2457,7 +2482,8 @@ fn queue_line(item: &serde_json::Value) -> String {
     if text("urgency") == "steer" {
         let state = match (text("status"), item["steer"].as_str()) {
             ("pending", _) => "waits for the running turn",
-            ("paused" | "recalled", _) => text("status"),
+            ("paused", _) => "a draft: its turn is over, and it was not sent",
+            ("recalled", _) => "recalled",
             (_, Some("read")) => "in the running turn's input",
             (_, Some("handed_over")) => "handed over, not confirmed as read",
             (_, Some("not_taken")) => "not taken, not sent again",
@@ -2511,6 +2537,10 @@ fn waited(item: &serde_json::Value) -> Result<(), (u8, String)> {
     }
     let next = if item["needs_review"] == true {
         "; check what it did, then `sei session queue resume` with --reviewed"
+    } else if item["urgency"] == "steer"
+        && (item["status"] == "paused" || item["steer"] == "not_taken")
+    {
+        "; `sei session queue send` sends it as a message of its own"
     } else if item["status"] == "paused" {
         "; `sei session queue resume` lets it go on"
     } else {
@@ -2871,7 +2901,7 @@ async fn stay(home: &Path) -> Result<(), LinkError> {
 }
 
 async fn stop(home: &Path) -> Result<(), LinkError> {
-    let Some(mut connection) = local::connect(home, false, None).await? else {
+    let Some(mut connection) = local::connect_to_end(home, false).await? else {
         println!("Sei daemon is not running.");
         return Ok(());
     };

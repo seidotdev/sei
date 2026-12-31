@@ -256,8 +256,8 @@ pub(super) fn over(
     turn: &DelegatedSession,
     limit: Option<i64>,
 ) -> Result<Option<bool>> {
-    // A Bot's Task moves to a new thread only through a reset or a new run.
-    match handoff::controlled(tx, &turn.session_id.to_string()) {
+    // A Bot's Task moves to a new native session only through a reset or a new run.
+    match handoff::controlled(tx, &turn.session_id.agent().to_string()) {
         Ok(()) => {}
         Err(StoreError::NotHeld) => return Ok(None),
         Err(e) => return Err(e),
@@ -266,8 +266,8 @@ pub(super) fn over(
         .query_row(
             "SELECT u.context_tokens FROM usage_attempts u JOIN physical_sessions p ON p.id=u.attempt_id
              JOIN physical_sessions now ON now.id=?1 AND p.agent_id=now.agent_id AND p.provider=now.provider
-             WHERE p.native_thread_id=?2 ORDER BY p.ordinal DESC LIMIT 1",
-            (turn.physical_session_id.to_string(), &turn.resume_thread_id),
+             WHERE p.native_session_id=?2 ORDER BY p.ordinal DESC LIMIT 1",
+            (turn.physical_session_id.to_string(), &turn.resume_native_session_id),
             |r| r.get(0),
         )
         .optional()?;

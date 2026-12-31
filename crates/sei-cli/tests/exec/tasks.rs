@@ -779,11 +779,16 @@ fn a_finished_task_is_archived_reads_the_same_and_only_a_new_run_opens_it_again(
     let before = read();
     assert!(before.contains("OLDTITLE"), "{before}");
     let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    // Its Bot keeps the note that it was sent out.
+    let its = format!(
+        "SELECT count(*) FROM timeline_events WHERE agent_id='agt_{}'",
+        &id[4..]
+    );
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
     let archives = "SELECT count(*) FROM session_seals";
     wait_for("the history to be archived", || count(archives) == 1);
-    assert_eq!(count("SELECT count(*) FROM timeline_events"), 0);
+    assert_eq!(count(&its), 0);
     assert_eq!(read(), before);
     wait_for("the index to follow", || {
         let out = sei(dir, "hang", &["diary", "search", "OLDTITLE"]);
@@ -811,7 +816,7 @@ fn a_finished_task_is_archived_reads_the_same_and_only_a_new_run_opens_it_again(
     let asked = sent(&dir.join("space/bots/aside/turns.log")).join("\n");
     assert!(asked.contains("User: Tidy OLDTITLE"), "{asked}");
     assert!(asked.contains("say that it is not recorded"), "{asked}");
-    assert_eq!(count("SELECT count(*) FROM timeline_events"), 0);
+    assert_eq!(count(&its), 0);
     assert_eq!(
         count("SELECT count(*) FROM agents WHERE status='archived'"),
         1

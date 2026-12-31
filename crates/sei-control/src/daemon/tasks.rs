@@ -169,7 +169,7 @@ pub(super) async fn go_on_from(
     let target = params["target"].as_str().unwrap_or_default();
     let from = match target.parse::<WorkItemId>() {
         Ok(task) => task.to_string(),
-        Err(_) => (resolve(&shared.store, target).await?.session_id).to_string(),
+        Err(_) => (resolve(&shared.store, target).await?.session_id.agent()).to_string(),
     };
     let goal = item(params, "goal_id")?.map(|id| id.to_string());
     let apart = (params["new_session"] == true).then(|| "another one was asked for".to_owned());
@@ -1031,7 +1031,7 @@ pub(super) async fn next_step(
     let asked = json!({ "pass_env": place.requested });
     let approved = approved_env(shared, place.project, &asked).await;
     approved.map_err(|e| e.message)?;
-    let opened = shared.store.open_step(session.session_id).await;
+    let opened = shared.store.open_step(session.session_id.agent()).await;
     opened.map_err(|e| e.message)
 }
 
@@ -1042,7 +1042,10 @@ pub(super) async fn drop_step(
     cancelled: bool,
     why: &str,
 ) -> Option<RunState> {
-    let dropped = (shared.store.drop_step(session.session_id, cancelled, why)).await;
+    let dropped = (shared
+        .store
+        .drop_step(session.session_id.agent(), cancelled, why))
+    .await;
     // One that is still open is taken up by the next daemon.
     dropped.unwrap_or_else(|e| {
         crate::log!("sei: a run was not closed: {}", e.message);
@@ -1206,7 +1209,11 @@ async fn due(
         shared.turns.lock().unwrap().spawn(async move {
             let session = step.session_id;
             if let Err(e) = go_on(&own, step).await {
-                match own.store.drop_step(session, false, &e.message).await {
+                match own
+                    .store
+                    .drop_step(session.agent(), false, &e.message)
+                    .await
+                {
                     Ok(_) => crate::log!("sei: the run of {session} did not go on: {}", e.message),
                     Err(e) => crate::log!("sei: a run was not closed: {}", e.message),
                 }
@@ -1410,8 +1417,12 @@ async fn go_on(shared: &Arc<Shared>, step: DueStep) -> Result<(), SeiError> {
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     };
-    let (session, prompt) = shared.store.open_step(step.session_id).await?;
-    let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+    let (session, prompt) = shared.store.open_step(step.session_id.agent()).await?;
+    let turn = crate::live::Turn::new(
+        session.session_id.agent(),
+        session.physical_session_id,
+        false,
+    );
     let launch = Launch {
         session,
         prompt,

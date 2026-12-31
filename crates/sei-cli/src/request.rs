@@ -38,7 +38,7 @@ pub struct Request {
     /// Resume a Session by its full ID or its exact name.
     #[arg(short = 'r', long = "resume", num_args = 0..=1, default_missing_value = "", value_name = "ID|NAME")]
     pub resume: Option<String>,
-    /// With --resume: go on in a new vendor thread, because the old one is gone. It starts
+    /// With --resume: go on in a new native session, because the old one is gone. It starts
     /// from the end of the stored history.
     #[arg(long, requires = "resume")]
     pub rebuild: bool,

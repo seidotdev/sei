@@ -511,7 +511,7 @@ impl Session {
         if spec.model_proxy().is_some() {
             settings["modelProvider"] = json!(PROVIDER);
         }
-        let Some(id) = &spec.resume_thread_id else {
+        let Some(id) = &spec.resume_native_session_id else {
             let account = connection.subscribe_global();
             let started = connection.thread_start(params(settings)?).await;
             let started = started.map_err(unavailable)?;
@@ -549,7 +549,7 @@ impl Session {
                         .any(|gone| message.to_lowercase().contains(gone)) =>
                 {
                     (
-                        NotSent::ThreadGone,
+                        NotSent::NativeSessionGone,
                         io::Error::other("Codex no longer has it"),
                     )
                 }
@@ -617,7 +617,7 @@ impl Session {
         }
     }
 
-    pub fn thread_id(&self) -> &str {
+    pub fn native_session_id(&self) -> &str {
         self.thread.thread_id()
     }
 

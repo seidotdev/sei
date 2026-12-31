@@ -79,7 +79,7 @@ struct Activity {
     #[serde(default)]
     attached: Vec<harness::Attached>,
     #[serde(default)]
-    resume_thread_id: Option<String>,
+    resume_native_session_id: Option<String>,
     /// Extra variables the Owner allowed this harness to see, by name.
     #[serde(default)]
     pass_env: Vec<String>,
@@ -596,7 +596,7 @@ async fn work(
         aside: activity.aside,
         prompt: activity.prompt,
         attached: activity.attached,
-        resume_thread_id: activity.resume_thread_id,
+        resume_native_session_id: activity.resume_native_session_id,
         // Nobody answers approvals over this link yet: anything not granted fails closed.
         policy: Policy::default(),
         limits: activity.limits,
@@ -627,8 +627,8 @@ async fn work(
                     .call("worker.opened", json!(opened))
                     .await
                     .map(|given| handover(given, answer)),
-                Out::HandedOver { state, thread, answer } => link
-                    .call("worker.handed_over", json!({ "state": state, "native_thread_id": thread }))
+                Out::HandedOver { state, native_session, answer } => link
+                    .call("worker.handed_over", json!({ "state": state, "native_session_id": native_session }))
                     .await
                     .map(|given| handover(given, answer)),
                 // It can take long, and nothing else waits for it.
@@ -705,8 +705,9 @@ async fn work(
                             break sent;
                         }
                     };
-                    if sent.is_ok() {
-                        head.expected_end_seq += facts.len() as i64;
+                    if let Ok(kept) = &sent {
+                        let end = head.expected_end_seq + facts.len() as i64;
+                        head.expected_end_seq = kept["expected_end_seq"].as_i64().unwrap_or(end);
                         uploads.clear();
                     }
                     sent.map(drop)

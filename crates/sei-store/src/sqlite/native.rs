@@ -1,6 +1,6 @@
 //! Conversations that come from, or go to, a vendor CLI's own session file.
 use super::{
-    Result, StoreError, StorePool, branch, cold, diary, dispatch, group_commit, handoff,
+    Result, StoreError, StorePool, branch, cold, diary, dispatch, forest, group_commit, handoff,
     project::{NOW, new_id},
     session, upcast,
 };
@@ -55,14 +55,27 @@ fn import(tx: &Transaction<'_>, caller: &StoreCaller, new: SessionImport) -> Res
     // The vendor's file of a Session Sei runs still holds what was erased here.
     let here: Option<String> = tx
         .query_row(
-            "SELECT agent_id FROM physical_sessions WHERE native_thread_id=?1 OR native_session_id=?1 LIMIT 1",
+            "SELECT agent_id FROM physical_sessions WHERE native_session_id=?1 LIMIT 1",
             [&new.native_id],
             |r| r.get(0),
         )
         .optional()?;
     if let Some(here) = here {
-        return Err(StoreError::AlreadyHere(here));
+        return Err(StoreError::AlreadyHere(session::of(&here)?.to_string()));
     }
+    let bot: String = tx
+        .query_row(
+            "SELECT b.id FROM workspaces w JOIN projects p ON p.id=w.project_id AND p.deleted_at IS NULL
+             JOIN agents b ON b.kind='bot' AND b.deleted_at IS NULL AND b.status<>'archived'
+               AND CASE WHEN ?2 IS NULL THEN b.project_id=p.id AND b.bot_role='project_coordinator'
+                 ELSE b.id=?2 AND (b.project_id=p.id OR EXISTS(SELECT 1 FROM bot_projects m WHERE m.bot_id=b.id AND m.project_id=p.id)) END
+             WHERE w.id=?1 AND w.archived_at IS NULL AND w.deleted_at IS NULL",
+            (new.workspace_id.to_string(), new.bot.map(|b| b.to_string())),
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::Conflict)?;
+    let place = forest::new(tx, &bot, json!({}))?;
     let child: AgentId = new_id("agt_");
     let root: i64 = tx.query_row(
         &format!("INSERT INTO segments(segment_uuid,created_at) VALUES(lower(hex(randomblob(16))),{NOW}) RETURNING segment_id"),
@@ -70,16 +83,11 @@ fn import(tx: &Transaction<'_>, caller: &StoreCaller, new: SessionImport) -> Res
         |r| r.get(0),
     )?;
     tx.execute("INSERT INTO segment_paths VALUES(?1,?1,NULL)", [root])?;
-    let made = tx.execute(
+    tx.execute(
         &format!(
             "INSERT INTO agents(id,kind,workspace_id,project_id,head_segment_id,parent_agent_id,title,status,
-               model_config_json,created_at,updated_at)
-             SELECT ?1,'session',w.id,p.id,?2,b.id,?3,'idle',?4,{NOW},{NOW}
-             FROM workspaces w JOIN projects p ON p.id=w.project_id AND p.deleted_at IS NULL
-             JOIN agents b ON b.kind='bot' AND b.deleted_at IS NULL AND b.status<>'archived'
-               AND CASE WHEN ?6 IS NULL THEN b.project_id=p.id AND b.bot_role='project_coordinator'
-                 ELSE b.id=?6 AND (b.project_id=p.id OR EXISTS(SELECT 1 FROM bot_projects m WHERE m.bot_id=b.id AND m.project_id=p.id)) END
-             WHERE w.id=?5 AND w.archived_at IS NULL AND w.deleted_at IS NULL"
+               model_config_json,origin_event_id,origin_seq,origin_ordinal,created_at,updated_at)
+             SELECT ?1,'session',w.id,w.project_id,?2,?6,?3,'idle',?4,?7,?8,?9,{NOW},{NOW} FROM workspaces w WHERE w.id=?5"
         ),
         (
             child.to_string(),
@@ -87,12 +95,12 @@ fn import(tx: &Transaction<'_>, caller: &StoreCaller, new: SessionImport) -> Res
             new.title.trim(),
             serde_json::to_string(&new.choice)?,
             new.workspace_id.to_string(),
-            new.bot.map(|b| b.to_string()),
+            &place.parent,
+            &place.event,
+            place.seq,
+            place.ordinal,
         ),
     )?;
-    if made != 1 {
-        return Err(StoreError::Conflict);
-    }
     let operation: EventId = new_id("evt_");
     let events = new.events.len() as u64;
     // The person who asked is its author, and thereby the one who controls the Session.
@@ -118,7 +126,7 @@ fn import(tx: &Transaction<'_>, caller: &StoreCaller, new: SessionImport) -> Res
     }
     session::append(tx, session::head(tx, child)?, batch)?;
     let imported = Imported {
-        session_id: child,
+        session_id: child.into(),
         workspace_id: new.workspace_id,
         operation_id: operation,
         events,
@@ -143,11 +151,12 @@ fn count(conversation: &mut Conversation, what: &str, n: u64) {
 
 fn conversation(tx: &Transaction<'_>, agent: AgentId) -> Result<Conversation> {
     let id = agent.to_string();
-    let reset = handoff::reset(tx, &id)?;
-    const OWN: &str =
-        "FROM agent_events e WHERE e.agent_id=:source AND e.segment_id=:segment AND e.stream_seq<=:end AND e.seq>:reset
+    let own = format!(
+        "FROM agent_events e WHERE e.agent_id=:source AND e.segment_id=:segment AND e.stream_seq<=:end AND {}
         AND e.subagent_key IS NULL AND (e.kind LIKE 'message.%'
-          OR e.kind IN ('tool.call','tool.result','compaction','context','provider.unhandled'))";
+          OR e.kind IN ('tool.call','tool.result','compaction','context','provider.unhandled'))",
+        handoff::after_reset("e")
+    );
     let shown = format!(
         "NOT ({}) AND {} AND {}",
         dispatch::UNCONFIRMED_INPUT,
@@ -155,11 +164,11 @@ fn conversation(tx: &Transaction<'_>, agent: AgentId) -> Result<Conversation> {
         diary::NOT_RECALLED
     );
     let positions = dispatch::retry_positions("SELECT :segment");
-    let mut own = tx.prepare(&format!(
-        "{positions} SELECT * {OWN} AND {shown} ORDER BY e.stream_seq"
+    let mut shown_ones = tx.prepare(&format!(
+        "{positions} SELECT * {own} AND {shown} ORDER BY e.stream_seq"
     ))?;
     let mut hidden = tx.prepare(&format!(
-        "{positions} SELECT count(*) {OWN} AND NOT ({shown})"
+        "{positions} SELECT count(*) {own} AND NOT ({shown})"
     ))?;
     let path = tx
         .prepare(
@@ -171,10 +180,10 @@ fn conversation(tx: &Transaction<'_>, agent: AgentId) -> Result<Conversation> {
     let mut all = Conversation::default();
     let mut bytes = 0;
     for (segment, end) in path {
-        let of = named_params! { ":segment": segment, ":end": end, ":reset": reset, ":source": id };
+        let of = named_params! { ":segment": segment, ":end": end, ":source": id };
         let left: i64 = hidden.query_row(of, |r| r.get(0))?;
         count(&mut all, "unsettled_input", left as u64);
-        let mut rows = own.query(of)?;
+        let mut rows = shown_ones.query(of)?;
         while let Some(row) = rows.next()? {
             bytes += row.get_ref("payload_json")?.as_str().map_or(0, str::len);
             if bytes > MAX_BYTES {

@@ -387,7 +387,7 @@ fn a_private_question_is_answered_with_no_tools_and_kept_nowhere() {
     assert!(code != 0 && why.contains("emergency stop"), "{why}");
 
     // Nor can an agent have two Sessions talk to each other.
-    let link = ["session", "link", "agt_one", "agt_other"];
+    let link = ["session", "link", "ses_one", "ses_other"];
     let out = command(home, "hang", &link).env("CLAUDECODE", "1").output();
     assert!(text(&out.unwrap().stderr).contains("run the command yourself"));
 

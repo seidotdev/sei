@@ -378,7 +378,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 58] = [
+const LATER: [&str; 59] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -437,6 +437,7 @@ const LATER: [&str; 58] = [
     include_str!(concat!(env!("OUT_DIR"), "/0057_reviews_on_demand.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0058_talk.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0059_indexes.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0060_agent_sessions.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -501,6 +502,122 @@ pub(super) fn check_sidecars(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Task that went to another Bot took its Session along. Who made that is known only from the
+    /// receipt of its first run.
+    #[test]
+    fn sessions_go_back_to_whoever_made_them_and_are_nobodys_without_proof() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        for step in &LATER[..steps(59)] {
+            db.execute_batch(step).unwrap();
+        }
+        let agt = |n: char| format!("agt_01ARZ3NDEKTSV4RRFFQ69G5F0{n}");
+        let (one, two) = (agt('1'), agt('2'));
+        db.execute_batch(
+            "INSERT INTO segments(segment_uuid,created_at) VALUES('1','now'),('2','now'),('3','now'),('4','now'),('5','now');
+             INSERT INTO hosts(id,name,kind,created_at) VALUES('hst_1','h','local','now');",
+        )
+        .unwrap();
+        for (id, project) in [(&one, "prj_1"), (&two, "prj_2")] {
+            db.execute_batch(&format!(
+                "INSERT INTO projects(id,canonical_key,kind,title,created_at,updated_at) VALUES('{project}','{project}','folder','{project}','now','now');
+                 INSERT INTO agents(id,kind,project_id,bot_role,head_segment_id,title,model_config_json,created_at,updated_at)
+                   VALUES('{id}','bot','{project}','project_coordinator',{},'b','{{}}','now','now');",
+                &project[4..]
+            ))
+            .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO project_hosts(id,project_id,host_id,root_path,updated_at) VALUES('phs_1','prj_1','hst_1','/x','now');
+             INSERT INTO checkouts(id,project_host_id,kind,root_path,created_at) VALUES('chk_1','phs_1','directory','/x','now');
+             INSERT INTO workspaces(id,project_id,host_id,checkout_id,title,created_at,updated_at)
+               VALUES('wks_1','prj_1','hst_1','chk_1','w','now','now');",
+        )
+        .unwrap();
+        // All of them are with the second Bot now.
+        for n in ['3', '4', '5'] {
+            db.execute_batch(&format!(
+                "INSERT INTO agents(id,kind,parent_agent_id,workspace_id,head_segment_id,title,model_config_json,created_at,updated_at)
+                 VALUES('{0}','session','{two}','wks_1',{n},'s','{{}}','now','now');
+                 INSERT INTO agent_queue_items(id,agent_id,position,content,created_at,updated_at) VALUES('que_{n}','{0}',1,'x','now','now');",
+                agt(n)
+            ))
+            .unwrap();
+        }
+        for (n, run) in [('3', "run_3"), ('4', "run_4")] {
+            db.execute_batch(&format!(
+                "INSERT INTO work_items(id,kind,origin_role,owner_agent_id,bound_agent_id,title,created_at,updated_at)
+                   VALUES('wrk_{n}','task','owner','{two}','{0}','t','now','now');
+                 INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,admitted_at)
+                   VALUES('{run}','wrk_{n}',1,'{{}}','k','{0}','owner','d','2026-01-01');",
+                agt(n)
+            ))
+            .unwrap();
+        }
+        let receipt = serde_json::json!({ "run_id": "run_3",
+            "session": { "session_id": agt('3'), "coordinator_id": one } });
+        db.execute(
+            "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
+             VALUES('run_lifetime','run_3','run_3','run','d','completed',?,NULL)",
+            [receipt.to_string()],
+        )
+        .unwrap();
+        let of = |db: &Connection| -> Vec<(Option<String>, bool, bool)> {
+            db.prepare("SELECT parent_agent_id,legacy_isolated,origin_event_id IS NULL FROM agents ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        db.execute_batch(&format!(
+            "INSERT INTO physical_sessions(id,agent_id,ordinal,provider,native_session_id,native_thread_id,created_at,updated_at)
+             VALUES('psn_1','{0}',1,'claude','s',NULL,'now','now'),('psn_2','{0}',2,'codex',NULL,'t','now','now'),('psn_3','{0}',3,'pi',NULL,NULL,'now','now');",
+            agt('3')
+        ))
+        .unwrap();
+        // An upgrade that does not get to its end changes nothing.
+        db.execute_batch("PRAGMA user_version=59").unwrap();
+        db.commit_hook(Some(|| true)).unwrap();
+        install_schema(&mut db, 59).unwrap_err();
+        db.commit_hook(None::<fn() -> bool>).unwrap();
+        db.prepare("SELECT legacy_isolated FROM agents")
+            .unwrap_err();
+
+        install_schema(&mut db, 59).unwrap();
+        let native: String = db
+            .query_row("SELECT group_concat(coalesce(native_session_id,'-'),' ' ORDER BY ordinal) FROM physical_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(native, "s t -", "both names of it are one");
+        assert_eq!(
+            of(&db),
+            [
+                (None, false, true),
+                (None, false, true),
+                (Some(one), false, true),
+                (Some(two.clone()), true, true),
+                (Some(two), false, true),
+            ]
+        );
+        let now: (String, String) = db
+            .query_row(
+                "SELECT a.session_id,response_json->>'$.session.session_id' FROM agents a,rpc_idempotency_receipts WHERE a.id=?",
+                [agt('3')],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let session = agt('3').replace("agt_", "ses_");
+        assert_eq!(now, (session.clone(), session));
+        let waits: Vec<String> = db
+            .prepare("SELECT status FROM agent_queue_items ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(waits, ["pending", "paused", "pending"]);
+    }
 
     #[test]
     fn an_answer_that_was_kept_as_plain_text_becomes_json() {
@@ -912,8 +1029,21 @@ mod tests {
             let mut query = db
                 .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
                 .unwrap();
-            let columns = query.column_count();
-            let of = |r: &rusqlite::Row<'_>| (0..columns).map(|n| r.get(n)).collect();
+            // One that a turn ran in had two names, and has one now.
+            let names: Vec<String> = query.column_names().map(String::from).collect();
+            let (native, others): (Vec<usize>, Vec<usize>) =
+                (0..names.len()).partition(|n| names[*n].starts_with("native_"));
+            let of = |r: &rusqlite::Row<'_>| {
+                let mut row: Vec<_> = others
+                    .iter()
+                    .map(|n| r.get(*n))
+                    .collect::<rusqlite::Result<_>>()?;
+                let ids = native.iter().map(|n| r.get(*n));
+                let ids = ids.collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?;
+                let id = (ids.into_iter()).find(|id| *id != rusqlite::types::Value::Null);
+                row.insert(0, id.unwrap_or(rusqlite::types::Value::Null));
+                Ok(row)
+            };
             let found: rusqlite::Result<Vec<_>> = query.query_map([], of).unwrap().collect();
             let found = found.unwrap();
             assert!(!found.is_empty(), "{table}");

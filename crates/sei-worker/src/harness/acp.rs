@@ -210,7 +210,7 @@ async fn ask<T>(
         .map_err(|_| unavailable("the engine did not answer in time"))?
         .map_err(|e| match ErrorCode::from(i32::from(e.code)) {
             ErrorCode::ResourceNotFound => (
-                NotSent::ThreadGone,
+                NotSent::NativeSessionGone,
                 io::Error::other("the engine no longer has it"),
             ),
             ErrorCode::AuthRequired => {
@@ -319,7 +319,7 @@ impl Session {
             .map(|text| SystemPrompt::new(vec![text.as_str().into()]));
         let cwd = &spec.cwd;
         let resumes = can.session_capabilities.resume.is_some();
-        let id = match &spec.resume_thread_id {
+        let id = match &spec.resume_native_session_id {
             None => {
                 let new = NewSessionRequest::new(cwd.clone()).system_prompt(prompt);
                 let new = ask(engine.send_request(new).block_task()).await?;
@@ -347,7 +347,7 @@ impl Session {
             }
             Some(_) => {
                 let cannot = io::Error::other("this engine cannot continue an earlier session");
-                return Err((NotSent::ThreadGone, cannot));
+                return Err((NotSent::NativeSessionGone, cannot));
             }
         };
         // Handled in order, so all it played back is here by now.
@@ -387,7 +387,7 @@ impl Session {
             over: HashSet::new(),
             cost: None,
             // What an earlier process spent on this session is not known here.
-            before: spec.resume_thread_id.is_none().then_some(0.0),
+            before: spec.resume_native_session_id.is_none().then_some(0.0),
             asked: 0,
             _open: open,
             child: Some(child),
@@ -395,7 +395,7 @@ impl Session {
         Ok((session, opened))
     }
 
-    pub fn thread_id(&self) -> &str {
+    pub fn native_session_id(&self) -> &str {
         &self.id.0
     }
 

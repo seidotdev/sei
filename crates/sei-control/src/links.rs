@@ -3,7 +3,7 @@ use crate::daemon::error;
 use sei_store::{LinkStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
-    id::{AgentId, PhysicalSessionId},
+    id::{AgentId, PhysicalSessionId, SessionId},
 };
 use sei_worker::stream::Redactor;
 use serde_json::{Value, json};
@@ -25,13 +25,16 @@ pub async fn message(
                      `sei session link`." }));
     }
     let to = asked["session"].as_str().and_then(|id| id.parse().ok());
-    let to: AgentId = to.ok_or_else(|| invalid("name the Session by its ID"))?;
+    let to: SessionId = to.ok_or_else(|| invalid("name the Session by its ID"))?;
+    let to = to.agent();
     let clean = clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
     let text = clean.all(asked["text"].as_str().unwrap_or_default()).text;
     let key = data_encoding::HEXLOWER.encode(&Sha256::digest(format!("{to}\n{text}")));
     let answers = store.message_session(turn, &key, to, &text).await?;
-    Ok(json!({ "sent_to": to, "answer": match answers {
+    Ok(
+        json!({ "sent_to": SessionId::from(to), "answer": match answers {
         true => "may come as a later message to you",
         false => "will not come to this Session; the user can read it in the other one",
-    } }))
+    } }),
+    )
 }

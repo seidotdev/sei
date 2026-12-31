@@ -416,7 +416,7 @@ fn due(tx: &Transaction<'_>, most: u32) -> Result<Vec<DueFlow>> {
             version: r.get(5)?,
             digest: r.get(9)?,
             asked: json!(asked),
-            session: r.get::<_, Option<String>>(8)?.map(parse).transpose()?,
+            session: (r.get::<_, Option<String>>(8)?.map(|id| session::of(&id))).transpose()?,
         });
     }
     Ok(all)

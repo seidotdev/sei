@@ -3,7 +3,7 @@ use sei_types::store::Handover;
 use sei_worker::harness::Out;
 use tokio::sync::{mpsc, oneshot};
 
-/// `first` answers the open thread, `then` what became of its messages; `None` refuses.
+/// `first` answers the open native_session, `then` what became of its messages; `None` refuses.
 pub fn host(
     mut outs: mpsc::Receiver<Out>,
     first: Option<Handover>,
@@ -22,11 +22,11 @@ pub fn host(
                 Out::Opened(opened, answer) => Out::Opened(opened, give(answer, &first)),
                 Out::HandedOver {
                     state,
-                    thread,
+                    native_session,
                     answer,
                 } => Out::HandedOver {
                     state,
-                    thread,
+                    native_session,
                     answer: give(answer, &then),
                 },
                 // Tells back what was asked.
@@ -35,7 +35,7 @@ pub fn host(
                     params,
                     answer,
                 } => {
-                    let _ = answer.send(match params["agent_id"].is_null() {
+                    let _ = answer.send(match params["session_id"].is_null() {
                         true => Ok(format!("RECALLED {params}")),
                         false => Err("SCOPE_FORBIDDEN: only its own".into()),
                     });

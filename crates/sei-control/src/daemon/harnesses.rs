@@ -748,21 +748,25 @@ impl<'a> Room<'a> {
         let view = self.shared;
         let of = |key: &str| before.and_then(|before| before[key].as_str().map(str::to_owned));
         let session = sei_types::store::DelegatedSession {
-            session_id: self.about,
+            session_id: self.about.into(),
             physical_session_id: fresh("psn_"),
             coordinator_id: self.about,
             workspace_id: None,
             fresh: true,
             status: "running".into(),
             prompt_event_id: None,
-            resume_thread_id: of("thread_id"),
+            resume_native_session_id: of("native_session_id"),
             last_turn_id: of("turn_id"),
             model: Some(self.prompter.model.into()),
             returning_to: None,
             previous: None,
             previous_choice: None,
         };
-        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, true);
+        let turn = crate::live::Turn::new(
+            session.session_id.agent(),
+            session.physical_session_id,
+            true,
+        );
         let (_stays, leaving) = tokio::sync::watch::channel(false);
         let zone = &view.derived.zone;
         let mut host = TurnHost::new(
@@ -810,7 +814,7 @@ impl<'a> Room<'a> {
         let bare = matches!(self.chain.hold, Hold::Bare);
         let activity = json!({ "cwd": self.at, "prompt": prompt, "model": session.model,
             "engine": if plugin { "acp" } else { self.name }, "launch": plugin.then_some(launch),
-            "resume_thread_id": session.resume_thread_id, "last_turn_id": session.last_turn_id,
+            "resume_native_session_id": session.resume_native_session_id, "last_turn_id": session.last_turn_id,
             "program": self.chain.program, "run_marker": session.physical_session_id,
             "pass_env": env, "delegates": bare, "aside": aside,
             "limits": { "answer_seconds": ANSWER, "turn_seconds": TURN, "rounds": 40 },
@@ -908,7 +912,9 @@ impl<'a> Room<'a> {
         self.prompter.play([first, Part::Say(done.into())]);
         let prompt = format!("Remember the word {word}. Then do what you are told.");
         let first = self.turn(&prompt, None, false, false, None).await?;
-        let thread = first.outcome["thread_id"].as_str().map(str::to_owned);
+        let native_session = first.outcome["native_session_id"]
+            .as_str()
+            .map(str::to_owned);
         let said = first.outcome["message"].as_str().unwrap_or_default();
         let made = self.says("made");
         let works = match (first.status(), self.prompter.trouble()) {
@@ -953,7 +959,9 @@ impl<'a> Room<'a> {
         let asked = self.prompter.asked();
         let knows = asked.iter().any(|asked| asked.contains(word));
         let resumes = match second.status() {
-            "completed" if second.outcome["thread_id"].as_str() != thread.as_deref() => {
+            "completed"
+                if second.outcome["native_session_id"].as_str() != native_session.as_deref() =>
+            {
                 Some("it began another conversation in place of the one it was to go on with")
             }
             "completed" if !knows => Some("it went on without what was said before"),

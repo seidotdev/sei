@@ -489,6 +489,7 @@ fn beside_over(tx: &Transaction<'_>, look: &Beside, end: &BesideEnd) -> Result<(
 
 fn wake_leads(tx: &Transaction<'_>) -> Result<Vec<DutyWake>> {
     wait::due(tx)?;
+    left_behind(tx)?;
     shown(tx, None)?;
     let due = format!(
         "d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL AND NOT {IN_VAIN} AND d.next_delivery_at<={NOW} AND NOT {HELD} AND NOT {}",
@@ -1028,6 +1029,7 @@ fn follow(tx: &Transaction<'_>, duty: &str, kind: &str, by: &str) -> Result<()> 
 /// any more then.
 pub(super) fn overdue(tx: &Transaction<'_>) -> Result<()> {
     wait::due(tx)?;
+    left_behind(tx)?;
     shown(tx, None)?;
     let late: Vec<(String, String, String)> = tx
         .prepare(&format!(
@@ -1075,6 +1077,37 @@ fn escalate(
     Ok(())
 }
 
+/// Its lead sent this out, and then its conversation went back to before that. The lead knows nothing of
+/// it any more, and is not told unless a person asks for that.
+const LEFT: &str = "(d.duty_kind IN ('batch_fanin','exception') AND d.wake_reason<>'somebody asked for it again' AND EXISTS(
+    SELECT 1 FROM runs r JOIN agents s ON s.id=r.agent_id AND s.parent_agent_id=d.lead_agent_id AND s.origin_event_id IS NOT NULL
+    JOIN agents b ON b.id=d.lead_agent_id JOIN segments h ON h.segment_id=b.head_segment_id
+    WHERE r.dispatch_batch_id=d.batch_id AND r.admitted_at<h.created_at
+      AND NOT EXISTS(SELECT 1 FROM agent_events e WHERE e.agent_id=b.id AND e.id=s.origin_event_id)))";
+const AGAIN: &str = "somebody asked for it again";
+
+/// What came of it is with its Task, and Sei says that it is done. A person decides about the rest.
+fn left_behind(tx: &Transaction<'_>) -> Result<()> {
+    let left: Vec<(String, String, String, bool)> = tx
+        .prepare_cached(&format!(
+            "SELECT d.id,d.work_item_id,d.lead_agent_id,d.duty_kind='exception' FROM coordination_duties d
+             WHERE d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL AND {LEFT}"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (duty, item, lead, wrong) in left {
+        match wrong {
+            true => escalate(
+                tx,
+                vec![(duty, item, lead)],
+                "Work failed that a Bot sent out before its conversation went back",
+            )?,
+            false => follow(tx, &duty, "summary", "left behind")?,
+        }
+    }
+    Ok(())
+}
+
 /// When the next one is overdue.
 pub(super) fn next(db: &Connection) -> Result<Option<String>> {
     Ok(db.query_row(
@@ -1108,7 +1141,7 @@ pub(super) fn answered(tx: &Transaction<'_>, duty: &str, again: bool) -> Result<
         (None, _) => Err(StoreError::Reconcile),
         (Some((true, _)), true) => wait::resume(tx, duty),
         (Some((false, true)), true) => Err(StoreError::CannotRun(BLIND)),
-        (_, true) => wake(tx, duty, "somebody asked for it again"),
+        (_, true) => wake(tx, duty, AGAIN),
         (_, false) => {
             tx.execute(
                 &format!(

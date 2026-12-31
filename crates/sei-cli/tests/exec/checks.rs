@@ -275,7 +275,7 @@ fn a_bot_looks_and_tidies_up_apart_from_its_conversation() {
     // Tidying up failed all week. The user has it try once more, and it notes what they said.
     let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
-    let sql = "UPDATE agents SET tidy_json='{\"failed\":5,\"why\":\"no answer\",\"off\":false}' WHERE id=?";
+    let sql = "UPDATE agents SET tidy_json='{\"failed\":5,\"why\":\"no answer\",\"off\":false}' WHERE id='agt_'||substr(?,5)";
     assert_eq!(db.execute(sql, [id]).unwrap(), 1);
     let card = || {
         let feed = parsed(&["feed", "list", "--json"]);

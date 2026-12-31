@@ -515,8 +515,8 @@ fn review(tx: &Transaction<'_>, caller: &StoreCaller, target: &PurgeTarget) -> R
     let mut copies = Vec::new();
     for reader in scope.readers() {
         let mut query = tx.prepare_cached(
-            "SELECT DISTINCT provider,coalesce(native_thread_id,native_session_id) FROM physical_sessions
-             WHERE agent_id=? AND coalesce(native_thread_id,native_session_id) IS NOT NULL ORDER BY 1,2",
+            "SELECT DISTINCT provider,native_session_id FROM physical_sessions
+             WHERE agent_id=? AND native_session_id IS NOT NULL ORDER BY 1,2",
         )?;
         let rows = query.query_map([reader.to_string()], |r| {
             Ok(VendorCopy {
@@ -659,7 +659,7 @@ pub(super) fn invalidate_bindings(tx: &Transaction<'_>, agents: &[AgentId]) -> R
             "UPDATE agents SET active_physical_session_id=NULL WHERE id=?",
             [agent.to_string()],
         )?;
-        // The thread that waits for answers is gone.
+        // The native session that waits for answers is gone.
         super::calls::withdraw(tx, &agent.to_string(), "what asked for it was taken back")?;
     }
     Ok(())
@@ -1059,12 +1059,13 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
         }
     }
     super::attachments::forget(tx, manifest.scope.blobs())?;
-    // Answers to commands are kept for a day, and some say what a Session is about.
+    // Answers to commands are kept for a day, and some say what a Session is about. An Agent and its
+    // Session differ only in what their IDs begin with.
     for reader in manifest.scope.readers() {
         tx.execute(
             &format!(
                 "UPDATE rpc_idempotency_receipts SET response_json=NULL
-                 WHERE kind='rpc' AND state='completed' AND instr(response_json,?)>0
+                 WHERE kind='rpc' AND state='completed' AND instr(response_json,substr(?,5))>0
                    AND json_type(response_json,'$.{}') IS NOT NULL",
                 super::commands::TOLD
             ),

@@ -1373,7 +1373,7 @@ fn handoff_version_is_specific_to_its_kind_and_stream() {
 fn switch_batch(finish: bool) -> Vec<StorageWrite> {
     use sei_types::{
         event::Handoff,
-        store::{BindingAction, HostOperation, NativeHandleKind, OperationKind, SessionSwitch},
+        store::{BindingAction, HostOperation, OperationKind, SessionSwitch},
     };
     let target = "psn_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let old = "psn_01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -1396,7 +1396,6 @@ fn switch_batch(finish: bool) -> Vec<StorageWrite> {
         StorageWrite::SwitchSession(Box::new(SessionSwitch {
             previous: Some(old.parse().unwrap()),
             handoff,
-            handle_kind: NativeHandleKind::Thread,
             action: if finish {
                 BindingAction::Finish {
                     intent: event(1).id,
@@ -1454,7 +1453,7 @@ fn handoff_switch_replays_without_leaking_proof_or_switching_twice() {
     );
     assert_eq!(
         db.query_row(
-            "SELECT native_thread_id FROM physical_sessions WHERE id=?",
+            "SELECT native_session_id FROM physical_sessions WHERE id=?",
             [target.to_string()],
             |r| r.get::<_, String>(0)
         )
@@ -1484,9 +1483,7 @@ fn handoff_switch_replays_without_leaking_proof_or_switching_twice() {
 
 #[test]
 fn malformed_handoff_proof_cannot_project_or_authorize_a_retry() {
-    use sei_types::store::{
-        BindingAction, HostOperation, NativeHandleKind, OperationKind, SessionSwitch,
-    };
+    use sei_types::store::{BindingAction, HostOperation, OperationKind, SessionSwitch};
     let (_dir, pool, db) = setup();
     let id = event(1).id;
     let handoff = serde_json::json!({"phase":"unknown","handoff_id":"h","target_native_id":null});
@@ -1510,7 +1507,6 @@ fn malformed_handoff_proof_cannot_project_or_authorize_a_retry() {
             action: BindingAction::Finish {
                 intent: event(2).id,
             },
-            handle_kind: NativeHandleKind::Session,
             handoff: serde_json::from_value(handoff).unwrap(),
         })),
     ];
@@ -1585,7 +1581,7 @@ fn only_a_live_proven_intent_can_activate_a_compatible_handle() {
         batch
     };
     assert!(submit(&pool, finish(90)).is_err());
-    db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,native_thread_id,created_at,updated_at)
+    db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,native_session_id,created_at,updated_at)
         VALUES('psn_expired',?,1,'two','expired','native','now','now')",[B]).unwrap();
     assert!(submit(&pool, finish(1)).is_err());
     assert_eq!(
@@ -1610,7 +1606,7 @@ fn a_failed_delivery_only_expires_prior_handles_when_consumption_is_unknown() {
             [host],
         )
         .unwrap();
-        db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,native_thread_id,model,account_ref,host_id,created_at,updated_at)
+        db.execute("INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,native_session_id,model,account_ref,host_id,created_at,updated_at)
             VALUES('psn_prior',?,1,'two','closed','native','m','account',?,'now','now')",(A,host)).unwrap();
         let mut begin = switch_batch(false);
         let StorageWrite::SwitchSession(change) = &mut begin[1] else {
@@ -2097,12 +2093,13 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
         let sql = "UPDATE agents SET fork_reset_seq=? WHERE id=?";
         assert_eq!(db.execute(sql, (seq, source)).unwrap(), 1);
     };
-    inherited(3);
+    // Its own first event comes after the one in which it was made.
+    inherited(4);
     let hidden = read(Some(cursor)).unwrap();
     assert!(hidden.entries.is_empty());
     inherited(0);
     db.execute(
-        "UPDATE work_items SET context_reset_seq=2 WHERE id=?",
+        "UPDATE work_items SET context_reset_seq=3 WHERE id=?",
         [first],
     )
     .unwrap();
@@ -2120,7 +2117,7 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
     std::fs::rename(&object, &hidden).unwrap();
     for bounds in [
         DiaryQuery {
-            after_seq: Some(7),
+            after_seq: Some(8),
             ..query.clone()
         },
         DiaryQuery {
@@ -3408,8 +3405,8 @@ fn cold_reads_validate_the_entire_registered_batch_before_projection() {
         ),
     ] {
         let (dir, pool, db) = setup_with_projects();
-        create_delegated_session(&db, source);
         submit(&pool, vec![append(head(A, 1, 0), &[412])]).unwrap();
+        create_delegated_session(&db, source);
         submit(&pool, vec![append(head(source, 3, 0), &[410, 411])]).unwrap();
         let path = register_pack(&db, &dir.path().join("space"), change, prune);
         let agent = source.parse().unwrap();

@@ -255,7 +255,7 @@ pub(super) async fn go_on(
             upload: attachments::done(shared, by, ("panel.json", IN_PANEL), &what).await?,
         }],
         idempotency_key: key.clone(),
-        session_id: session,
+        session_id: session.into(),
         content: redactor.all(&said).text,
         pass_env: Vec::new(),
         origin: match by {
@@ -346,7 +346,7 @@ async fn named(view: &View, params: &Value) -> Result<(ClientCall, bool), SeiErr
 pub(super) async fn list(view: &View, params: &Value) -> Result<Value, SeiError> {
     let target = params["target"].as_str().unwrap_or_default();
     let session = listener(&view.store, target).await?.session_id;
-    let open = view.store.open_calls(session).await?;
+    let open = view.store.open_calls(session.agent()).await?;
     Ok(json!({ "session_id": session, "calls": open }))
 }
 
@@ -395,7 +395,11 @@ pub(super) async fn answer(view: &View, params: &Value) -> Result<Value, SeiErro
         let form = jsonschema::validator_for(form).map_err(|e| invalid(e.to_string()))?;
         (form.validate(content)).map_err(|e| invalid(format!("the answer does not fit: {e}")))?;
     }
-    let others = view.store.open_calls(call.session).await?.into_iter();
+    let others = view
+        .store
+        .open_calls(call.session.agent())
+        .await?
+        .into_iter();
     let others = others.filter(|one| one.id != call.id);
     let size = others
         .filter_map(|one| one.answer)
@@ -406,7 +410,7 @@ pub(super) async fn answer(view: &View, params: &Value) -> Result<Value, SeiErro
     let done = (view.store).answer_call(call.id, device(view.caller), decides, given);
     let done = done.await?;
     view.queues.send_replace(());
-    queue::pump(view, call.session);
+    queue::pump(view, call.session.agent());
     Ok(json!(done))
 }
 
@@ -430,7 +434,7 @@ pub(super) async fn settle(view: &View, params: &Value) -> Result<Value, SeiErro
     let done = (params["done"].as_bool()).ok_or_else(|| invalid("done is required"))?;
     let settled = view.store.settle_call(call.id, done).await?;
     view.queues.send_replace(());
-    queue::pump(view, call.session);
+    queue::pump(view, call.session.agent());
     Ok(json!(settled))
 }
 

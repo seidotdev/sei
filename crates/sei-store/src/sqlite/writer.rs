@@ -135,7 +135,7 @@ impl Writer {
     ) -> Result<Self> {
         db.execute_batch("CREATE TEMP TABLE checked_prefix(segment_id INTEGER PRIMARY KEY,through_seq INTEGER NOT NULL);
             CREATE TEMP TABLE live_handoffs(intent_id TEXT PRIMARY KEY, path_version INTEGER NOT NULL,
-                previous TEXT, reset_seq INTEGER NOT NULL, thread INTEGER NOT NULL)")?;
+                previous TEXT, reset_seq INTEGER NOT NULL)")?;
         let writer_maintenance = maintenance.clone();
         let (sender, rx) = mpsc::channel::<Job>();
         let health = Arc::new(Health {

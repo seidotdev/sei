@@ -336,7 +336,7 @@ impl Elsewhere {
         let sent = self.copy.send(hooks).await;
         let (root, aside) =
             sent.map_err(|e| format!("the files did not get to {}: {e}", self.name))?;
-        told_aside(shared, Some(session.session_id), &self.name, aside).await;
+        told_aside(shared, Some(session.session_id.agent()), &self.name, aside).await;
         Ok(root)
     }
 
@@ -360,11 +360,11 @@ impl Elsewhere {
                      connects again.",
                     self.name
                 );
-                store.note(session.session_id, &note).await?;
+                store.note(session.session_id.agent(), &note).await?;
                 return Err(error(ErrorCode::HostUnreachable, &note));
             }
         };
-        store.note(session.session_id, &note).await
+        store.note(session.session_id.agent(), &note).await
     }
 }
 
@@ -445,9 +445,10 @@ pub(super) const MORE: &str =
 
 /// Have a Session at rest go on on another machine from now on, or on this one.
 pub(super) async fn move_session(view: &View, params: &Value) -> Result<Value, SeiError> {
-    let session: AgentId = (params["session_id"].as_str())
+    let session: SessionId = (params["session_id"].as_str())
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| invalid("a full Session ID is required"))?;
+    let session = session.agent();
     let to = named(view, params).await?;
     let host = to.host_id.expect("just named");
     let conflict = |why: &str| error(ErrorCode::Conflict, why);
@@ -542,7 +543,7 @@ pub(super) async fn move_session(view: &View, params: &Value) -> Result<Value, S
     view.hosts.moved.send_replace(());
     queue::pump(view, session);
     Ok(
-        json!({ "session_id": session, "worker": to.name, "workspace_id": workspace.workspace_id,
+        json!({ "session_id": SessionId::from(session), "worker": to.name, "workspace_id": workspace.workspace_id,
         "root_path": workspace.root_path,
         "copied": made.is_some() }),
     )

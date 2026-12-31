@@ -59,7 +59,7 @@ fn spec_with(dir: &Path, mode: &str) -> (TurnSpec, Kept) {
         program: fake(),
         cwd: dir.to_path_buf(),
         prompt: "create hello.txt".into(),
-        resume_thread_id: None,
+        resume_native_session_id: None,
         env: clean_env(host, &["FAKE_CODEX".into(), "SYNTH_SECRET".into()], "run-1"),
         policy: Policy::default(),
         limits: TurnLimits::default(),
@@ -199,7 +199,10 @@ async fn a_turn_edits_the_workspace_with_only_the_allowed_environment() {
         .unwrap();
     assert_eq!(outcome.end, TurnEnd::Completed);
     assert_eq!(
-        (outcome.thread_id.as_deref(), outcome.turn_id.as_deref()),
+        (
+            outcome.native_session_id.as_deref(),
+            outcome.turn_id.as_deref()
+        ),
         (Some("t1"), Some("u1"))
     );
     assert_eq!(
@@ -432,7 +435,7 @@ async fn an_unconfirmed_prompt_is_unknown_and_a_changed_thread_is_sent_nothing()
     std::fs::remove_file(log(dir.path()) + ".sent").unwrap();
     std::fs::write(log(dir.path()) + ".changed", "").unwrap();
     let (mut spec, _outs) = logged(dir.path(), "edit");
-    spec.resume_thread_id = Some("t1".into());
+    spec.resume_native_session_id = Some("t1".into());
     spec.last_turn_id = Some("u1".into());
     let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
     assert_eq!(outcome.not_sent, Some(NotSent::HistoryChanged));
@@ -462,7 +465,7 @@ async fn a_thread_that_somebody_else_approves_for_is_sent_nothing() {
             let _ = std::fs::remove_file(log(place) + ".sent");
             let (mut spec, _outs) = logged(place, "edit");
             spec.delegates = delegates;
-            spec.resume_thread_id = thread.map(Into::into);
+            spec.resume_native_session_id = thread.map(Into::into);
             let why = match run_turn(&mut None, spec, pending()).await {
                 Ok(outcome) => format!("{:?} {:?}", outcome.not_sent, outcome.end),
                 Err(e) => e.to_string(),
@@ -581,7 +584,7 @@ async fn a_full_thread_is_left_for_a_new_one_once_and_never_after_the_turn_did_s
         let (mut spec, outs) = logged(dir.path(), "edit");
         spec.prompt = prompt.into();
         spec.rollover = rollover;
-        spec.resume_thread_id = resumes.then(|| "t1".into());
+        spec.resume_native_session_id = resumes.then(|| "t1".into());
         let outcome = run_turn(&mut None, spec, pending()).await.unwrap();
         let sent = sent(dir.path());
         let threads: Vec<_> = (sent[1..].iter())
@@ -591,9 +594,13 @@ async fn a_full_thread_is_left_for_a_new_one_once_and_never_after_the_turn_did_s
         let prompts = sent.iter().filter(|l| l.starts_with("prompt:")).count();
         assert_eq!(prompts, reached.len().min(2), "{prompt}");
         let left = resumes && *reached.last().unwrap() == "start";
-        assert_eq!(outcome.left_thread.as_deref(), left.then_some("t1"));
+        assert_eq!(outcome.left_native_session.as_deref(), left.then_some("t1"));
         let thread = if reached == ["resume:t1"] { "t1" } else { "t2" };
-        assert_eq!(outcome.thread_id.as_deref(), Some(thread), "{prompt}");
+        assert_eq!(
+            outcome.native_session_id.as_deref(),
+            Some(thread),
+            "{prompt}"
+        );
         if matches!(prompt, "fake:full" | "fake:edit") {
             assert_eq!((outcome.end, outcome.cause), (TurnEnd::Completed, None));
         } else if prompt != cut {
@@ -752,7 +759,7 @@ async fn an_effort_that_the_model_does_not_take_is_sent_nothing() {
         let (mut spec, outs) = logged(dir.path(), "edit");
         spec.model = model.map(Into::into);
         spec.effort = Some(effort.into());
-        spec.resume_thread_id = thread.map(Into::into);
+        spec.resume_native_session_id = thread.map(Into::into);
         async move { (run_turn(&mut None, spec, pending()).await, outs) }
     };
     for thread in [None, Some("t1")] {

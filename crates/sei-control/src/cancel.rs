@@ -2,7 +2,7 @@
 use sei_store::{TaskStore, sqlite::StorePool};
 use sei_types::{
     error::SeiError,
-    id::{AgentId, WorkItemId},
+    id::{AgentId, SessionId, WorkItemId},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -35,7 +35,7 @@ pub async fn tree(
         if tokio::time::Instant::now() > until {
             let left = now.running.into_iter();
             return Ok(left
-                .map(|(task, session)| json!({ "work_item_id": task, "session_id": session }))
+                .map(|(task, session)| json!({ "work_item_id": task, "session_id": SessionId::from(session) }))
                 .collect());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

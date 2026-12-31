@@ -34,6 +34,12 @@ Sei diagnoses connection issues step by step:
 
 ---
 
+## After an Upgrade from 0.2
+
+- **Upgrade every machine, Worker and client library with it.** An older one is refused, and the message says which side to upgrade. Run `sei daemon upgrade` on the Space's machine.
+- **A Session has an ID of its own,** `ses_…`. The part after `ses_` is that of the `agt_…` it had, and commands take both. Scripts that read `session_id` get the new one.
+- **Some old Sessions can only be read.** A Session keeps which Bot or agent made it. For work that changed hands before the upgrade, nobody may be able to prove that. `sei logs` still shows such a Session, and `sei agents --json` gives it a `made` without a parent. It takes no message. `sei tasks run` goes on with its Task in a new Session, which is not told what you said in the old one.
+
 ## After an Upgrade from 0.1
 
 Version 0.2 connects devices in a new way, which 0.1 does not know. Your Sessions, Tasks and settings stay, and so do Spaces that you exported.

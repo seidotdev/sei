@@ -48,12 +48,15 @@ const TOKEN: &str = "SEI_LLM_TOKEN";
 /// The arguments of a program, and the variables only it gets.
 pub type Program = (Vec<String>, Vec<(std::ffi::OsString, std::ffi::OsString)>);
 
-/// How to start a harness's own screen on a copy of `thread`, so that what is said there never
-/// makes the thread differ from the history Sei has of it. Pi would run commands unasked.
-pub fn screen(harness: &str, thread: &str, cwd: &std::path::Path) -> Option<Program> {
+/// How to start a harness's own screen on a copy of `native_session`, so that what is said there never
+/// makes the native session differ from the history Sei has of it. Pi would run commands unasked.
+pub fn screen(harness: &str, native_session: &str, cwd: &std::path::Path) -> Option<Program> {
     match harness {
-        "claude" => Some(claude::screen(thread, cwd)),
-        "codex" => Some((["fork", "--", thread].map(String::from).into(), Vec::new())),
+        "claude" => Some(claude::screen(native_session, cwd)),
+        "codex" => Some((
+            ["fork", "--", native_session].map(String::from).into(),
+            Vec::new(),
+        )),
         _ => None,
     }
 }
@@ -79,13 +82,13 @@ pub enum Out {
         state: SteerState,
         reason: String,
     },
-    /// The thread is open. The host records it, and answers what of the Session the thread has
+    /// The native session is open. The host records it, and answers what of the Session the native session has
     /// not seen; without an answer nothing is sent.
     Opened(Opened, oneshot::Sender<Handover>),
-    /// What became of the messages added to `thread`. After `Unsent` the answer has them as text.
+    /// What became of the messages added to `native_session`. After `Unsent` the answer has them as text.
     HandedOver {
         state: HandoverState,
-        thread: String,
+        native_session: String,
         answer: oneshot::Sender<Handover>,
     },
     /// The model looks something up in its Session's diary. A refusal is an answer too.
@@ -128,7 +131,7 @@ pub enum TurnEnd {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub end: TurnEnd,
-    pub thread_id: Option<String>,
+    pub native_session_id: Option<String>,
     pub turn_id: Option<String>,
     /// The model that answered, when the harness named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,7 +157,7 @@ pub struct TurnOutcome {
     /// What still runs. While there is any, the work as a whole is not finished.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<Pending>,
-    /// The prompt was never sent, because the vendor thread could not be continued.
+    /// The prompt was never sent, because the native session could not be continued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_sent: Option<NotSent>,
     /// Why it failed, when the vendor said so in a way that tells what can help.
@@ -171,9 +174,9 @@ pub struct TurnOutcome {
     pub windows: Vec<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-    /// The turn went on in a new thread, because this one was full or over the limit set for it.
+    /// The turn went on in a new native session, because this one was full or over the limit set for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_thread: Option<String>,
+    pub left_native_session: Option<String>,
     /// What blocked it, when a person can approve every part of that and the turn's prompt can
     /// be followed by another one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -184,15 +187,15 @@ pub struct TurnOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotSent {
-    /// The vendor no longer has the thread.
-    ThreadGone,
-    /// The thread is there, but without the last turn known to be in it.
+    /// The vendor no longer has the native session.
+    NativeSessionGone,
+    /// The native session is there, but without the last turn known to be in it.
     HistoryChanged,
-    /// It could not be reached or refused for another reason; the thread may still be there.
+    /// It could not be reached or refused for another reason; the native session may still be there.
     Unavailable,
-    /// The harness did not start, so there was no thread to send it to.
+    /// The harness did not start, so there was no native session to send it to.
     NotStarted,
-    /// Nobody knows whether the thread took the earlier conversation it was given first, so
+    /// Nobody knows whether the native session took the earlier conversation it was given first, so
     /// nothing more goes to it.
     HandoverLost,
     /// A budget is used up.
@@ -229,7 +232,7 @@ impl TurnOutcome {
     pub fn failed(reason: String) -> Self {
         Self {
             end: TurnEnd::Failed { reason },
-            thread_id: None,
+            native_session_id: None,
             turn_id: None,
             model: None,
             message: String::new(),
@@ -245,7 +248,7 @@ impl TurnOutcome {
             reached: None,
             windows: Vec::new(),
             usage: None,
-            left_thread: None,
+            left_native_session: None,
             approvable: Vec::new(),
         }
     }
@@ -322,21 +325,21 @@ pub struct TurnSpec {
     pub delegates: bool,
     /// It works on a Task and reads the project's code through Sei. It is no Bot's then.
     pub reads: bool,
-    /// A question that leaves no trace: not even Sei's tools, and the vendor keeps no thread.
+    /// A question that leaves no trace: not even Sei's tools, and the vendor keeps no native session.
     pub aside: bool,
     pub prompt: String,
     pub attached: Vec<Attached>,
     /// Added to the vendor's and the user's own instructions, never in place of them.
     pub instructions: Option<String>,
-    /// Continue this vendor thread instead of starting one. When it cannot be resumed the
+    /// Continue this native session instead of starting one. When it cannot be resumed the
     /// prompt is never sent.
-    pub resume_thread_id: Option<String>,
-    /// The last turn known to be in that thread.
+    pub resume_native_session_id: Option<String>,
+    /// The last turn known to be in that native session.
     pub last_turn_id: Option<String>,
-    /// Set for a thread the Session had left: the account it belongs to. When it is gone,
-    /// changed or another account's, a new thread takes its place.
+    /// Set for a native session the Session had left: the account it belongs to. When it is gone,
+    /// changed or another account's, a new native session takes its place.
     pub returning_to: Option<String>,
-    /// Whether the turn may go on in a new thread when the one to resume is full; `Some(true)`
+    /// Whether the turn may go on in a new native session when the one to resume is full; `Some(true)`
     /// asks for that at once. `None` when only the user may decide it.
     pub rollover: Option<bool>,
     /// `None` leaves the model to the harness.
@@ -445,13 +448,13 @@ enum Frame {
 }
 
 impl Session {
-    fn thread_id(&self) -> &str {
+    fn native_session_id(&self) -> &str {
         match self {
-            Self::Codex(s) => s.thread_id(),
-            Self::Claude(s) => s.thread_id(),
-            Self::Pi(s) => s.thread_id(),
-            Self::Acp(s) => s.thread_id(),
-            Self::AgUi(s) => s.thread_id(),
+            Self::Codex(s) => s.native_session_id(),
+            Self::Claude(s) => s.native_session_id(),
+            Self::Pi(s) => s.native_session_id(),
+            Self::Acp(s) => s.native_session_id(),
+            Self::AgUi(s) => s.native_session_id(),
         }
     }
 
@@ -471,7 +474,7 @@ impl Session {
         }
     }
 
-    /// Add the earlier conversation to the thread without starting a turn. No retry.
+    /// Add the earlier conversation to the native session without starting a turn. No retry.
     async fn inject(&self, said: &[Said]) -> HandoverState {
         match self {
             Self::Codex(s) => tokio::time::timeout(INJECT, s.inject(said))
@@ -543,7 +546,7 @@ impl Session {
     }
 }
 
-/// One loaded vendor process with its thread. It serves turn after turn until stopped.
+/// One loaded vendor process with its native session. It serves turn after turn until stopped.
 pub struct Runtime {
     /// `None` for one that has no process here.
     guard: Option<Guard>,
@@ -554,13 +557,13 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Start the vendor and open its thread. Nothing of the process is left when this fails.
+    /// Start the vendor and open its native session. Nothing of the process is left when this fails.
     async fn start(spec: &TurnSpec) -> Result<Self, (NotSent, io::Error)> {
         let approvals = Arc::new(Approvals::new(spec.policy.clone(), spec.cwd.clone()));
         if spec.engine == Engine::AgUi {
-            let thread = spec.resume_thread_id.clone();
-            let thread = thread.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let (session, opened) = agui::Session::open(spec, thread)?;
+            let native_session = spec.resume_native_session_id.clone();
+            let native_session = native_session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let (session, opened) = agui::Session::open(spec, native_session)?;
             return Ok(Self {
                 guard: None,
                 session: Session::AgUi(session),
@@ -594,15 +597,15 @@ impl Runtime {
             sandbox.check().map_err(unavailable)?;
         }
         // Claude Code and Pi take the ID of a new session; Codex gives one.
-        let thread = spec.resume_thread_id.clone();
-        let thread = thread.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let native_session = spec.resume_native_session_id.clone();
+        let native_session = native_session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut setup = None;
         let (args, mut env) = match spec.engine {
             Engine::Codex => codex::arguments(spec),
-            Engine::Claude => claude::arguments(spec, &thread).map_err(unavailable)?,
+            Engine::Claude => claude::arguments(spec, &native_session).map_err(unavailable)?,
             Engine::Pi => {
                 let setup = setup.insert(pi::Setup::new(spec).map_err(unavailable)?);
-                setup.arguments(&thread, spec)
+                setup.arguments(&native_session, spec)
             }
             Engine::OpenCode | Engine::Acp => acp::arguments(spec).map_err(unavailable)?,
             Engine::AgUi => unreachable!("it has no process"),
@@ -621,12 +624,12 @@ impl Runtime {
             Engine::Codex => codex::Session::open(child, spec, approvals.clone())
                 .await
                 .map(|(s, opened)| (Session::Codex(s), "Codex", opened)),
-            Engine::Claude => claude::Session::open(child, spec, thread, approvals.clone())
+            Engine::Claude => claude::Session::open(child, spec, native_session, approvals.clone())
                 .await
                 .map(|(s, opened)| (Session::Claude(s), "Claude Code", opened)),
             Engine::Pi => {
                 let setup = setup.expect("made above");
-                pi::Session::open(child, spec, thread, setup, approvals.clone())
+                pi::Session::open(child, spec, native_session, setup, approvals.clone())
                     .await
                     .map(|(s, opened)| (Session::Pi(s), "Pi", opened))
             }
@@ -716,7 +719,7 @@ impl Runtime {
         let (out, steer) = (&spec.out, &spec.steer);
         let mut outcome = TurnOutcome {
             end: TurnEnd::Cancelled,
-            thread_id: Some(session.thread_id().to_owned()),
+            native_session_id: Some(session.native_session_id().to_owned()),
             ..TurnOutcome::failed(String::new())
         };
         tokio::pin!(cancel);
@@ -730,16 +733,17 @@ impl Runtime {
             return (outcome, true);
         }
         let mut opened = opened.clone();
-        opened.resumed = spec.resume_thread_id.as_deref() == Some(session.thread_id());
+        opened.resumed =
+            spec.resume_native_session_id.as_deref() == Some(session.native_session_id());
         outcome.model.clone_from(&opened.model);
         let mut handover = ask(out, |answer| Out::Opened(opened, answer)).await;
         let mut lost = NotSent::Unavailable;
         if let Some(given) = handover.as_ref().filter(|h| !h.items.is_empty()) {
             let state = session.inject(&given.items).await;
-            let thread = session.thread_id().to_owned();
+            let native_session = session.native_session_id().to_owned();
             handover = ask(out, |answer| Out::HandedOver {
                 state,
-                thread,
+                native_session,
                 answer,
             })
             .await
@@ -753,7 +757,7 @@ impl Runtime {
                         "it is not known whether the harness took the earlier conversation, so \
                          the prompt was not sent after it"
                     }
-                    _ => "the thread was not accepted, so the prompt was not sent",
+                    _ => "the native session was not accepted, so the prompt was not sent",
                 }
                 .into(),
             };
@@ -957,7 +961,7 @@ impl Runtime {
             outcome.retry_at = outcome.reached.and_then(|reached| reached.until);
         }
         if let TurnEnd::Blocked { .. } = &outcome.end {
-            // Its thread is as good as before.
+            // Its native session is as good as before.
             outcome.cause = Some(Cause::NeedsApproval);
             let wanted = approvals.wanted();
             let shown = |w: &Wanted| {
@@ -1049,7 +1053,7 @@ pub async fn run_turn(
     let mut left = None;
     // What an earlier turn left running would end with its process.
     let at_rest = runtime.as_ref().is_none_or(|r| r.pending().is_empty());
-    if spec.rollover == Some(true) && spec.resume_thread_id.is_some() && at_rest {
+    if spec.rollover == Some(true) && spec.resume_native_session_id.is_some() && at_rest {
         if let Some(loaded) = runtime.take() {
             loaded.stop().await;
         }
@@ -1059,9 +1063,9 @@ pub async fn run_turn(
         Some(loaded) => loaded,
         None => match open(&mut spec).await {
             Ok(loaded) => loaded,
-            Err((why, reason)) if spec.resume_thread_id.is_some() => {
+            Err((why, reason)) if spec.resume_native_session_id.is_some() => {
                 let mut outcome = TurnOutcome::failed(format!(
-                    "the vendor thread could not be resumed, so the prompt was not sent: {reason}"
+                    "the native session could not be resumed, so the prompt was not sent: {reason}"
                 ));
                 outcome.not_sent = Some(why);
                 return Ok(outcome);
@@ -1072,10 +1076,10 @@ pub async fn run_turn(
     loaded.opened.rollover = left.is_some();
     let (mut outcome, mut stays) = loaded.drive(&spec, cancel.as_mut()).await;
     // The model never worked on the prompt and nothing was done, so sending it once more, to a
-    // new thread, repeats nothing. Never twice.
+    // new native session, repeats nothing. Never twice.
     if outcome.cause == Some(Cause::ContextFull)
         && spec.rollover.is_some()
-        && spec.resume_thread_id.is_some()
+        && spec.resume_native_session_id.is_some()
         && !loaded.capture.acted
         && at_rest
     {
@@ -1087,14 +1091,14 @@ pub async fn run_turn(
                 let TurnEnd::Failed { reason } = &mut outcome.end else {
                     unreachable!("only a failed turn has a cause");
                 };
-                reason.push_str(&format!(". A new thread did not start: {e}"));
+                reason.push_str(&format!(". A new native session did not start: {e}"));
                 return Ok(outcome);
             }
         };
         loaded.opened.rollover = true;
         (outcome, stays) = loaded.drive(&spec, cancel).await;
     }
-    outcome.left_thread = left;
+    outcome.left_native_session = left;
     if stays {
         outcome.pending = loaded.pending();
         *runtime = Some(loaded);
@@ -1104,14 +1108,14 @@ pub async fn run_turn(
     Ok(outcome)
 }
 
-/// Go on in a new thread. Returns the one that is left.
+/// Go on in a new native session. Returns the one that is left.
 fn leave(spec: &mut TurnSpec) -> Option<String> {
     spec.last_turn_id = None;
     spec.returning_to = None;
-    spec.resume_thread_id.take()
+    spec.resume_native_session_id.take()
 }
 
-/// Open the thread `spec` names. One the Session had left may be replaced by a new one: what
+/// Open the native session `spec` names. One the Session had left may be replaced by a new one: what
 /// the new one lacks is handed over like what the old one missed.
 async fn open(spec: &mut TurnSpec) -> Result<Runtime, (NotSent, io::Error)> {
     let started = Runtime::start(spec).await;
@@ -1124,16 +1128,16 @@ async fn open(spec: &mut TurnSpec) -> Result<Runtime, (NotSent, io::Error)> {
         Ok(loaded) if elsewhere => return Ok(loaded),
         Ok(loaded) if loaded.opened.account_ref == spec.returning_to => return Ok(loaded),
         Ok(other) => drop(other.stop().await),
-        Err((NotSent::ThreadGone | NotSent::HistoryChanged, _)) => {}
+        Err((NotSent::NativeSessionGone | NotSent::HistoryChanged, _)) => {}
         Err(e) => return Err(e),
     }
-    spec.resume_thread_id = None;
+    spec.resume_native_session_id = None;
     spec.last_turn_id = None;
     Runtime::start(spec).await
 }
 
-/// The account a thread belongs to, as a digest. A harness that does not say who the user is
-/// has none, and its threads are never returned to.
+/// The account a native session belongs to, as a digest. A harness that does not say who the user is
+/// has none, and its native sessions are never returned to.
 fn account(identity: &serde_json::Value) -> Option<String> {
     sei_types::sanitize::canonical_content_sha256(identity).ok()
 }
@@ -1196,7 +1200,7 @@ fn no_effort(asked: &str, why: impl std::fmt::Display) -> (NotSent, io::Error) {
     )))
 }
 
-/// A failure that says nothing about whether the vendor still has the thread.
+/// A failure that says nothing about whether the vendor still has the native session.
 fn unavailable(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> (NotSent, io::Error) {
     (NotSent::Unavailable, io::Error::other(e))
 }

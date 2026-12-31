@@ -257,9 +257,12 @@ pub(super) async fn change(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 left = store.at_work_for(bot.id).await?;
             }
-            let stopped = |session: &&AgentId| !left.contains(session);
-            done["stopped"] = json!(at_work.iter().filter(stopped).collect::<Vec<_>>());
-            done["unconfirmed"] = json!(left);
+            let (left, stopped): (Vec<_>, Vec<_>) = (at_work.into_iter())
+                .map(|session| (left.contains(&session), SessionId::from(session)))
+                .partition(|(left, _)| *left);
+            let shown = |of: Vec<(bool, SessionId)>| json!(of.iter().map(|s| s.1).collect::<Vec<_>>());
+            done["stopped"] = shown(stopped);
+            done["unconfirmed"] = shown(left);
         }
         BotChange::Resume => {
             shared.update(|life| life.resting = true);
@@ -357,7 +360,7 @@ pub(super) async fn ready(
     params: &Value,
     within: Option<Within>,
 ) -> Result<Ready, SeiError> {
-    let bot = one(shared, &summary.session_id.to_string()).await?;
+    let bot = one(shared, &summary.session_id.agent().to_string()).await?;
     let choice = match choice.or(bot.choice.clone()) {
         Some(choice) => choice,
         None => {
@@ -398,7 +401,7 @@ pub(super) async fn ready(
     let cwd = shared
         .path
         .join("bots")
-        .join(summary.session_id.to_string());
+        .join(summary.session_id.agent().to_string());
     sei_os::fs::home(&cwd).map_err(internal)?;
     Ok(Ready {
         place: Place {
@@ -500,7 +503,11 @@ pub(super) fn serving(shared: &Shared) -> Result<(), SeiError> {
 pub(super) fn go(shared: &Arc<Shared>, launch: Option<Launch>) {
     if let Some(launch) = launch {
         let session = &launch.session;
-        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+        let turn = crate::live::Turn::new(
+            session.session_id.agent(),
+            session.physical_session_id,
+            false,
+        );
         start_turn(shared, launch, turn);
     }
 }

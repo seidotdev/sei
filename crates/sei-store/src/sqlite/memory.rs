@@ -682,7 +682,7 @@ pub(super) fn history(db: &Connection, bot: &str) -> Result<Vec<Note>> {
 fn tell(
     tx: &Transaction<'_>,
     turn: &str,
-    thread: Option<&str>,
+    native_session: Option<&str>,
     now: &Told,
     input: &str,
 ) -> Result<Option<News>> {
@@ -694,22 +694,22 @@ fn tell(
         }
         None => bots::speaking(tx, turn)?,
     };
-    if thread.is_some() && handoff::is_command(input) {
+    if native_session.is_some() && handoff::is_command(input) {
         return Ok(None);
     }
     tx.execute(
         "UPDATE physical_sessions SET told_json=json_set(?,'$.tools',?) WHERE id=?",
         (serde_json::to_string(now)?, handoff::TOOLS, turn),
     )?;
-    let Some(thread) = thread else {
+    let Some(native_session) = native_session else {
         return Ok(None);
     };
     let before: Option<String> = tx
         .query_row(
-            "SELECT told_json FROM physical_sessions p WHERE agent_id=? AND id<>? AND native_thread_id=? AND told_json IS NOT NULL
+            "SELECT told_json FROM physical_sessions p WHERE agent_id=? AND id<>? AND native_session_id=? AND told_json IS NOT NULL
                AND EXISTS(SELECT 1 FROM timeline_events v WHERE v.physical_session_id=p.id AND v.kind='native.confirmed')
              ORDER BY rowid DESC LIMIT 1",
-            (&agent, turn, thread),
+            (&agent, turn, native_session),
             |r| r.get(0),
         )
         .optional()?;
@@ -1464,13 +1464,21 @@ impl MemoryStore for StorePool {
     async fn tell(
         &self,
         turn: PhysicalSessionId,
-        thread: Option<String>,
+        native_session: Option<String>,
         told: Told,
         input: &str,
     ) -> StoreResult<Option<News>> {
         let input = input.to_owned();
-        self.queued(move |tx| tell(tx, &turn.to_string(), thread.as_deref(), &told, &input))
-            .await
+        self.queued(move |tx| {
+            tell(
+                tx,
+                &turn.to_string(),
+                native_session.as_deref(),
+                &told,
+                &input,
+            )
+        })
+        .await
     }
 
     async fn read_tasks(&self, turn: PhysicalSessionId, tasks: Vec<WorkItemId>) -> StoreResult<()> {

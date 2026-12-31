@@ -92,11 +92,11 @@ fn say(tx: &Transaction<'_>, agent: &str, kind: &str, payload: Value) -> Result<
     Ok(())
 }
 
-/// This many turns of a Bot in a row that ended its thread, for no reason that waiting or signing in
+/// This many turns of a Bot in a row that ended its native session, for no reason that waiting or signing in
 /// helps with, and a person is asked whether to start it over.
 const STUCK: i64 = 2;
 
-/// A turn of `agent` failed and took its thread with it, as the event `settled` says. The Bot cannot
+/// A turn of `agent` failed and took its native session with it, as the event `settled` says. The Bot cannot
 /// help itself then: whatever makes the model fail may be in what it is given each time.
 pub(super) fn stuck(tx: &Transaction<'_>, agent: &str, settled: &str) -> Result<()> {
     let observed = session::OBSERVED;
@@ -371,7 +371,7 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         cancelled,
         gate_id: said.gate_id,
         status: if said.approve { "approved" } else { "denied" }.into(),
-        session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
+        session_id: session::of(&agent)?,
         run: ran,
     };
     session::receipt(tx, key, &said.idempotency_key, METHOD, &digest, &done)?;
@@ -397,7 +397,7 @@ fn views(db: &Connection, only: Option<GateId>, open: bool) -> Result<Vec<GateVi
                     .get::<_, Option<String>>(4)
                     .ok()
                     .flatten()
-                    .and_then(|a| a.parse().ok()),
+                    .and_then(|a| session::named(&a)),
                 run_id: payload["run_id"].as_str().map(str::to_owned),
                 duty_id: payload["duty_id"].as_str().map(str::to_owned),
                 requests: serde_json::from_value(payload["requests"].take()).unwrap_or_default(),

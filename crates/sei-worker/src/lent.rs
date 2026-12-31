@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::sync::{Mutex, watch};
 
-/// The one tool a Bot reaches all of them through, because a vendor's thread keeps its list of
+/// The one tool a Bot reaches all of them through, because a native session keeps its list of
 /// tools for good.
 pub const TOOL: &str = "sei_editor_tool";
 /// Most text of one answer.

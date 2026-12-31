@@ -1,7 +1,10 @@
 //! What a run or turn took, put together from what is on record anyway: the queue, runs, vendor
 //! sessions, the usage ledger and the times of tool calls. Nothing is stored for it, so it is the
 //! same after a restart and counts nothing twice.
-use super::{Result, StoreError, StorePool, session::OBSERVED};
+use super::{
+    Result, StoreError, StorePool,
+    session::{self, OBSERVED},
+};
 use rusqlite::{Connection, OptionalExtension};
 use sei_types::{
     store::{StoreResult, TraceStore},
@@ -259,7 +262,7 @@ fn traces(db: &Connection, of: &str, limit: u32) -> Result<Vec<Trace>> {
             }
             all.push(Trace {
                 trace_id: trace_id(&of),
-                session_id: session.clone(),
+                session_id: session::of(&session)?,
                 work_item_id: task.clone(),
                 run_id: turn.run.clone(),
                 spans,
@@ -287,10 +290,11 @@ fn traces(db: &Connection, of: &str, limit: u32) -> Result<Vec<Trace>> {
         } else if run.is_none() && all.len() < limit as usize {
             all.push(Trace {
                 trace_id: trace_id(&call.span_id),
-                session_id: session.clone(),
+                session_id: session::of(&session)?,
                 work_item_id: task.clone(),
+                run_id: None,
                 spans: vec![call],
-                ..Trace::default()
+                archived: false,
             });
         }
     }
@@ -324,7 +328,8 @@ fn spent_after(db: &Connection, after: i64, limit: u32) -> Result<Vec<(i64, Trac
         let outcome: Option<String> = r.get(9)?;
         let trace = Trace {
             trace_id: trace_id(run.as_deref().unwrap_or(&id)),
-            session_id: r.get(2)?,
+            session_id: session::named(&r.get::<_, String>(2)?)
+                .ok_or(rusqlite::Error::InvalidQuery)?,
             work_item_id: r.get(3)?,
             spans: vec![Span {
                 span_id: span_id(&id),

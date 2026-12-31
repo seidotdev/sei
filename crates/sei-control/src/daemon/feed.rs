@@ -285,7 +285,7 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         deliveries::over(&view, id, seen).await?;
         return Ok(json!({ "operation_id": id, "seen": true }));
     }
-    let session = card.session_id.clone();
+    let session = card.session_id;
     let (method, params) = match choice {
         "resume" => (
             "agent.queue_resume",

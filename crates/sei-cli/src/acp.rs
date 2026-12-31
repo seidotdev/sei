@@ -376,7 +376,7 @@ impl Gateway {
                     done = &mut watching => break done?,
                     () = async { drop(cancelled.wait_for(|c| *c).await) }, if !told_to_stop => {
                         told_to_stop = true;
-                        let params = json!({ "session_id": id });
+                        let params = json!({ "session_id": crate::session_of(id) });
                         // Its end is seen all the same.
                         let _ = call(home, "session.stop", params, None).await;
                     }

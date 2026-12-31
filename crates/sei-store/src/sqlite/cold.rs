@@ -109,8 +109,8 @@ fn catalog(tx: &Transaction<'_>, agent: AgentId, selection: Selection) -> Result
     };
     let mut q=tx.prepare_cached("SELECT s.agent_id,s.segment_id,s.first_seq,s.last_seq,s.last_stream_seq,s.event_count,s.step_count,
         s.signal_count,s.blob_key,s.byte_len,s.sha256,s.max_schema_version,s.purged_at IS NOT NULL,s.schema_version,
-        EXISTS(SELECT 1 FROM agents owner JOIN agents parent ON parent.id=owner.parent_agent_id
-            WHERE owner.id=s.agent_id AND owner.kind='session' AND parent.kind='bot' AND owner.head_segment_id=s.segment_id)
+        EXISTS(SELECT 1 FROM agents owner
+            WHERE owner.id=s.agent_id AND owner.kind='session' AND owner.head_segment_id=s.segment_id)
         ,((?6 IS NULL OR s.last_seq>?6) AND (
             (s.last_stream_seq>=?3 AND s.last_stream_seq-s.event_count+1<=min(?4,coalesce(p.end_seq,?4)))
             OR (?5 IS NOT NULL AND ?5 BETWEEN s.first_seq AND s.last_seq)

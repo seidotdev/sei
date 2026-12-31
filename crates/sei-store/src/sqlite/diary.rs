@@ -512,17 +512,17 @@ fn task_scope(
     project: Option<ProjectId>,
     grant: DiaryReadGrant,
 ) -> Result<(i64, i64)> {
-    tx.query_row("SELECT s.path_version,max(t.context_reset_seq,b.context_reset_seq,s.fork_reset_seq)
+    tx.query_row(&format!("SELECT s.path_version,max(t.context_reset_seq,b.context_reset_seq,s.fork_reset_seq)
         FROM agents s JOIN workspaces w ON w.id=s.workspace_id JOIN projects p ON p.id=w.project_id
-        JOIN work_items t ON t.bound_agent_id=s.id JOIN agents b ON b.id=s.parent_agent_id
+        JOIN work_items t ON t.bound_agent_id=s.id JOIN agents b ON b.id=t.owner_agent_id
         WHERE s.id=?1 AND s.kind='session' AND s.deleted_at IS NULL
           AND (s.project_id IS NULL OR s.project_id=p.id) AND w.deleted_at IS NULL
           AND p.deleted_at IS NULL AND p.archived_at IS NULL AND (?2 IS NULL OR p.id=?2)
           AND t.id=?3 AND t.kind='task' AND t.project_id=p.id AND t.goal_id IS s.goal_id
-          AND (t.workspace_id IS NULL OR t.workspace_id=w.id) AND t.owner_agent_id=b.id
+          AND (t.workspace_id IS NULL OR t.workspace_id=w.id) AND s.legacy_isolated=0 AND b.id={}
           AND b.id=?4 AND b.kind='bot' AND b.deleted_at IS NULL AND b.status<>'archived'
           AND ((b.bot_role='project_coordinator' AND b.project_id=p.id) OR
-            (b.bot_role='specialist' AND EXISTS(SELECT 1 FROM bot_projects m WHERE m.bot_id=b.id AND m.project_id=p.id)))",
+            (b.bot_role='specialist' AND EXISTS(SELECT 1 FROM bot_projects m WHERE m.bot_id=b.id AND m.project_id=p.id)))", super::forest::root("s")),
         (grant.source_session_id.to_string(),project.map(|p|p.to_string()),grant.task_id.to_string(),reader.to_string()),
         |row| Ok((row.get(0)?,row.get(1)?))).optional()?.ok_or(StoreError::Forbidden)
 }

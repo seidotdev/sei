@@ -16,7 +16,7 @@ use sei_store::{
 use sei_types::{
     envelope::{Envelope, Flag, Reply},
     error::{ErrorCode, SeiError},
-    id::{AgentId, DeviceId, HostId, ProjectId, WorkspaceId},
+    id::{AgentId, DeviceId, HostId, ProjectId, SessionId, WorkspaceId},
     schema::{CheckoutKind, GrantTarget, Permission, RevocationReason},
     store::{Adopt, Choice, LOOSE, ProjectRegistration, SessionDelegation, StoreCaller},
 };
@@ -217,7 +217,7 @@ struct Shared {
     /// This one.
     host: HostId,
     providers: crate::provider::Providers,
-    /// How full a thread may get before the Session goes on in a new one.
+    /// How full a native session may get before the Session goes on in a new one.
     context_limit: Option<i64>,
     derived: crate::derived::Derived,
     /// Serializes read-modify-write of the approval file.
@@ -299,7 +299,7 @@ impl Shared {
 }
 
 /// The ID of no Session.
-const NOBODY: &str = "agt_00000000000000000000000000";
+const NOBODY: &str = "ses_00000000000000000000000000";
 
 /// Who sends a connection's requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,7 +377,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "diary.event_payload"
         | "diary.event_body"
         | "diary.search"
-        | "file.open" => (WorkspaceRead, About::Session("agent_id")),
+        | "file.open" => (WorkspaceRead, About::Session("session_id")),
         "agent.send"
         | "agent.queue_resume"
         | "agent.switch_provider"
@@ -411,7 +411,9 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         // What a page there lets one do is not known, and a terminal reaches it anyway.
         "surface.open" | "surface.input" | "surface.resize" | "surface.close"
         | "workspace.previews" => (TerminalWrite, About::Workspace),
-        "agent.queue_recall" | "agent.queue_move" | "agent.steer" => (WorkspaceWrite, About::Input),
+        "agent.queue_recall" | "agent.queue_move" | "agent.queue_send" | "agent.steer" => {
+            (WorkspaceWrite, About::Input)
+        }
         "checkpoint.create"
         | "checkpoint.rollback"
         | "project.apply"
@@ -618,7 +620,7 @@ fn harmless(method: &str) -> bool {
 fn of_a_copy(method: &str) -> Option<&'static str> {
     match method {
         "session.attach" | "agent.get" => Some("target"),
-        "diary.read" | "diary.event_payload" | "diary.event_body" => Some("agent_id"),
+        "diary.read" | "diary.event_payload" | "diary.event_body" => Some("session_id"),
         _ => None,
     }
 }
@@ -651,6 +653,7 @@ fn runs(method: &str, permission: Permission) -> bool {
             | "agent.steer"
             | "agent.queue_resume"
             | "agent.queue_move"
+            | "agent.queue_send"
             | "agent.switch_provider"
             | "agent.ask"
             | "surface.open"
@@ -752,7 +755,7 @@ async fn view(
         About::Space => GrantTarget::Space(shared.store.space_id().await?),
         About::Session(key) => {
             let target = params[key].as_str().unwrap_or_default().to_owned();
-            let id = match target.parse::<AgentId>() {
+            let id = match (target.parse::<AgentId>().map(SessionId::from)).or(target.parse()) {
                 Ok(id) => id,
                 Err(_) if target.is_empty() => {
                     return Err(error(
@@ -766,8 +769,12 @@ async fn view(
                     Err(_) => NOBODY.parse().expect("a Session ID"),
                 },
             };
-            params[key] = json!(id);
-            GrantTarget::Agent(id)
+            // The ID of an Agent does not do where that of a Session is asked for.
+            match key {
+                "session_id" if target.starts_with("agt_") => {}
+                _ => params[key] = json!(id),
+            }
+            GrantTarget::Agent(id.agent())
         }
         About::Input => {
             let item = (params["queue_item_id"].as_str()).and_then(|id| id.parse().ok());
@@ -776,7 +783,7 @@ async fn view(
             let found = shared.store.queue_item(item).await;
             // The same as for one it may not see.
             let found = found.map_err(|_| forbidden("this device has no access to that input"))?;
-            GrantTarget::Agent(found.session_id)
+            GrantTarget::Agent(found.session_id.agent())
         }
         About::Workspace => {
             let project = terminal::project(shared, params).await;
@@ -812,7 +819,7 @@ async fn view(
 }
 
 /// The copied history that has this Session, if the Space itself does not.
-async fn copy_with(shared: &Shared, session: AgentId) -> Result<Option<StorePool>, SeiError> {
+async fn copy_with(shared: &Shared, session: SessionId) -> Result<Option<StorePool>, SeiError> {
     for store in std::iter::once(&shared.store).chain(&shared.copied) {
         let sessions = store.list_sessions().await?;
         if sessions.iter().any(|s| s.session_id == session) {
@@ -964,7 +971,7 @@ pub async fn run(
     let hosts = Arc::<crate::remote::Hosts>::default();
     for (mut loaded, leases) in crate::worker::rejoin(&home, &hosts, window * 5).await {
         let of = loaded.runtime.session.session_id;
-        loaded.runtime.leases = proxy.resume(of, loaded.runtime.project, leases);
+        loaded.runtime.leases = proxy.resume(of.agent(), loaded.runtime.project, leases);
         match serde_json::from_value::<Kept>(loaded.runtime.context.clone()) {
             Ok(kept) => joined.push((loaded, kept)),
             Err(e) => {
@@ -1162,7 +1169,7 @@ pub async fn run(
     }
     let held = estop::at_work(&shared).await.map_err(DaemonError::Init)?;
     for (loaded, kept) in joined {
-        let held = held.contains(&loaded.runtime.session.session_id);
+        let held = held.contains(&loaded.runtime.session.session_id.agent());
         adopt(&shared, loaded, kept, held)
             .await
             .map_err(DaemonError::Init)?;
@@ -1331,7 +1338,7 @@ async fn adopt(
     use sei_store::QueueStore;
     let session = loaded.runtime.session.clone();
     let id = session.session_id;
-    let running = shared.store.progress(id).await?;
+    let running = shared.store.progress(id.agent()).await?;
     // The daemon before this one may have died right after its plugin was taken away.
     let gone = match &loaded.runtime.engine {
         Some(engine) => !plugins::stands(shared, engine).await?,
@@ -1344,11 +1351,11 @@ async fn adopt(
             unload(shared, loaded).await;
         } else {
             loaded.hold.keep(hold);
-            *shared.slots.acquire(id).await.loaded() = Some(loaded);
+            *shared.slots.acquire(id.agent()).await.loaded() = Some(loaded);
         }
         return Ok(());
     }
-    let turn = crate::live::Turn::new(id, kept.request, kept.foreground);
+    let turn = crate::live::Turn::new(id.agent(), kept.request, kept.foreground);
     (turn.engine.lock().unwrap()).clone_from(&loaded.runtime.engine);
     if gone {
         turn.stop();
@@ -1360,7 +1367,7 @@ async fn adopt(
     if let Ok(tools) = serde_json::from_value(loaded.runtime.tools.clone()) {
         *turn.tools.lock().unwrap() = tools;
     }
-    let mut lease = shared.slots.acquire(id).await;
+    let mut lease = shared.slots.acquire(id.agent()).await;
     *lease.loaded() = Some(loaded);
     let mut gate = kept.gate;
     if let Some(gate) = &mut gate {
@@ -1835,7 +1842,7 @@ async fn exec_turn(
     let background = params["background"] == true;
     let turn = match &launch {
         Some(launch) => crate::live::Turn::new(
-            launch.session.session_id,
+            launch.session.session_id.agent(),
             launch.session.physical_session_id,
             !background,
         ),
@@ -1844,7 +1851,7 @@ async fn exec_turn(
             let asked = &result["session"];
             let live = (asked["session_id"].as_str())
                 .and_then(|id| id.parse().ok())
-                .and_then(|id: AgentId| shared.live.lock().unwrap().get(&id).cloned())
+                .and_then(|id: SessionId| shared.live.lock().unwrap().get(&id.agent()).cloned())
                 .filter(|turn| !background && asked["physical_session_id"] == json!(turn.request));
             match live {
                 Some(turn) => turn,
@@ -1993,7 +2000,7 @@ fn start_turn(shared: &Arc<Shared>, launch: Launch, turn: Arc<crate::live::Turn>
         .live
         .lock()
         .unwrap()
-        .insert(launch.session.session_id, turn.clone());
+        .insert(launch.session.session_id.agent(), turn.clone());
     shared
         .turns
         .lock()
@@ -2016,7 +2023,7 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
     {
         let start = shared
             .checkpoints
-            .baseline(workspace, session.session_id)
+            .baseline(workspace, session.session_id.agent())
             .await;
         match (start, &mut gate) {
             // A step that went on later was checked against the same start before.
@@ -2078,9 +2085,12 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
     if !parked && place.project.is_some() {
         use sei_store::LinkStore;
         // What its agent told others waits in their queues.
-        let linked = shared.store.linked_sessions(session.session_id).await;
+        let linked = shared
+            .store
+            .linked_sessions(session.session_id.agent())
+            .await;
         for other in linked.unwrap_or_default() {
-            queue::pump(&shared, other.session_id);
+            queue::pump(&shared, other.session_id.agent());
         }
     }
     let result = outcome.map(|outcome| {
@@ -2103,13 +2113,13 @@ async fn drive_turn(shared: Arc<Shared>, launch: Launch, turn: Arc<crate::live::
     {
         let mut live = shared.live.lock().unwrap();
         // Once it was settled, the next turn may already have taken its place.
-        if (live.get(&session.session_id)).is_some_and(|now| Arc::ptr_eq(now, &turn)) {
-            live.remove(&session.session_id);
+        if (live.get(&session.session_id.agent())).is_some_and(|now| Arc::ptr_eq(now, &turn)) {
+            live.remove(&session.session_id.agent());
         }
     }
     turn.done.send_replace(Some(result));
     if !parked {
-        queue::pump(&shared, session.session_id);
+        queue::pump(&shared, session.session_id.agent());
     }
     shared.update(|life| life.turns -= 1);
 }
@@ -2180,7 +2190,7 @@ async fn one_turn(
             (lease, ended.map_err(internal))
         }
         None => {
-            let mut lease = shared.slots.acquire(session.session_id).await;
+            let mut lease = shared.slots.acquire(session.session_id.agent()).await;
             let slot = lease.loaded();
             let ended = run_turn(shared, slot, place, prompt, gate, &mut host, &mut left).await;
             (lease, ended)
@@ -2297,7 +2307,7 @@ async fn one_turn(
             .checkpoints
             .capture(
                 workspace,
-                session.session_id,
+                session.session_id.agent(),
                 sei_types::schema::CheckpointKind::TurnEnd,
                 settlement.turn_id.clone(),
             )
@@ -2337,7 +2347,7 @@ async fn one_turn(
             unload(shared, loaded).await;
         }
     } else {
-        lose_commands(shared, Some(session.session_id), Vec::new()).await;
+        lose_commands(shared, Some(session.session_id.agent()), Vec::new()).await;
     }
     let run = finished?;
     let report = report?;
@@ -2354,7 +2364,10 @@ async fn one_turn(
         }
         // A second turn in a row that the model took too long in.
         if settlement.cause == Some(sei_types::store::Cause::TimedOut)
-            && shared.store.circuit_open(session.session_id).await?
+            && shared
+                .store
+                .circuit_open(session.session_id.agent())
+                .await?
         {
             outcome.insert("circuit_open".into(), json!(true));
         }
@@ -2411,9 +2424,11 @@ async fn run_turn(
     // Most vendors read instructions only when a conversation begins.
     let mut changed = false;
     if let Some(now) = &to_tell {
-        let thread = session.resume_thread_id.clone();
+        let native_session = session.resume_native_session_id.clone();
         let turn = session.physical_session_id;
-        match sei_store::MemoryStore::tell(&shared.store, turn, thread, now.clone(), prompt).await {
+        match sei_store::MemoryStore::tell(&shared.store, turn, native_session, now.clone(), prompt)
+            .await
+        {
             Ok(Some(news)) => {
                 changed = true;
                 let news = match &brief {
@@ -2449,7 +2464,7 @@ async fn run_turn(
         Err(e) => return not_sent(&e.message),
     }
     if place.choice.provider.starts_with(sei_types::policy::AGENT)
-        && let Err(e) = panels::along(shared, session.session_id, &mut attached).await
+        && let Err(e) = panels::along(shared, session.session_id.agent(), &mut attached).await
     {
         return not_sent(&e.message);
     }
@@ -2458,8 +2473,8 @@ async fn run_turn(
         Some(project) => shared.store.outbound(project).await?,
         None => Vec::new(),
     };
-    let looks = sei_store::TaskStore::way(&shared.store, session.session_id).await?;
-    let seat = sei_store::RaceStore::seat_of(&shared.store, session.session_id).await?;
+    let looks = sei_store::TaskStore::way(&shared.store, session.session_id.agent()).await?;
+    let seat = sei_store::RaceStore::seat_of(&shared.store, session.session_id.agent()).await?;
     // Through a service of the project one of several could see what another one left there.
     if looks.is_some() || seat.is_some_and(|(_, seat)| seat.alone) {
         grants.retain(|grant| grant.as_str().starts_with("llm:"));
@@ -2563,7 +2578,7 @@ async fn run_turn(
     let mut answered = false;
     loop {
         if let Some(mut loaded) = slot.take() {
-            // A loaded process keeps the variables it was started with and its own thread.
+            // A loaded process keeps the variables it was started with and its own native session.
             let runtime = &loaded.runtime;
             let fits = !changed
                 && runtime.host() == host.there.map(|there| there.copy.remote.host)
@@ -2574,8 +2589,8 @@ async fn run_turn(
                     == place.choice.effort.as_deref()
                 && runtime.context["also"] == json!(also)
                 && runtime.print == print
-                && session.resume_thread_id.is_some()
-                && runtime.thread == session.resume_thread_id;
+                && session.resume_native_session_id.is_some()
+                && runtime.native_session == session.resume_native_session_id;
             if fits && loaded.runtime.alive() {
                 *slot = Some(loaded);
             } else {
@@ -2588,8 +2603,12 @@ async fn run_turn(
                 Ok(values) => values,
                 Err(reason) => return not_sent(&reason),
             };
-            let (leases, given) =
-                (shared.proxy).lease(&shared.path, session.session_id, place.project, &wanted)?;
+            let (leases, given) = (shared.proxy).lease(
+                &shared.path,
+                session.session_id.agent(),
+                place.project,
+                &wanted,
+            )?;
             let provider = place.choice.provider.clone();
             let mut started = match host.there {
                 Some(there) => {
@@ -2633,8 +2652,8 @@ async fn run_turn(
             let _ = host.turn.calls.set(calls);
         }
         // Read last: the turn's `message.user` is already on the stream.
-        let head = shared.store.stream_head(session.session_id).await?;
-        let rollover = match session.resume_thread_id {
+        let head = shared.store.stream_head(session.session_id.agent()).await?;
+        let rollover = match session.resume_native_session_id {
             Some(_) => {
                 shared
                     .store
@@ -2659,7 +2678,7 @@ async fn run_turn(
         }
         // They are given once, so this is the last that is asked before the agent gets them.
         if elsewhere && !std::mem::replace(&mut answered, true) {
-            let turn = (session.session_id, session.physical_session_id);
+            let turn = (session.session_id.agent(), session.physical_session_id);
             let along = calls::along(shared, turn, &mut attached).await;
             if let Err(e) = along {
                 return not_sent(&e.message);
@@ -2669,7 +2688,7 @@ async fn run_turn(
         // server that an editor lends, in the Worker's memory.
         let activity = json!({
             "cwd": cwd, "also": also, "prompt": told, "attached": attached, "pass_env": place.requested,
-            "resume_thread_id": session.resume_thread_id,
+            "resume_native_session_id": session.resume_native_session_id,
             "last_turn_id": session.last_turn_id,
             "returning_to": session.returning_to, "rollover": rollover, "model": session.model,
             "effort": place.choice.effort,
@@ -2730,7 +2749,7 @@ async fn unload(shared: &Shared, loaded: Loaded) {
     let session = loaded.runtime.session.clone();
     let left = shut(shared, loaded).await;
     store_late(shared, &session, left).await;
-    lose_commands(shared, Some(session.session_id), Vec::new()).await;
+    lose_commands(shared, Some(session.session_id.agent()), Vec::new()).await;
 }
 
 /// Nothing is left that would say how the commands ended that a turn had left running.
@@ -2938,7 +2957,7 @@ async fn sweep(shared: Arc<Shared>) {
             .sweep(shared.idle, |session, mut loaded| {
                 let shared = shared.clone();
                 async move {
-                    // What it said must be stored before it goes. Its thread was when its turn settled.
+                    // What it said must be stored before it goes. Its native session was when its turn settled.
                     if let Err(e) = loaded.runtime.settle(&shared.store).await {
                         crate::log!("sei: {session} stays loaded: {}", e.message);
                         return Err(loaded);
@@ -3104,16 +3123,16 @@ async fn handle(
             let mut sessions = shared.store.list_sessions().await?;
             if let Caller::Device(device) = shared.caller {
                 use sei_store::DeviceStore;
-                let ids = sessions.iter().map(|s| s.session_id).collect();
+                let ids = sessions.iter().map(|s| s.session_id.agent()).collect();
                 let readable = shared.store.readable(device, ids).await?;
-                sessions.retain(|s| readable.contains(&s.session_id));
+                sessions.retain(|s| readable.contains(&s.session_id.agent()));
             }
             let live = shared.live.lock().unwrap();
             Ok(json!(
                 sessions
                     .into_iter()
                     .map(|s| {
-                        let running = live.contains_key(&s.session_id);
+                        let running = live.contains_key(&s.session_id.agent());
                         let mut row = json!(s);
                         if copy {
                             row = as_copied(row);
@@ -3121,13 +3140,10 @@ async fn handle(
                         row["live"] = json!(running);
                         // Work that went on after its turn: the Session is not finished.
                         row["background"] = json!(
-                            shared
-                                .slots
-                                .try_acquire(&s.session_id)
-                                .map_or(0, |mut lease| lease
-                                    .loaded()
-                                    .as_ref()
-                                    .map_or(0, |l| l.hold.count()))
+                            shared.slots.try_acquire(&s.session_id.agent()).map_or(
+                                0,
+                                |mut lease| lease.loaded().as_ref().map_or(0, |l| l.hold.count())
+                            )
                         );
                         row
                     })
@@ -3147,10 +3163,10 @@ async fn handle(
             let day = |key: &str| {
                 crate::diary::day(params, key).map(|day| day.map(|day| day.to_string()))
             };
-            let agent = text("agent_id")
+            let agent = text("session_id")
                 .map(|id| {
-                    id.parse()
-                        .map_err(|_| error(ErrorCode::InvalidParams, "agent_id"))
+                    (id.parse().map(SessionId::agent))
+                        .map_err(|_| error(ErrorCode::InvalidParams, "session_id"))
                 })
                 .transpose()?;
             let search = sei_types::store::DiarySearch {
@@ -3169,7 +3185,7 @@ async fn handle(
             // A run and a Task are named by ID alone.
             let of = match of.starts_with("run_") || of.starts_with("wrk_") {
                 true => of.to_owned(),
-                false => listener(&shared.store, of).await?.session_id.to_string(),
+                false => (listener(&shared.store, of).await?.session_id.agent()).to_string(),
             };
             let limit = params["limit"].as_u64().unwrap_or(1).clamp(1, 100) as u32;
             use sei_store::TraceStore;
@@ -3179,11 +3195,11 @@ async fn handle(
             use sei_store::ReplayStore;
             let of = params["target"].as_str().unwrap_or_default();
             let of = listener(&shared.store, of).await?.session_id;
-            Ok(json!(shared.store.replay(of).await?))
+            Ok(json!(shared.store.replay(of.agent()).await?))
         }
         "usage.get" => {
             let agent = match params["target"].as_str() {
-                Some(target) => Some(listener(&shared.store, target).await?.session_id),
+                Some(target) => Some(listener(&shared.store, target).await?.session_id.agent()),
                 None => None,
             };
             let by = match &params["by"] {
@@ -3215,16 +3231,16 @@ async fn handle(
             use sei_store::QueueStore;
             let session = summary.session_id;
             let mut found = json!(summary);
-            found["turn"] = json!(shared.store.progress(session).await?);
-            found["context"] = json!(shared.store.context_use(session).await?);
-            found["inputs"] = json!(shared.store.queue(session).await?);
+            found["turn"] = json!(shared.store.progress(session.agent()).await?);
+            found["context"] = json!(shared.store.context_use(session.agent()).await?);
+            found["inputs"] = json!(shared.store.queue(session.agent()).await?);
             found["operations"] =
-                json!(sei_store::BranchStore::operations(&shared.store, session).await?);
+                json!(sei_store::BranchStore::operations(&shared.store, session.agent()).await?);
             // Most Sessions have no Task that could be taken over.
-            let held = shared.store.takeover(&session.to_string()).await;
+            let held = shared.store.takeover(&session.agent().to_string()).await;
             found["takeover"] = json!(held.ok().flatten().filter(|held| held.held));
             // Whether this daemon still has the Worker that would report more.
-            let live = shared.live.lock().unwrap().get(&session).cloned();
+            let live = shared.live.lock().unwrap().get(&session.agent()).cloned();
             found["live"] = json!(live.is_some());
             if let Some(live) = live.filter(|_| found["turn"].is_object()) {
                 found["turn"]["tools"] = json!(*live.tools.lock().unwrap());
@@ -3272,6 +3288,7 @@ async fn handle(
         "agent.queue_recall" => queue::recall(shared, params).await,
         "agent.queue_move" => queue::reorder(shared, params).await,
         "agent.steer" => queue::steer(shared, params).await,
+        "agent.queue_send" => queue::send_draft(shared, params).await,
         "agent.queue_resume" => queue::resume(shared, params).await,
         "agent.switch_provider" => switch(shared, params, key).await,
         "agent.fork" => branch::fork(shared, params, key).await,
@@ -3285,7 +3302,8 @@ async fn handle(
                 let id = params[name].as_str().and_then(|id| id.parse().ok());
                 id.ok_or_else(|| error(ErrorCode::InvalidParams, "a link needs full Session IDs"))
             };
-            let session: AgentId = id("session_id")?;
+            let id = |name: &str| id(name).map(SessionId::agent);
+            let session = id("session_id")?;
             if !params["other"].is_null() {
                 let on = params["on"] == true;
                 (shared.store.link_sessions(session, id("other")?, on)).await?;
@@ -3404,8 +3422,10 @@ async fn handle(
             use sei_types::store::OutcomeStore;
             let target = params["target"].as_str().unwrap_or_default();
             let session = listener(&shared.store, target).await?.session_id;
-            let led_to = sei_store::TaskStore::led_to(&shared.store, session).await?;
-            Ok(json!({ "outcomes": shared.store.outcomes(session).await?, "led_to": led_to }))
+            let led_to = sei_store::TaskStore::led_to(&shared.store, session.agent()).await?;
+            Ok(
+                json!({ "outcomes": shared.store.outcomes(session.agent()).await?, "led_to": led_to }),
+            )
         }
         "work_item.deliver" => deliveries::deliver(shared, &shared.store, params, key).await,
         "work_item.failures" => tasks::failures(shared, params).await,
@@ -3765,10 +3785,10 @@ async fn handle(
         }
         "checkpoint.create" => {
             let workspace = workspace_id(params)?;
-            let agent = match params["agent_id"].as_str() {
-                Some(a) => a
-                    .parse()
-                    .map_err(|_| error(ErrorCode::InvalidParams, "agent_id is not an agent ID"))?,
+            let agent = match params["session_id"].as_str() {
+                Some(id) => (id.parse().map(SessionId::agent)).map_err(|_| {
+                    error(ErrorCode::InvalidParams, "session_id is not a Session ID")
+                })?,
                 // The agent whose series the workspace last added to.
                 None => shared
                     .store
@@ -4209,7 +4229,7 @@ async fn accept_exec(
             },
         )
         .await?;
-    remember(shared, params, session.session_id);
+    remember(shared, params, session.session_id.agent());
     let result = json!({ "session": session, "workspace_id": workspace.workspace_id,
         "harness": choice.provider });
     if !session.fresh {
@@ -4296,7 +4316,7 @@ async fn give_project(shared: &Shared, params: &Value) -> Result<Value, SeiError
     };
     let project = (shared
         .store
-        .adopt(&StoreCaller::Host, session.session_id, &to))
+        .adopt(&StoreCaller::Host, session.session_id.agent(), &to))
     .await?;
     shared.alarm.notify_one();
     Ok(json!({ "session_id": session.session_id, "project": project }))
@@ -4341,7 +4361,7 @@ async fn own_checkout(
 }
 
 /// Accept another turn on an existing Session. Its prompt, if any, is sent only after the
-/// vendor thread resumed.
+/// native session resumed.
 async fn accept_resume(
     shared: &Shared,
     params: &Value,
@@ -4396,7 +4416,7 @@ async fn accept_resume(
             ),
             false => explain(e, CANNOT_CONTINUE),
         })?;
-    remember(shared, params, session.session_id);
+    remember(shared, params, session.session_id.agent());
     let result = json!({ "session": session, "workspace_id": workspace,
         "harness": place.choice.provider });
     if !session.fresh {
@@ -4483,7 +4503,7 @@ fn asked(
 
 /// End the turn that a Session has, and whatever it left running.
 async fn stop(shared: &View, params: &Value) -> Result<Value, SeiError> {
-    let session: AgentId = params["session_id"]
+    let session: SessionId = params["session_id"]
         .as_str()
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| {
@@ -4492,6 +4512,7 @@ async fn stop(shared: &View, params: &Value) -> Result<Value, SeiError> {
                 "stop needs a full Session ID; names never stop work",
             )
         })?;
+    let session = session.agent();
     let expected = queue::turn_id(&params["expected_turn_id"])?;
     let only = |running: Option<sei_types::id::PhysicalSessionId>| match expected {
         Some(turn) if running != Some(turn) => Err(SeiError {
@@ -4543,7 +4564,7 @@ async fn stop(shared: &View, params: &Value) -> Result<Value, SeiError> {
             unload(shared, loaded).await;
         }
         return Ok(
-            json!({ "session_id": session, "stopped": background > 0 || run.is_some(),
+            json!({ "session_id": SessionId::from(session), "stopped": background > 0 || run.is_some(),
             "background_stopped": background, "status": summary.status, "run": run }),
         );
     };
@@ -4554,7 +4575,7 @@ async fn stop(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let _ = done.wait_for(Option::is_some).await;
     let settled = done.borrow().clone().and_then(Result::ok);
     let outcome = settled.map(|settled| settled["outcome"].clone());
-    Ok(json!({ "session_id": session, "stopped": true, "outcome": outcome }))
+    Ok(json!({ "session_id": SessionId::from(session), "stopped": true, "outcome": outcome }))
 }
 
 /// Choose what the Session's next inputs run on. A harness that could not run now changes
@@ -4570,13 +4591,13 @@ async fn switch(shared: &View, params: &Value, key: Option<String>) -> Result<Va
     continuation(shared, summary, Some(choice.clone()), params).await?;
     // Asked again, what runs now may be what this started.
     let now = params["now"] == true && !shared.store.chose(&key).await?;
-    let switched = (shared.store).choose(&StoreCaller::Host, &key, session, &choice);
+    let switched = (shared.store).choose(&StoreCaller::Host, &key, session.agent(), &choice);
     let switched = switched.await?;
     let mut told = json!(switched);
     if !now || switched.status != "running" {
         return Ok(told);
     }
-    let task = shared.store.works_on(session).await?;
+    let task = shared.store.works_on(session.agent()).await?;
     told["stopped"] = stop(shared, &json!({ "session_id": session })).await?["stopped"].take();
     if let Some(task) = task {
         use sei_store::TaskStore;
@@ -4627,7 +4648,7 @@ async fn continuation(
         return Err(gone("folder, with the files that were in it,"));
     }
     let choice = choice.unwrap_or(summary.next);
-    let way = sei_store::TaskStore::way(&shared.store, summary.session_id).await?;
+    let way = sei_store::TaskStore::way(&shared.store, summary.session_id.agent()).await?;
     if way.is_some() {
         crate::ways::alone(params)?;
     }
@@ -4702,7 +4723,7 @@ async fn held_target(shared: &View, params: &Value) -> Result<String, SeiError> 
         return Ok(target.to_owned());
     }
     let summary = resolve(&shared.store, target).await?;
-    Ok(summary.session_id.to_string())
+    Ok(summary.session_id.agent().to_string())
 }
 
 /// Resolve a Session by its full ID or its exact, unique name. An ambiguous name never
@@ -4727,7 +4748,7 @@ fn only(
     target: &str,
 ) -> Result<sei_types::store::SessionSummary, SeiError> {
     match found.len() {
-        0 if target.parse::<AgentId>().is_ok() => {
+        0 if target.parse::<SessionId>().is_ok() || target.parse::<AgentId>().is_ok() => {
             Err(error(ErrorCode::InvalidParams, "no such Session"))
         }
         0 => Err(error(
@@ -4746,7 +4767,7 @@ fn only(
 }
 
 const CANNOT_CONTINUE: &str = "the Session is running, or its harness can no longer continue \
-    its thread. Its history is kept. `sei resume --rebuild` goes on in a new thread that starts \
+    its native session. Its history is kept. `sei resume --rebuild` goes on in a new one that starts \
     from the end of that history, 32 KiB at most; everything else the harness knew is lost";
 
 /// Only a conflict the store could not name gets the general text; a named one says what to do.
@@ -4779,11 +4800,11 @@ fn remember(shared: &Shared, params: &Value, session: AgentId) {
     }
 }
 
-fn recent(shared: &Shared, cwd: &str) -> Option<String> {
+fn recent(shared: &Shared, cwd: &str) -> Option<SessionId> {
     let _guard = shared.recent.lock().unwrap();
     let bytes = std::fs::read(shared.path.join("recent.json")).ok()?;
     let recent: Value = serde_json::from_slice(&bytes).ok()?;
-    recent[cwd].as_str().map(str::to_owned)
+    Some(recent[cwd].as_str()?.parse::<AgentId>().ok()?.into())
 }
 
 /// Stream a Session's history after `cursor`; with `follow`, then its live turn until it
@@ -4794,7 +4815,7 @@ async fn attach(stream: &mut UnixStream, shared: &View, id: String, params: &Val
         Ok(summary) => summary,
         Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
     };
-    let session = summary.session_id;
+    let session = summary.session_id.agent();
     let follow = params["follow"] == true;
     if follow {
         remember(shared, params, session);
@@ -4899,7 +4920,7 @@ async fn attach(stream: &mut UnixStream, shared: &View, id: String, params: &Val
         Ok(summary) => summary.status,
         Err(e) => return reply(&mut write, id, Err(e)).await.is_ok(),
     };
-    let result = json!({ "session_id": session, "title": summary.title, "status": status,
+    let result = json!({ "session_id": summary.session_id, "title": summary.title, "status": status,
         "cursor": last.map(|c| c.encode()) });
     reply(&mut write, id, Ok(result)).await.is_ok()
 }
@@ -4966,7 +4987,7 @@ async fn caught_up(
     session: AgentId,
     last: Option<&crate::live::Cursor>,
 ) -> io::Result<()> {
-    let data = json!({ "session_id": session, "cursor": last.map(crate::live::Cursor::encode) });
+    let data = json!({ "session_id": SessionId::from(session), "cursor": last.map(crate::live::Cursor::encode) });
     notice(write, id, "stream.caught_up", data).await
 }
 
@@ -5016,7 +5037,7 @@ async fn history(
             }
         }
         if segment.bounds.after_stream_seq > from {
-            let data = json!({ "session_id": session });
+            let data = json!({ "session_id": SessionId::from(session) });
             let told = notice(write, id, "stream.purged", data).await;
             told.map_err(internal)?;
         }
@@ -5087,7 +5108,7 @@ async fn history(
                             .ok_or_else(|| internal("an event at position 0"))?,
                         cursor: cursor.encode(),
                     },
-                    data: json!({ "session_id": session, "event": event }),
+                    data: json!({ "session_id": SessionId::from(session), "event": event }),
                 };
                 write_frame(write, id, frame).await.map_err(internal)?;
                 if seq == end {

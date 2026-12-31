@@ -41,7 +41,7 @@ fn size(params: &Value) -> Option<(u16, u16)> {
 }
 
 /// The harness's own screen for a Session, in the Session's workspace. It works on a copy of the
-/// vendor's thread: Sei learns nothing of what is said there.
+/// native session: Sei learns nothing of what is said there.
 async fn screen(view: &View, params: &Value) -> Result<(WorkspaceId, Wanted), SeiError> {
     if !matches!(view.caller, Caller::Local(_)) {
         return Err(error(
@@ -56,9 +56,9 @@ async fn screen(view: &View, params: &Value) -> Result<(WorkspaceId, Wanted), Se
         .store
         .workspace(session.workspace_id.ok_or_else(gone)?)
         .await?;
-    let (harness, thread) = (view.store.thread(session.session_id).await?).ok_or_else(|| {
+    let (harness, native_session) = (view.store.native_session(session.session_id.agent()).await?).ok_or_else(|| {
         conflict(
-            "the Session is running, or its harness has no thread to go on from. `sei attach` \
+            "the Session is running, or its harness has no native session to go on from. `sei attach` \
              shows what runs",
         )
     })?;
@@ -69,7 +69,7 @@ async fn screen(view: &View, params: &Value) -> Result<(WorkspaceId, Wanted), Se
             "a Session in a sandbox has no screen of its own; use `sei attach`",
         ));
     }
-    let (args, mut env) = sei_worker::harness::screen(&harness, &thread, root)
+    let (args, mut env) = sei_worker::harness::screen(&harness, &native_session, root)
         .ok_or_else(|| conflict(&format!("{harness} has no screen that Sei can open safely")))?;
     let (names, _) = approved_env(view, workspace.project_id, params).await?;
     env.extend(view.values(&names).map_err(|why| conflict(&why))?);

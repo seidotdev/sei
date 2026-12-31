@@ -108,6 +108,26 @@ macro_rules! define_entity_id {
     };
 }
 
+/// Every Agent has one Session, and every Session is of one Agent: both IDs end the same.
+impl From<AgentId> for SessionId {
+    fn from(agent: AgentId) -> Self {
+        Self(agent.0)
+    }
+}
+
+impl From<SessionId> for AgentId {
+    fn from(session: SessionId) -> Self {
+        Self(session.0)
+    }
+}
+
+impl SessionId {
+    /// The Agent whose Session this is.
+    pub fn agent(self) -> AgentId {
+        self.into()
+    }
+}
+
 define_entity_id!(SpaceId, "spc_");
 define_entity_id!(HostId, "hst_");
 define_entity_id!(DeviceId, "dev_");
@@ -117,6 +137,7 @@ define_entity_id!(WorkspaceId, "wks_");
 define_entity_id!(CheckoutId, "chk_");
 define_entity_id!(ExternalLinkId, "lnk_");
 define_entity_id!(AgentId, "agt_");
+define_entity_id!(SessionId, "ses_");
 define_entity_id!(PhysicalSessionId, "psn_");
 define_entity_id!(EventId, "evt_");
 define_entity_id!(CheckpointId, "cpk_");

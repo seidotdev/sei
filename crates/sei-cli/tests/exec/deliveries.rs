@@ -497,7 +497,7 @@ fn something_new_goes_on_in_the_session_of_what_is_done_or_in_a_new_one_with_wha
     assert_eq!(count, "3");
     assert_ne!(new, folder);
     assert!(
-        logs().contains(&format!("goes on with {third}  Go on in agt_")),
+        logs().contains(&format!("goes on with {third}  Go on in ses_")),
         "{}",
         logs()
     );

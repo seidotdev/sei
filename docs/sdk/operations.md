@@ -6,7 +6,7 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 - **The right** is the one that a [paired device](../cli/commands.md#rights-of-a-device) needs. With `*` it needs it for the whole Space, and not only for a project or a Session.
 - **`?` marks what you can leave out.** All other arguments are needed. Sei does not know an argument that is not listed here.
 - **An answer is JSON.** It can have fields that this page does not name, and gets more of them in time. Ignore those that you do not know.
-- **IDs say what they are of:** `prj_` a project, `agt_` a Session or a Bot, `wrk_` a Task or a Goal, `wks_` a workspace, `gat_` an approval, `cpk_` a checkpoint, `evt_` an entry of the history, `srf_` a terminal, `dev_` a device.
+- **IDs say what they are of:** `prj_` a project, `agt_` a Bot or another agent, `ses_` the Session of an agent, `wrk_` a Task or a Goal, `wks_` a workspace, `gat_` an approval, `cpk_` a checkpoint, `evt_` an entry of the history, `srf_` a terminal, `dev_` a device.
 - **What can change something needs an ID of its own,** so that it is done once: see [Requests that change something](quickstart.md#requests-that-change-something).
 - **What starts work answers when the turn is over.** With `"background": true` it answers as soon as the work was accepted.
 - **A path is one on the machine of the Space.** `pass_env`, and what erases history, work only there, through its [own socket](quickstart.md#clients-for-ag-ui).
@@ -22,7 +22,7 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 | `workspace.create` | `workspace` with `workspace_id`, `root_path`, `branch` |
 | `workspace.list_files` | `entries`, each with `name`, `kind` (`file`, `folder`, `link` or `other`) and `byte_length`, and in `more` how many of them are not in it |
 | `workspace.previews` | `previews`, each with `service`, `url`, `port`, `auto_open` |
-| `session.list` | A list of `session_id`, `title`, `status`, `project_id`, `provider`. It has no Bots |
+| `session.list` | A list of `session_id`, `title`, `status`, `project_id`, `provider`. It has no Bots. `made` says where it comes from: `parent_agent_id`, `parent_session_id`, and `at` with the `event_id` in that history. Without a parent, nobody can prove who made it, and it can only be read |
 | `session.exec`, `session.resume`, `work_item.run_again` | `session` with `session_id`, and once the turn is over `outcome` with `message` and `changed_files` |
 | `agent.send` | `queue_item_id`, `status`. For a specialist also `projects`: the IDs of those that the message is about |
 | `agent.queue_list` | `items`, each with `queue_item_id`, `status`, `content`, `outcome`. `needs_review` marks one whose end nobody knows, and `reason` says why |
@@ -35,7 +35,7 @@ What a client can ask of a Space, by name. The [libraries](quickstart.md) take t
 | `gate.list` | A list of `gate_id`, `title`, `status`, `session_id`, `requests`, each request with `what`, `tool`, `params` |
 | `estop.status` | `stops`, each with `at`, `scope`, `turns` |
 | `diary.read` | `entries`, each with `seq`, `id`, `kind`, `text`; `more`, and `before_seq` for the next page |
-| `diary.search` | A list of `agent_id`, `event_id`, `date`, `excerpt` |
+| `diary.search` | A list of `session_id`, `event_id`, `date`, `excerpt` |
 | `surface.open`, `surface.list` | `surface`, or a list `surfaces`, with `id`, `workspace_id`, `name` |
 | `checkpoint.list` | A list of `id`, `kind`, `captured_at` |
 | `usage.get` | `models`, each with `provider`, `model`, `input_tokens`, `output_tokens`, `cost_microusd` |
@@ -189,8 +189,9 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `agent.queue_list` | query | `workspace.read` | `target`, `queue_item_id?`, `wait?` | What waits, and what became of a message. With `wait`, the answer comes when that message is over |
 | `agent.queue_move` | command | `workspace.write` * | `queue_item_id`, `first` or `before` | Move a message to the front, or before another one |
 | `agent.queue_recall` | command | `workspace.write` | `queue_item_id` | Take a message back that was not sent yet |
+| `agent.queue_send` | command | `workspace.write` * | `queue_item_id` | Send guidance that did not reach its turn as a message of its own |
 | `agent.queue_resume` | command | `workspace.write` * | `target`, `reviewed?`, `discard?` | Send on after a stop. `reviewed` names the message whose end nobody knows and that you looked at; `discard` drops all that waits |
-| `agent.steer` | command | `workspace.write` * | `queue_item_id`, `turn?` | Make a waiting message guidance for the turn under way |
+| `agent.steer` | command | `workspace.write` * | `queue_item_id`, `turn?` | Make a waiting message guidance for the turn under way. If the turn ends first, it stays as a draft |
 | `session.stop` | command | `workspace.write` | `session_id`, `expected_turn_id?` | Stop the turn and what it left in the background. Takes a full ID. With `expected_turn_id`, a turn that is over is refused with `CONFLICT` and `current_turn_id` in the details, and nothing is stopped or paused. A stop button sends the turn it was shown for. An older Space ignores `expected_turn_id` and stops whatever runs, so send it only when `server_capabilities` in the answer to `session.hello` lists `session.stop.expected_turn_id` |
 | `agent.ask` | observe | `workspace.write` * | `target`, `mode`, `question`, `about?`, `earlier?`, `harness?`, `model?` | Ask in private. `about` is as in `agent.send`. `mode` is `ephemeral` for a Bot, or `btw` beside any Session. Nothing is kept. `earlier` lists pairs of a question and its answer |
 | `agent.switch_provider` | command | `workspace.write` * | `target`, `harness`, `model?`, `effort?`, `now?` | Go on with another coding CLI from the next turn on. With `now`, stop the turn that runs, and have its Task go on at once. For a Bot, use `bot.change` with `choose` |
@@ -235,9 +236,9 @@ A card has a `card_id`, a `title`, a `kind`, whether it `needs_you`, and its `op
 | `session.attach` | observe | `workspace.read` | `target`, `cursor?`, `input?`, `follow?` | Everything that a Session does, as Sei has it. `cursor` goes on where you were. It ends with what is there now, or with `"follow": true` when the turn under way is over. In `watch` it goes on |
 | `session.follow` | observe | `workspace.read` | `target`, `cursor?`, `input?` | The same as a [conversation](quickstart.md#operations-of-sei) |
 | `watch` | observe | `workspace.read` | `resources` | Several of `feed.watch`, `session.attach` and `panel.open` [in one](quickstart.md#operations-of-sei) |
-| `diary.read` | query | `workspace.read` | `agent_id`, `query?`, `after_seq?`, `before_seq?`, `date_from?`, `date_to?`, `limit?` | Entries of one Session, newest first |
-| `diary.event_payload` | query | `workspace.read` | `agent_id`, `event_id`, and one of `offset`, `tail` or `grep` | A part of one entry: from a byte on, its last lines, or the lines with a text |
-| `diary.search` | query | `workspace.read` | `query`, `agent_id?`, `from?`, `to?`, `limit?` | Search all Sessions, or one |
+| `diary.read` | query | `workspace.read` | `session_id`, `query?`, `after_seq?`, `before_seq?`, `date_from?`, `date_to?`, `limit?` | Entries of one Session, newest first |
+| `diary.event_payload` | query | `workspace.read` | `session_id`, `event_id`, and one of `offset`, `tail` or `grep` | A part of one entry: from a byte on, its last lines, or the lines with a text |
+| `diary.search` | query | `workspace.read` | `query`, `session_id?`, `from?`, `to?`, `limit?` | Search all Sessions, or one |
 | `debug.replay` | query | `workspace.read` | `target` | Whether the history still gives the same outcomes |
 | `trace.inspect` | query | `workspace.read` * | `of`, `limit?` | What a Session, a run or a Task spent its time on |
 | `corpus.export` | command | `system.control` * | `format`, `project_id?`, `out` | Write conversations as examples. `format` is `sft`, `dpo` or `eval`, `out` a new folder on the machine of the Space |
@@ -257,7 +258,7 @@ This works only on the machine of the Space itself. The last two need `"interact
 
 | Operation | Kind | Right | Arguments | What it does |
 |---|---|---|---|---|
-| `file.open` | query | `workspace.read` | `agent_id`, `event_id`, `attachment?` | Open a file [to read it](quickstart.md#terminals-and-files) |
+| `file.open` | query | `workspace.read` | `session_id`, `event_id`, `attachment?` | Open a file [to read it](quickstart.md#terminals-and-files) |
 | `file.start` | command | `workspace.write` | `name`, `byte_length`, `sha256` | Announce a file that you send |
 | `file.status` | query | `workspace.write` | `resource_id` | How much of it is there |
 | `file.commit` | command | `workspace.write` | `resource_id` | Check it, and get its `upload` |
@@ -285,7 +286,7 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `workspace.approve_hooks` | command | `workspace.manage` * | `workspace_id`, `config_sha256` | Approve exactly those |
 | `checkpoint.list` | query | `workspace.read` | `workspace_id` | The snapshots of its files |
 | `checkpoint.diff` | query | `workspace.read` * | `from`, `to?` | What changed between two of them, or up to now |
-| `checkpoint.create` | command | `workspace.manage` * | `workspace_id`, `agent_id?`, `note?` | Take one now |
+| `checkpoint.create` | command | `workspace.manage` * | `workspace_id`, `session_id?`, `note?` | Take one now |
 | `checkpoint.rollback` | command | `workspace.manage` * | `checkpoint_id` | Put the files back. What is there now is kept as another checkpoint |
 
 ## Panels and tools of your application

@@ -244,7 +244,7 @@ fn device_scope_enforces_project_and_agent_allowlist() {
         .as_str()
         .unwrap_or("hidden")
         .replace("shown", "hidden");
-    let missing = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let missing = "ses_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     for target in [&hidden, missing] {
         for args in [
             &["logs", target][..],
@@ -433,7 +433,7 @@ fn a_device_cannot_pass_for_somebody_at_the_terminal() {
     start.env("FAKE_TURNS_LOG", &log);
     let (code, shown) = at_terminal(start);
     assert_eq!(code, 0, "{shown}");
-    let from = shown.find("agt_").unwrap();
+    let from = shown.find("ses_").unwrap();
     let on_pi = shown[from..from + 30].to_owned();
     let on_codex = turn(dir.path(), &["exec", "--project", &project, "fake:edit a"]);
     let (device, _) = paired(dir.path(), "all", &[]);

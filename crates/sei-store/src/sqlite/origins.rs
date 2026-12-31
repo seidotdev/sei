@@ -1,7 +1,7 @@
 //! What work goes back to: what somebody said to a Bot, other work, or something outside. The words
 //! that a Task repeats are part of its objective, so whoever may read the Task reads them there. To
 //! read the message itself still needs the right to that conversation.
-use super::{Result, StoreError, bots, project::NOW, scope, wording};
+use super::{Result, StoreError, bots, project::NOW, scope, session, wording};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{EventId, PhysicalSessionId, WorkItemId},
@@ -265,7 +265,7 @@ fn origins(db: &Connection, item: &str) -> Result<Vec<Origin>> {
             of: r.get(1)?,
             session_id: r
                 .get::<_, Option<String>>(2)?
-                .and_then(|id| id.parse().ok()),
+                .and_then(|id| session::named(&id)),
             began: r.get(3)?,
             quote: r.get(4)?,
             erased: r.get(5)?,

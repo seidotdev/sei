@@ -7,11 +7,14 @@ use sei_types::{
 use serde_json::{Value, json};
 
 /// The protocol this version speaks.
-pub const PROTOCOL_VERSION: u64 = 1;
+pub const PROTOCOL_VERSION: u64 = 2;
 
-/// Whether a side that speaks `version` is too old: the protocol before this one still works.
+/// The oldest that still works. Before it a Session was named by the ID of its Agent.
+const OLDEST: u64 = 2;
+
+/// Whether a side that speaks `version` is too old.
 pub fn too_old(version: u64) -> bool {
-    version == 0 || version + 1 < PROTOCOL_VERSION
+    version < OLDEST
 }
 
 /// In `server_capabilities`: `session.stop` reads `expected_turn_id`.
@@ -35,7 +38,7 @@ pub fn fits(ready: &Value) -> Result<(), Error> {
     let daemon = ready["daemon_version"].as_str().unwrap_or("unknown");
     let older = match version > PROTOCOL_VERSION {
         true => "Upgrade this client to use it",
-        false => "Upgrade Sei on that machine",
+        false => "Upgrade Sei there: `sei daemon upgrade` does it on that machine",
     };
     Err(Error::refused(
         ErrorCode::InvalidParams,
@@ -130,10 +133,7 @@ mod tests {
         assert!(newer.to_string().contains("Sei 9.9"), "{newer}");
         assert!(!newer.passes());
         let older = fits(&ready(Value::Null)).unwrap_err();
-        assert!(
-            older.to_string().contains("Upgrade Sei on that machine"),
-            "{older}"
-        );
+        assert!(older.to_string().contains("Upgrade Sei there"), "{older}");
         // A newer client is let in, and decides for itself.
         assert!(admits(&json!({ "protocol_version": PROTOCOL_VERSION + 1 })).is_ok());
         assert!(admits(&hello("cli", "1")).is_ok());

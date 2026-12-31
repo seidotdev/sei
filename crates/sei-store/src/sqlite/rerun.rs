@@ -33,8 +33,13 @@ struct Place {
 fn rerun(tx: &Transaction<'_>, session: AgentId) -> Result<Replay> {
     let id = session.to_string();
     let mut all = Replay {
-        session_id: id.clone(),
-        ..Replay::default()
+        session_id: session.into(),
+        events: 0,
+        digest: String::new(),
+        verdict: Verdict::default(),
+        turns: Vec::new(),
+        gaps: Vec::new(),
+        faults: Vec::new(),
     };
     let mut digest = Sha256::new();
     let mut turns: Vec<Turn> = Vec::new();

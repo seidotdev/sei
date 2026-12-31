@@ -394,8 +394,8 @@ pub(super) fn answered(
 
 fn claim(tx: &Transaction<'_>, turn: &DelegatedSession, owner: &str) -> Result<()> {
     // Somebody may have ended it just now.
-    session::fenced(tx, turn.physical_session_id, turn.session_id)?;
-    let Some(mut step) = current(tx, &turn.session_id.to_string())? else {
+    session::fenced(tx, turn.physical_session_id, turn.session_id.agent())?;
+    let Some(mut step) = current(tx, &turn.session_id.agent().to_string())? else {
         return Ok(());
     };
     if step.phase != "pending" || !step.is_of(turn.physical_session_id) {
@@ -656,7 +656,7 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
             (&step.run, &step.name),
         )?;
         due.push(DueStep {
-            session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
+            session_id: session::of(&agent)?,
             launch: step.state.launch,
         });
     }
@@ -697,7 +697,7 @@ impl StorePool {
     pub(super) async fn step_parked(&self, turn: &DelegatedSession) -> StoreResult<()> {
         let turn = turn.clone();
         self.queued(move |tx| {
-            let step = current(tx, &turn.session_id.to_string())?;
+            let step = current(tx, &turn.session_id.agent().to_string())?;
             if let Some(step) = step.filter(|step| step.is_of(turn.physical_session_id)) {
                 tx.execute(
                     "UPDATE run_steps SET lease_owner=NULL WHERE run_id=? AND step_name=?",

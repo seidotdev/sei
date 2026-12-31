@@ -636,9 +636,12 @@ impl StorePool {
     pub async fn lead_of(&self, session: AgentId) -> StoreResult<Option<AgentId>> {
         let pool = self.clone();
         let find = move |db: &Connection| {
-            let sql = "SELECT parent_agent_id FROM agents WHERE id=?";
+            let sql = format!(
+                "SELECT {} FROM agents a WHERE a.id=? AND a.kind='session'",
+                super::forest::lead("a")
+            );
             let lead: Option<Option<String>> =
-                (db.query_row(sql, [session.to_string()], |r| r.get(0))).optional()?;
+                (db.query_row(&sql, [session.to_string()], |r| r.get(0))).optional()?;
             let lead = lead
                 .flatten()
                 .map(|id| id.parse().map_err(|_| StoreError::Reconcile));

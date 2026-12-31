@@ -86,7 +86,7 @@ fn a_picture_and_a_text_go_with_a_message_and_only_what_is_chosen_goes_again() {
     );
     let event: String = db()
         .query_row(
-            "SELECT id FROM timeline_events WHERE agent_id=? AND kind='message.user'",
+            "SELECT id FROM timeline_events WHERE agent_id='agt_'||substr(?,5) AND kind='message.user'",
             [&codex],
             |r| r.get(0),
         )

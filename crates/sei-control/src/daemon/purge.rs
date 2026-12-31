@@ -38,8 +38,8 @@ pub(super) async fn ask(shared: &View, method: &str, params: &Value) -> Result<V
             shown["copies"] = json!(records(shared, review.copies).await?);
             let sessions = shared.store.list_sessions().await?;
             let named = |id: &AgentId| {
-                let title = sessions.iter().find(|s| s.session_id == *id);
-                json!({ "session_id": id, "title": title.map(|s| &s.title) })
+                let title = sessions.iter().find(|s| s.session_id == (*id).into());
+                json!({ "session_id": SessionId::from(*id), "title": title.map(|s| &s.title) })
             };
             shown["readers"] = review.scope.readers().iter().map(named).collect();
             if let PurgeTarget::Event { agent, event } = target {
@@ -81,7 +81,7 @@ async fn target(shared: &View, method: &str, params: &Value) -> Result<PurgeTarg
     if method == "agent.purge" {
         let target = params["target"].as_str().unwrap_or_default();
         // Two Sessions may share a name, and a title is the text of a prompt.
-        let session = target.parse().map_err(|_| {
+        let session = target.parse().map(SessionId::agent).map_err(|_| {
             error(
                 ErrorCode::InvalidParams,
                 "a full Session ID is required, as `sei agents` lists it",

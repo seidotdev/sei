@@ -73,13 +73,13 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
            OR {}
            OR EXISTS(SELECT 1 FROM standing_grants g JOIN agents a ON a.id=e.agent_id
              WHERE g.id=e.grant_ref AND g.grant_kind='outbound_action' AND g.scope=e.action
-             AND g.bot_id IN (a.id,a.parent_agent_id) AND g.revoked_at IS NULL AND g.suspended_at IS NULL
+             AND g.bot_id IN (a.id,coalesce((SELECT t.owner_agent_id FROM work_items t WHERE t.id=e.work_item_id),{})) AND g.revoked_at IS NULL AND g.suspended_at IS NULL
              AND julianday(g.expires_at)>julianday('now')
              AND EXISTS(SELECT 1 FROM json_each(g.policy_json,'$.destinations') j WHERE j.value=e.destination)
              AND (g.project_id IS NULL OR g.project_id=(SELECT project_id FROM work_items WHERE id=e.work_item_id))
              AND NOT EXISTS(SELECT 1 FROM paired_devices d WHERE d.id=g.granted_by_device AND d.revoked_at IS NOT NULL)),
            CASE WHEN e.action='{}' THEN e.channel_key END
-         FROM effect_receipts e WHERE e.operation_id=?", requests::allowed(), requests::ACTION),
+         FROM effect_receipts e WHERE e.operation_id=?", requests::allowed(), super::forest::lead("a"), requests::ACTION),
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;

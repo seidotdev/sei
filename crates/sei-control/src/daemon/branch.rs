@@ -52,7 +52,10 @@ pub(super) async fn fork(
                 ));
             }
         }
-        let cut = (shared.store.preview_cut(session_id, CutPoint::At(at_seq))).await?;
+        let cut = (shared
+            .store
+            .preview_cut(session_id.agent(), CutPoint::At(at_seq)))
+        .await?;
         let snapshot = cut.checkpoint_id.ok_or_else(|| conflict(NO_CODE))?;
         let (commit, head) = shared.checkpoints.commit_of(snapshot).await?;
         let project = source
@@ -77,7 +80,7 @@ pub(super) async fn fork(
         request.workspace_id = Some(opened.workspace.workspace_id);
         request.code = Some(json!({ "checkpoint_id": snapshot, "mode": "isolated" }));
     }
-    if let Some(turn) = shared.live.lock().unwrap().get(&session_id) {
+    if let Some(turn) = shared.live.lock().unwrap().get(&session_id.agent()) {
         let tools = turn.tools.lock().unwrap();
         request.running = tools.iter().map(|tool| tool.what.clone()).collect();
     }
@@ -103,7 +106,9 @@ pub(super) async fn rewind(
         None => return Err(invalid("at_seq or undo is required")),
     };
     if params["preview"] == true {
-        return Ok(json!(shared.store.preview_cut(session, point).await?));
+        return Ok(json!(
+            shared.store.preview_cut(session.agent(), point).await?
+        ));
     }
     let (chat, code) = match params["mode"].as_str() {
         Some("chat") => (true, false),
@@ -141,15 +146,21 @@ pub(super) async fn rewind(
 async fn apply(shared: &View, request: &mut SessionRewind) -> Result<Value, SeiError> {
     const RUNNING: &str = "the Session is working; stop it with `sei stop` first, then look again";
     let session = request.session_id;
-    if shared.live.lock().unwrap().contains_key(&session) {
+    if shared.live.lock().unwrap().contains_key(&session.agent()) {
         return Err(conflict(RUNNING));
     }
-    let gate = tokio::time::timeout(crate::worker::STOP_GRACE, shared.slots.acquire(session));
+    let gate = tokio::time::timeout(
+        crate::worker::STOP_GRACE,
+        shared.slots.acquire(session.agent()),
+    );
     let mut lease = gate.await.map_err(|_| conflict(RUNNING))?;
     if (lease.loaded().as_ref()).is_some_and(|loaded| loaded.hold.count() > 0) {
         return Err(conflict(RUNNING));
     }
-    let cut = shared.store.preview_cut(session, request.point).await?;
+    let cut = shared
+        .store
+        .preview_cut(session.agent(), request.point)
+        .await?;
     if (cut.path_version, cut.last_seq) != (request.path_version, request.last_seq) {
         return Err(conflict(
             "the Session went on since you looked; look at what would change again",
@@ -188,7 +199,10 @@ async fn apply(shared: &View, request: &mut SessionRewind) -> Result<Value, SeiE
     }
     let moved = async {
         // The process that ended and the restored code may each have left a record.
-        let Cut { last_seq, .. } = shared.store.preview_cut(session, request.point).await?;
+        let Cut { last_seq, .. } = shared
+            .store
+            .preview_cut(session.agent(), request.point)
+            .await?;
         request.last_seq = last_seq;
         (shared.store.rewind_session(&StoreCaller::Host, request)).await
     };

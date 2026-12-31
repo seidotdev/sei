@@ -25,6 +25,7 @@ mod feed;
 mod files;
 mod folder;
 mod followup;
+mod forest;
 mod gates;
 mod lead;
 mod wording;
@@ -166,7 +167,7 @@ pub enum StoreError {
     NotACut(i64),
     #[error("{0}; the Session cannot go back there itself, but a fork can start there")]
     ForkOnly(String),
-    #[error("what is in force in this Session does not fit into another thread")]
+    #[error("what is in force in this Session does not fit into another native session")]
     ContextTooLarge,
     #[error("this conversation is too long to be taken over or written out in one piece")]
     ConversationTooLarge,

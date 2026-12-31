@@ -3,7 +3,7 @@
 //! What was done and accepted stays as it is on record.
 use super::{
     Result, StoreError, bots, branch, deliveries, graph, project::NOW, queue, race, results,
-    runs::against,
+    runs::against, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -130,7 +130,7 @@ pub(super) fn plan(
                 title: r.get(1)?,
                 project_id: id(2)?.and_then(|id| id.parse().ok()),
                 goal_id: id(6)?.and_then(|id| id.parse().ok()),
-                was_in: id(3)?.and_then(|id| id.parse().ok()),
+                was_in: id(3)?.and_then(|id| session::named(&id)),
                 session_id: None,
                 workspace_id: id(4)?.and_then(|id| id.parse().ok()),
                 lead: None,
@@ -205,8 +205,8 @@ fn unfit(
             "it is gone",
         ),
         (
-            "a.parent_agent_id IS NOT ?4",
-            "another Bot leads the new work",
+            "a.parent_agent_id IS NOT ?4 OR a.legacy_isolated=1",
+            "the Bot that leads the new work did not make it",
         ),
         (
             &format!("EXISTS({OPEN})"),
@@ -280,7 +280,7 @@ pub(super) fn begin(
     if let (Some(session), Some(workspace)) = (plan.session_id, plan.workspace_id) {
         tx.execute(
             "UPDATE work_items SET bound_agent_id=?,workspace_id=? WHERE id=?",
-            (session.to_string(), workspace.to_string(), own),
+            (session.agent().to_string(), workspace.to_string(), own),
         )?;
     }
     Ok(())
@@ -300,7 +300,7 @@ pub(super) fn led_to(db: &Connection, from: &str) -> Result<Vec<LedTo>> {
             title: r.get(1)?,
             session_id: r
                 .get::<_, Option<String>>(2)?
-                .and_then(|id| id.parse().ok()),
+                .and_then(|id| session::named(&id)),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

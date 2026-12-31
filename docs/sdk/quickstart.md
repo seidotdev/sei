@@ -42,7 +42,7 @@ When a device loses a right or is revoked, all its connections end at once, so a
 
 ### Versions
 
-Sei understands the current protocol version and the one before it. When a client and a Space are too far apart, the connection is refused, and the message says which side to upgrade.
+The current protocol version is 2, and Sei takes no earlier one: before it, a Session had the ID of its agent. When a client and a Space are too far apart, the connection is refused, and the message says which side to upgrade.
 
 ## Web page
 
@@ -423,7 +423,7 @@ If your application does not know whether something was done, say so with the co
 - **`409` says that it was not typed**, or that nobody knows how much of it was. Then look at the screen first.
 - **What you type belongs to the view you typed it in.** When you follow the terminal again you get a new `input`, and the old one types nothing any more.
 
-**Read a file.** The query `file.open` opens the full content of an event, with the same `agent_id` and `event_id` as in [`sei diary`](../cli/commands.md). With `attachment` it opens a file that went with that message, counted from `0`. It answers with a `resource_id`, `byte_length` and `sha256`. Then get it, all at once or in parts:
+**Read a file.** The query `file.open` opens the full content of an event, with the same `session_id` and `event_id` as in [`sei diary`](../cli/commands.md). With `attachment` it opens a file that went with that message, counted from `0`. It answers with a `resource_id`, `byte_length` and `sha256`. Then get it, all at once or in parts:
 
 ```bash
 curl --unix-socket ~/.sei/daemon.sock http://sei/resources/<resource_id> -H 'Range: bytes=1048576-'

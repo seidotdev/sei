@@ -19,7 +19,7 @@ pub(super) async fn at_work(shared: &Shared) -> Result<HashSet<AgentId>, SeiErro
     let stops = shared.store.stops().await?;
     Ok((stops.iter().flat_map(|stop| &stop.turns))
         .filter(|turn| turn.state == "stopping")
-        .map(|turn| turn.session_id)
+        .map(|turn| turn.session_id.agent())
         .collect())
 }
 
@@ -84,10 +84,11 @@ pub(super) async fn enforce(
         }
     }
     let of = |surface: &sei_types::schema::WorkspaceSurface| -> Option<AgentId> {
-        surface.meta_json.as_ref()?["session_id"]
+        let session: SessionId = surface.meta_json.as_ref()?["session_id"]
             .as_str()?
             .parse()
-            .ok()
+            .ok()?;
+        Some(session.agent())
     };
     let mut screens = HashSet::new();
     for session in shared.workspaces.terminals.list().iter().filter_map(of) {
@@ -179,7 +180,7 @@ pub(super) async fn status(view: &View) -> Result<Value, SeiError> {
     let live = view.live.lock().unwrap();
     for turn in stops.iter_mut().flat_map(|stop| &mut stop.turns) {
         if turn.state == "stopping" {
-            let frozen = (live.get(&turn.session_id))
+            let frozen = (live.get(&turn.session_id.agent()))
                 .is_some_and(|turn| turn.frozen.load(Ordering::Relaxed));
             turn.state = if frozen { "frozen" } else { "unconfirmed" }.into();
         }

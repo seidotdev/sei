@@ -22,7 +22,9 @@ pub async fn answer(
     (home, redactor): (&Path, &Arc<Redactor>),
     asked: &Value,
 ) -> Result<Value, SeiError> {
-    let me = store.bots(Some(&session.session_id.to_string())).await?;
+    let me = store
+        .bots(Some(&session.session_id.agent().to_string()))
+        .await?;
     if !me.iter().any(|bot| bot.slug == "sei") {
         return Err(invalid("only @sei keeps the Space in order"));
     }
@@ -46,7 +48,7 @@ pub async fn answer(
                     let [only] = found.as_slice() else {
                         return Err(invalid("name a Bot as `@name`, or a Session by its ID"));
                     };
-                    only.session_id
+                    only.session_id.agent()
                 }
             };
             let question = redactor.all(text("question")).text;
@@ -110,7 +112,7 @@ async fn status(store: &StorePool, home: &Path) -> Result<Value, SeiError> {
         .map(|card| (card.session_id, card.details["again"] == true))
         .collect();
     let bots = store.bots(None).await?.into_iter().map(|bot| {
-        let id = Some(bot.id.to_string());
+        let id = Some(bot.id.into());
         let failed = failing.iter().find(|(of, _)| *of == id);
         json!({
             "bot": format!("@{}", bot.slug), "state": bot.status, "paused": bot.paused_at.is_some(),

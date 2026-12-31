@@ -586,7 +586,7 @@ pub(super) fn view(db: &Connection, task: &str) -> Result<RaceView> {
             task_id: task.clone(),
             harness: choice.provider.clone(),
             model: choice.model.clone(),
-            session_id: row.session.and_then(|id| id.parse().ok()),
+            session_id: row.session.as_deref().and_then(session::named),
             workspace_id: row.workspace.and_then(|id| id.parse().ok()),
             verdict: verdict.into(),
             reason,

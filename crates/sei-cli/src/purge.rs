@@ -168,7 +168,7 @@ fn show(review: &Value, vendor: bool) {
     } else {
         eprintln!(
             "This permanently empties all that {} wrote itself: {} events and {} archives.",
-            text(&scope["agent"]),
+            crate::session_of(&text(&scope["agent"])),
             review["events"],
             all(&scope["seals"]).count()
         );
@@ -184,7 +184,7 @@ fn show(review: &Value, vendor: bool) {
             );
         }
     }
-    eprintln!("\nThese can read it now. Each goes on without it, in a new harness thread:");
+    eprintln!("\nThese can read it now. Each goes on without it, in a new native session:");
     for reader in all(&review["readers"]) {
         eprintln!(
             "  {}  {}",
@@ -197,7 +197,7 @@ fn show(review: &Value, vendor: bool) {
             "\nThis stays, because these forks still read it; --shared empties that part too:"
         );
         for fork in all(&scope["kept_for"]) {
-            eprintln!("  {}", text(fork));
+            eprintln!("  {}", crate::session_of(&text(fork)));
         }
     }
     eprintln!("\nWhat it does not reach:");

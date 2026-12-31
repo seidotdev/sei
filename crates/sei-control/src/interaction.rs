@@ -403,6 +403,7 @@ const COMMANDS: &[&str] = &[
     "agent.queue_move",
     "agent.queue_recall",
     "agent.queue_resume",
+    "agent.queue_send",
     "agent.rewind",
     "agent.send",
     "agent.steer",

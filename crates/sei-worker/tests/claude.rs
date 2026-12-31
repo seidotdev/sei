@@ -39,7 +39,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, tokio::sync::mpsc::UnboundedRece
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.py"),
         cwd: dir.join("work"),
         prompt: prompt.into(),
-        resume_thread_id: None,
+        resume_native_session_id: None,
         env: clean_env(host, &["FAKE_TURNS_LOG".into()], "run-1"),
         policy: Policy::default(),
         limits: TurnLimits::default(),
@@ -307,9 +307,13 @@ async fn a_prompt_with_an_unknown_fate_is_not_sent_again_and_a_lost_session_gets
 
     fs::write(log(dir.path()) + ".refuse", "").unwrap();
     let (mut turn, _outs) = spec(dir.path(), "fake:edit");
-    turn.resume_thread_id = outcome.thread_id;
+    turn.resume_native_session_id = outcome.native_session_id;
     let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
-    assert_eq!(outcome.not_sent, Some(NotSent::ThreadGone), "{outcome:?}");
+    assert_eq!(
+        outcome.not_sent,
+        Some(NotSent::NativeSessionGone),
+        "{outcome:?}"
+    );
     let prompts: Vec<_> = sent(dir.path())
         .into_iter()
         .filter(|s| s.starts_with("prompt:"))

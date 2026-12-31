@@ -29,7 +29,7 @@ pub struct Config {
     pub offline: bool,
     /// The IANA zone days are counted in, such as `Europe/Paris`; this machine's by default.
     pub time_zone: Option<String>,
-    /// Start a new vendor thread once a turn ends with this many tokens in the model's context,
+    /// Start a new native session once a turn ends with this many tokens in the model's context,
     /// such as where its price goes up.
     pub context_limit_tokens: Option<u32>,
     /// Archive the history of a Task's Session this long after its last run, 30 days by default.

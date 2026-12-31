@@ -85,8 +85,11 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
             return Ok(());
         };
         if let Some((session, prompt)) = shared.store.dispatch(next.queue_item_id).await? {
-            let turn =
-                crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+            let turn = crate::live::Turn::new(
+                session.session_id.agent(),
+                session.physical_session_id,
+                false,
+            );
             if let Some(lent) = shared.loans.of(next.queue_item_id).await {
                 let _ = turn.lent.set(lent);
             }
@@ -190,6 +193,12 @@ pub(super) async fn send_with(
         return Err(invalid("only a message to a Bot says what it is about"));
     }
     let harness = summary.provider.clone();
+    if steer && harness != "codex" {
+        return Err(error(
+            ErrorCode::Conflict,
+            "nothing was sent: this harness takes no input during a turn; send it without `steer` to open the next one",
+        ));
+    }
     let lease = match params["tools"].as_str() {
         None => None,
         Some(_) if !a_bot || steer => {
@@ -208,7 +217,7 @@ pub(super) async fn send_with(
         return Err(invalid("the input is empty"));
     }
     if in_panel.is_none() && harness.starts_with(sei_types::policy::AGENT) {
-        in_panel = drafts::along(shared, session, &params["panels"]).await?;
+        in_panel = drafts::along(shared, session.agent(), &params["panels"]).await?;
     }
     if harness.starts_with(sei_types::policy::AGENT) && !params["offers"].is_null() {
         let tools = calls::offered(shared.caller, &params["offers"])?;
@@ -217,7 +226,7 @@ pub(super) async fn send_with(
     let said = match a_bot {
         // The words are of the panel.
         true if in_panel.is_none() => {
-            let bot = bots::one(shared, &session.to_string()).await?;
+            let bot = bots::one(shared, &session.agent().to_string()).await?;
             about(shared, &bot, &params["about"], &stored).await?
         }
         _ => About::Same,
@@ -244,7 +253,7 @@ pub(super) async fn send_with(
             Caller::Local(peer) => InputOrigin::LocalUser(peer),
             Caller::Device(device) => InputOrigin::Device(device),
         },
-        steer: steer && harness == "codex",
+        steer,
         turn,
         attended: attended(params) && matches!(shared.caller, Caller::Local(_)),
     };
@@ -253,32 +262,17 @@ pub(super) async fn send_with(
         Some(_) => Some(shared.loans.items.lock().await),
         None => None,
     };
-    let entry = (shared.store.enqueue_about(&input, &said).await).map_err(|e| match e.code {
-        ErrorCode::Conflict if turn.is_some() => error(
-            ErrorCode::Conflict,
-            "that turn is over, so nothing was sent; it is not given to another turn",
-        ),
-        _ => explain(e, CANNOT_CONTINUE),
-    })?;
+    let entry = (shared.store.enqueue_about(&input, &said).await).map_err(|e| explain(e, CANNOT_CONTINUE))?;
     if let Some((items, lease)) = lent.as_mut().zip(lease) {
         items.insert(entry.queue_item_id, lease);
     }
     drop(lent);
     if !a_bot {
-        remember(shared, params, session);
+        remember(shared, params, session.agent());
     }
-    let now = entry.urgency == QueueItemUrgency::Steer;
-    nudge(shared, session);
-    pump(shared, session);
+    nudge(shared, session.agent());
+    pump(shared, session.agent());
     let mut result = json!(entry);
-    if steer && !now {
-        result["next_turn"] = json!(if harness == "codex" {
-            "no turn is running that this could go to, so it opens the next one"
-        } else {
-            "this harness takes no input during a turn, so it opens the next one; the running \
-             turn goes on"
-        });
-    }
     result["redacted"] = json!(stored != content);
     Ok(result)
 }
@@ -287,7 +281,9 @@ pub(super) async fn send_with(
 pub(super) async fn list(shared: &View, params: &Value) -> Result<Value, SeiError> {
     let session = session(shared, params).await?;
     if params["queue_item_id"].is_null() {
-        return Ok(json!({ "session_id": session, "items": shared.store.queue(session).await? }));
+        return Ok(
+            json!({ "session_id": SessionId::from(session), "items": shared.store.queue(session).await? }),
+        );
     }
     Ok(json!(item(shared, params, Some(session)).await?))
 }
@@ -368,7 +364,7 @@ pub(super) async fn reorder(shared: &View, params: &Value) -> Result<Value, SeiE
         (Value::Null, false) => None,
         (Value::Null, true) => shared
             .store
-            .queue(entry.session_id)
+            .queue(entry.session_id.agent())
             .await?
             .into_iter()
             .map(|e| (e.queue_item_id, e.status))
@@ -408,7 +404,24 @@ pub(super) async fn steer(shared: &View, params: &Value) -> Result<Value, SeiErr
         ),
         _ => e,
     })?;
-    nudge(shared, entry.session_id);
+    nudge(shared, entry.session_id.agent());
+    shared.queues.send_replace(());
+    Ok(json!(entry))
+}
+
+/// Send guidance that its turn did not take as a message of its own.
+pub(super) async fn send_draft(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let entry = item(shared, params, None).await?;
+    let entry = (shared.store.send_draft(entry.queue_item_id).await).map_err(|e| match e.code {
+        ErrorCode::Conflict => error(
+            ErrorCode::Conflict,
+            "nothing changed: only guidance that certainly did not reach its turn can be sent as a message of its own",
+        ),
+        _ => e,
+    })?;
+    let session = entry.session_id.agent();
+    nudge(shared, session);
+    pump(shared, session);
     shared.queues.send_replace(());
     Ok(json!(entry))
 }
@@ -441,25 +454,26 @@ pub(super) async fn resume(shared: &View, params: &Value) -> Result<Value, SeiEr
             recalled.push(shared.store.recall(entry.queue_item_id).await?);
         }
         shared.queues.send_replace(());
-        return Ok(json!({ "session_id": session, "recalled": recalled }));
+        return Ok(json!({ "session_id": SessionId::from(session), "recalled": recalled }));
     }
     if attended(params) {
         shared.store.close_circuit(session).await?;
     }
     // Say now what would only pause it again.
-    if let Some(first) = queue.iter().find(waiting) {
+    let draft = |e: &&QueueEntry| e.urgency == QueueItemUrgency::Steer;
+    if let Some(first) = queue.iter().find(|e| waiting(e) && !draft(e)) {
         ready(shared, session, first).await?;
     }
     let items =
         (shared.store.resume_queue(session).await).map_err(|e| explain(e, CANNOT_CONTINUE))?;
     nudge(shared, session);
     pump(shared, session);
-    Ok(json!({ "session_id": session, "items": items }))
+    Ok(json!({ "session_id": SessionId::from(session), "items": items }))
 }
 
 async fn session(shared: &Shared, params: &Value) -> Result<AgentId, SeiError> {
     let target = params["target"].as_str().unwrap_or_default();
-    Ok(listener(&shared.store, target).await?.session_id)
+    Ok(listener(&shared.store, target).await?.session_id.agent())
 }
 
 pub(super) fn turn_id(turn: &Value) -> Result<Option<PhysicalSessionId>, SeiError> {
@@ -488,7 +502,7 @@ async fn item(shared: &View, params: &Value, of: Option<AgentId>) -> Result<Queu
         .await;
     let missing = || error(ErrorCode::InvalidParams, "no such input in this queue");
     match found {
-        Ok(entry) if of.is_none_or(|of| entry.session_id == of) => Ok(entry),
+        Ok(entry) if of.is_none_or(|of| entry.session_id == of.into()) => Ok(entry),
         Err(e) if e.code != ErrorCode::Conflict => Err(e),
         _ => Err(missing()),
     }

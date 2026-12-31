@@ -674,6 +674,7 @@ pub struct SegmentPath {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     pub id: AgentId,
+    pub session_id: SessionId,
     pub kind: AgentKind,
     pub workspace_id: Option<WorkspaceId>,
     pub project_id: Option<ProjectId>,
@@ -683,6 +684,7 @@ pub struct Agent {
     pub path_version: i64,
     pub execution_host_id: Option<HostId>,
     pub checkout_id: Option<CheckoutId>,
+    /// Who made it. This never changes.
     pub parent_agent_id: Option<AgentId>,
     pub fork_from_agent_id: Option<AgentId>,
     pub fork_at_seq: Option<i64>,
@@ -721,7 +723,6 @@ pub struct PhysicalSession {
     pub account_ref: Option<String>,
     pub host_id: Option<HostId>,
     pub native_session_id: Option<String>,
-    pub native_thread_id: Option<String>,
     pub handoff_strategy: Option<PhysicalSessionHandoffStrategy>,
     pub handoff_summary: Option<String>,
     pub status: PhysicalSessionStatus,

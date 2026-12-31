@@ -191,7 +191,7 @@ mod tests {
         let mut link = Link::open("web").unwrap();
         assert!(link.ask("m", json!({}), None).is_err(), "it is not open");
         assert_eq!(said(&mut link)[0]["method"], "session.hello");
-        let ready = ready(1);
+        let ready = ready(crate::rpc::PROTOCOL_VERSION);
         for byte in &ready[..ready.len() - 1] {
             link.hear(&[*byte]);
             assert!(link.happened().unwrap().is_none());

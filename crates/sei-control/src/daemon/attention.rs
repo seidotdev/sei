@@ -87,7 +87,7 @@ pub(super) async fn guess(shared: &Arc<Shared>) -> Result<(), SeiError> {
 
 async fn guessed(shared: &Arc<Shared>, choice: &Choice, of: Guessable) -> Result<(), String> {
     let said = |e: SeiError| e.message;
-    if (shared.store.stopped(of.session_id).await).map_err(|e| e.to_string())? {
+    if (shared.store.stopped(of.session_id.agent()).await).map_err(|e| e.to_string())? {
         return Ok(());
     }
     let prompt = format!(
@@ -101,7 +101,7 @@ async fn guessed(shared: &Arc<Shared>, choice: &Choice, of: Guessable) -> Result
     prepared.map_err(said)?;
     let (cwd, limits) = aside::room(shared).map_err(said)?;
     let asked = aside::Asked {
-        about: of.session_id,
+        about: of.session_id.agent(),
         purpose: "guess",
         counts_for: Some(of.task_id),
         choice: choice.clone(),

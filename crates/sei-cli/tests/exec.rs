@@ -212,7 +212,7 @@ fn exec_delegates_a_session_that_edits_the_project_and_leaves_nothing_running() 
         result["session"]["session_id"]
             .as_str()
             .unwrap()
-            .starts_with("agt_")
+            .starts_with("ses_")
     );
     assert_eq!(result["outcome"]["end"]["status"], "completed");
     assert_eq!(result["outcome"]["changed_files"][0], "hello.txt");
@@ -574,7 +574,7 @@ fn session_stream(dir: &Path, nth: i64) -> (String, String, Vec<(String, serde_j
         )
         .unwrap();
     let mut query = db
-        .prepare("SELECT kind,payload_json,batch_end_stream_seq FROM timeline_events WHERE agent_id=? ORDER BY stream_seq")
+        .prepare("SELECT kind,payload_json,batch_end_stream_seq FROM timeline_events WHERE agent_id='agt_'||substr(?,5) ORDER BY stream_seq")
         .unwrap();
     let events = query
         .query_map([agent], |r| {
@@ -1076,7 +1076,7 @@ fn background_work_outlives_its_terminal_and_any_client_can_follow_detach_and_st
         String::from_utf8_lossy(&out.stderr)
     );
     let session = String::from_utf8(out.stdout).unwrap().trim().to_owned();
-    assert!(session.starts_with("agt_"), "{session}");
+    assert!(session.starts_with("ses_"), "{session}");
     wait_for("the turn to start", || turns(&log).len() == 1);
     // Two clients follow at once; each joins the live text from its snapshot.
     let follower = || {
@@ -1450,7 +1450,7 @@ fn stream_subscribe_validates_cursor_and_skips_stale_ephemeral_deltas() {
         let db = rusqlite::Connection::open(home.join("sei.db")).unwrap();
         let head: i64 = db
             .query_row(
-                "SELECT head_segment_id FROM agents WHERE id=?",
+                "SELECT head_segment_id FROM agents WHERE id='agt_'||substr(?,5)",
                 [&session],
                 |r| r.get(0),
             )
@@ -1469,7 +1469,7 @@ fn stream_subscribe_validates_cursor_and_skips_stale_ephemeral_deltas() {
             .unwrap();
         for to in [side, head] {
             db.execute(
-                "UPDATE agents SET head_segment_id=?,path_version=path_version+1 WHERE id=?",
+                "UPDATE agents SET head_segment_id=?,path_version=path_version+1 WHERE id='agt_'||substr(?,5)",
                 (to, &session),
             )
             .unwrap();
@@ -1499,9 +1499,12 @@ fn edit(home: &Path, sql: &str, param: &str) {
 /// Permanently erase one event as an Owner device holding an explicit grant.
 fn purge(home: &Path, session: &str, event: &str) {
     use sei_store::{PurgeStore, sqlite::StorePool};
+    use sei_types::id::SessionId;
     use sei_types::store::StoreCaller;
     let device = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
-    let grants = serde_json::json!([{"permission":"history.purge","target":{"agent":session}}]);
+    let session: SessionId = session.parse().unwrap();
+    let grants =
+        serde_json::json!([{"permission":"history.purge","target":{"agent":session.agent()}}]);
     edit(
         home,
         &format!(
@@ -1517,7 +1520,7 @@ fn purge(home: &Path, session: &str, event: &str) {
         member_id: "owner".into(),
     };
     let target = sei_types::store::PurgeTarget::Event {
-        agent: session.parse().unwrap(),
+        agent: session.agent(),
         event: event.parse().unwrap(),
     };
     tokio::runtime::Builder::new_current_thread()
@@ -2328,7 +2331,7 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     let down = r#"{"message":"offline","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}"#;
     let (code, said) = resume(&format!("fake:error {down}"), &[]);
     assert_eq!(code, 1);
-    assert!(said.contains("offline. The thread is kept"), "{said}");
+    assert!(said.contains("offline. The native session is kept"), "{said}");
     run_stop(dir.path(), &session);
     let (code, said) = resume("fake:edit again", &[]);
     assert_eq!(code, 0, "{said}");
@@ -2336,7 +2339,7 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     let threads = || {
         let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
         let mut rows = db
-            .prepare("SELECT native_thread_id||' '||status||' '||updated_at FROM physical_sessions WHERE provider='codex' ORDER BY ordinal")
+            .prepare("SELECT native_session_id||' '||status||' '||updated_at FROM physical_sessions WHERE provider='codex' ORDER BY ordinal")
             .unwrap();
         let rows = rows
             .query_map([], |r| r.get::<_, Option<String>>(0))
@@ -2793,7 +2796,7 @@ fn pi_edits_files_for_someone_at_a_terminal_and_runs_for_nobody_else() {
     let (code, shown) = at_terminal(run(&exec, write));
     assert_eq!(code, 0, "{shown}");
     assert_eq!(fs::read_to_string(repo.join("made.txt")).unwrap(), "by pi");
-    let from = shown.find("agt_").unwrap();
+    let from = shown.find("ses_").unwrap();
     let session = &shown[from..from + 30];
 
     // The same rule for going on, whoever started the Session.
@@ -3175,11 +3178,17 @@ fn guidance_a_harness_refuses_or_never_answers_for_is_said_so_and_not_sent_again
         let (_, list, _) = session(dir.path(), &["queue", "list", &id]);
         assert!(list.contains(verdict), "{list}");
         assert_eq!((steers(), turns(&log).len()), (1, 1));
+        // It goes out once more only because a person says so, and only if it surely never arrived.
+        let (code, _, said) = session(dir.path(), &["queue", "send", &item]);
+        assert_eq!(code, i32::from(mode == "mute"), "{said}");
+        wait_for("what becomes of it", || {
+            turns(&log).len() == 1 + usize::from(mode == "refuse")
+        });
     }
 }
 
 #[test]
-fn a_harness_that_takes_no_input_during_a_turn_gets_guidance_as_its_next_turn() {
+fn a_harness_that_takes_no_input_during_a_turn_is_given_no_guidance() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
     let log = dir.path().join("turns.log");
@@ -3201,13 +3210,20 @@ fn a_harness_that_takes_no_input_during_a_turn_gets_guidance_as_its_next_turn() 
             .count()
     };
     wait_for("the turn to start", || prompts() == 1);
-    let (code, item, said) = steer(dir.path(), &id, "fake:edit guidance", &[]);
-    assert_eq!(code, 0, "{said}");
+    let (code, _, said) = steer(dir.path(), &id, "fake:edit guidance", &[]);
     assert!(
-        said.contains("opens the next one; the running turn goes on"),
-        "{said}"
+        code == 1 && said.contains("nothing was sent"),
+        "{code}: {said}"
+    );
+    assert_eq!(
+        session(dir.path(), &["queue", "list", &id])
+            .1
+            .lines()
+            .count(),
+        0
     );
     assert!(live(dir.path(), &id));
+    let item = queued(dir.path(), &id, "fake:edit guidance");
     let line = line_of(dir.path(), &id, &item);
     assert!(
         line.contains("pending") && line.contains("not sent"),
@@ -3738,7 +3754,7 @@ fn daemon_status(dir: &Path) -> serde_json::Value {
 fn facts(dir: &Path, session: &str) -> Vec<(String, serde_json::Value)> {
     let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
     let mut query = db
-        .prepare("SELECT kind,payload_json,stream_seq FROM timeline_events WHERE agent_id=? ORDER BY stream_seq")
+        .prepare("SELECT kind,payload_json,stream_seq FROM timeline_events WHERE agent_id='agt_'||substr(?,5) ORDER BY stream_seq")
         .unwrap();
     let rows = query.query_map([session], |r| {
         let payload: String = r.get(1)?;
@@ -4268,7 +4284,7 @@ fn sei_diary_read_enforces_pagination_and_blocks_unauthorized_cross_agent_access
     let theirs = facts_of(dir.path(), &other);
     refused(
         "sei_diary_read",
-        serde_json::json!({ "agent_id": other }),
+        serde_json::json!({ "session_id": other }),
         "SCOPE_FORBIDDEN",
     );
     refused(
@@ -4332,7 +4348,7 @@ fn sei_diary_read_enforces_pagination_and_blocks_unauthorized_cross_agent_access
 fn facts_of(dir: &Path, session: &str) -> String {
     let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
     db.query_row(
-        "SELECT id FROM timeline_events WHERE agent_id=? AND kind='message.user' ORDER BY seq",
+        "SELECT id FROM timeline_events WHERE agent_id='agt_'||substr(?,5) AND kind='message.user' ORDER BY seq",
         [session],
         |r| r.get(0),
     )
@@ -4533,7 +4549,7 @@ fn offline_export_and_import_native_enforces_loss_manifest_and_no_clobber() {
     let db = || rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
     let how: String = db()
         .query_row(
-            "SELECT handoff_strategy FROM physical_sessions WHERE agent_id=?",
+            "SELECT handoff_strategy FROM physical_sessions WHERE agent_id='agt_'||substr(?,5)",
             [&id],
             |r| r.get(0),
         )
@@ -4548,7 +4564,7 @@ fn offline_export_and_import_native_enforces_loss_manifest_and_no_clobber() {
     // An erased side of a tool call stays erased, and the other side is not left alone.
     let event: String = db()
         .query_row(
-            "SELECT id FROM timeline_events WHERE agent_id=? AND kind='tool.call' ORDER BY seq LIMIT 1",
+            "SELECT id FROM timeline_events WHERE agent_id='agt_'||substr(?,5) AND kind='tool.call' ORDER BY seq LIMIT 1",
             [&id],
             |r| r.get(0),
         )

@@ -469,7 +469,7 @@ impl Desk {
         let (said, heard) = mpsc::unbounded_channel();
         Self {
             shared: shared.clone(),
-            session: session.session_id,
+            session: session.session_id.agent(),
             turn: session.physical_session_id,
             project,
             said,

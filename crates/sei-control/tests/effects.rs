@@ -209,7 +209,7 @@ async fn fixture(space: &Path) -> (StorePool, AgentId, EffectIntent) {
         launch: json!({}),
     };
     let run = store.run_task(host, &run).await.unwrap();
-    let agent_id = run.session.session_id;
+    let agent_id = run.session.session_id.agent();
     db(space)
         .execute(
             "INSERT INTO standing_grants(id,bot_id,scope,model,grant_kind,policy_json,granted_by_member,expires_at,created_at)
@@ -501,7 +501,10 @@ async fn what_does_not_stop_in_time_is_reported_and_stays_open() {
         told.set(told.get() + 1);
     });
     let left = left.await.unwrap();
-    assert_eq!(left, [json!({ "work_item_id": task, "session_id": agent })]);
+    assert_eq!(
+        left,
+        [json!({ "work_item_id": task, "session_id": sei_types::id::SessionId::from(agent) })]
+    );
     assert!(told.get() > 1);
     let view = store.work_items(Some(task)).await.unwrap().remove(0);
     assert_eq!(

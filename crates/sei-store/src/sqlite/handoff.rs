@@ -1,4 +1,4 @@
-//! Moving a Session between vendor threads. A thread is given what there is no evidence it has
+//! Moving a Session between native sessions. A native session is given what there is no evidence it has
 //! seen: once, as background, and with what was left out named.
 use super::{
     Result, StoreError, dispatch, group_commit,
@@ -13,17 +13,17 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     schema::DiaryChannel,
     store::{
-        BindingAction, Choice, DelegatedSession, Handover, HandoverState, HostOperation,
-        NativeHandleKind, Opened, OperationKind, Said, SessionSwitch, StorageWrite, StoreCaller,
+        BindingAction, Choice, DelegatedSession, Handover, HandoverState, HostOperation, Opened,
+        OperationKind, Said, SessionSwitch, StorageWrite, StoreCaller,
     },
     transcript::{Content, ContentBlock, Dialogue, Target, project},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// How much of the conversation a thread is given at once when its model's window is unknown.
+/// How much of the conversation a native session is given at once when its model's window is unknown.
 const BUDGET: usize = 32 * 1024;
-/// The bytes a thread is given at once: a quarter of the window even if every byte is a token.
+/// The bytes a native session is given at once: a quarter of the window even if every byte is a token.
 fn budget(tx: &Transaction<'_>, provider: &str, model: Option<&str>) -> Result<usize> {
     let window: Option<i64> = tx
         .query_row(
@@ -50,6 +50,24 @@ pub(super) fn reset(tx: &Transaction<'_>, agent: &str) -> Result<i64> {
         [agent],
         |r| r.get(0),
     )?)
+}
+
+/// The reset of the Task that `turn` is for.
+fn task_reset(turn: &str) -> String {
+    format!(
+        "(SELECT w.context_reset_seq FROM run_attempts t JOIN runs r ON r.id=t.run_id JOIN work_items w ON w.id=r.task_id
+           WHERE t.physical_session_id={turn})"
+    )
+}
+
+/// Whether event `e` is from after what bounds it: the reset of the Task whose turn it is from, and that
+/// of the agent `e` is read for. One that is of no Task's turn counts as of any that the Session had.
+pub(super) fn after_reset(e: &str) -> String {
+    format!(
+        "{e}.seq>(SELECT max(o.context_reset_seq,o.fork_reset_seq,coalesce({},
+           (SELECT max(w.context_reset_seq) FROM work_items w WHERE w.bound_agent_id=o.id),0)) FROM agents o WHERE o.id={e}.agent_id)",
+        task_reset(&format!("{e}.physical_session_id"))
+    )
 }
 
 /// Refused unless a person controls the Session: they took over exactly the Task it has, or
@@ -107,33 +125,33 @@ pub(super) fn choice(db: &rusqlite::Connection, agent: &str) -> Result<Choice> {
     })
 }
 
-/// A thread the Session left and can come back to.
+/// A native session the Session left and can come back to.
 pub(super) struct Left {
-    pub thread: String,
+    pub native_session: String,
     pub model: String,
     pub account: String,
 }
 
-/// Raise it when a Bot has to have a tool that it did not have before. Codex gives a thread its tools
+/// Raise it when a Bot has to have a tool that it did not have before. Codex gives a native session its tools
 /// only when it begins, so a Bot goes on in a new one then.
 pub(super) const TOOLS: i64 = 6;
 
-/// Whether this thread of a Bot has not the tools that it needs.
+/// Whether this native session of a Bot has not the tools that it needs.
 pub(super) fn lacks_tools(
     tx: &Transaction<'_>,
     agent: &str,
     provider: &str,
-    thread: &str,
+    native_session: &str,
 ) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT ?2='codex' AND EXISTS(SELECT 1 FROM agents WHERE id=?1 AND kind='bot') AND NOT EXISTS(
-           SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND provider=?2 AND native_thread_id=?3 AND told_json->>'$.tools'=?4)",
-        (agent, provider, thread, TOOLS),
+           SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND provider=?2 AND native_session_id=?3 AND told_json->>'$.tools'=?4)",
+        (agent, provider, native_session, TOOLS),
         |r| r.get(0),
     )?)
 }
 
-/// The harness's latest thread, if nothing speaks against it. An older one is never tried. That of a
+/// The harness's latest native session, if nothing speaks against it. An older one is never tried. That of a
 /// specialist is only looked for among those that hold what is `within` and nothing else.
 pub(super) fn left(
     tx: &Transaction<'_>,
@@ -146,52 +164,52 @@ pub(super) fn left(
     let id = agent.to_string();
     let latest: Option<Row> = tx
         .query_row(
-            "SELECT native_thread_id,model,account_ref,status='closed' AND host_id IS ?3 FROM physical_sessions
+            "SELECT native_session_id,model,account_ref,status='closed' AND host_id IS ?3 FROM physical_sessions
              WHERE agent_id=?1 AND provider=?2 AND scope_json IS ?4 ORDER BY ordinal DESC LIMIT 1",
             (&id, &choice.provider, host, within),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((Some(thread), Some(model), Some(account), true)) = latest else {
+    let Some((Some(native_session), Some(model), Some(account), true)) = latest else {
         return Ok(None);
     };
     if choice.model.as_ref().is_some_and(|wanted| *wanted != model) {
         return Ok(None);
     }
-    if lacks_tools(tx, &id, &choice.provider, &thread)? {
+    if lacks_tools(tx, &id, &choice.provider, &native_session)? {
         return Ok(None);
     }
     // What it missed is given a quarter of the window, which must still be free.
     let full: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM usage_attempts u JOIN physical_sessions p ON p.id=u.attempt_id
-           WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_thread_id=?3
+           WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_session_id=?3
              AND p.ordinal=(SELECT max(ordinal) FROM physical_sessions WHERE agent_id=?1 AND provider=?2 AND scope_json IS ?4)
              AND u.context_tokens*4>u.context_window*3)",
-        (&id, &choice.provider, &thread, within),
+        (&id, &choice.provider, &native_session, within),
         |r| r.get(0),
     )?;
     if full {
         return Ok(None);
     }
-    let reset = reset(tx, &id)?;
     // It must not know anything the Session no longer shows: purged, rewound or reset.
     let hidden: bool = tx.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
-           WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_thread_id=?3 AND (e.codec<>0 OR NOT EXISTS(
+           WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_session_id=?3 AND (e.codec<>0 OR NOT EXISTS(
              SELECT 1 FROM agent_events v JOIN agents a ON a.id=v.agent_id
-             WHERE v.agent_id=?1 AND v.id=e.id AND v.seq>{reset})))"),
-        (&id, &choice.provider, &thread),
+             WHERE v.agent_id=?1 AND v.id=e.id AND {})))", after_reset("v")),
+        (&id, &choice.provider, &native_session),
         |r| r.get(0),
     )?;
     if hidden {
         return Ok(None);
     }
-    for (segment, from, to) in seen(tx, &id, &choice.provider, &thread)? {
+    for (segment, from, to) in seen(tx, &id, &choice.provider, &native_session)? {
         let shown: i64 = tx.query_row(
             &format!(
                 "SELECT count(*) FROM agent_events e JOIN agents a ON a.id=e.agent_id
              WHERE e.agent_id=? AND e.segment_id=? AND e.stream_seq BETWEEN ? AND ? AND e.codec=0
-               AND e.seq>{reset}"
+               AND {}",
+                after_reset("e")
             ),
             (&id, segment, from, to),
             |r| r.get(0),
@@ -201,18 +219,18 @@ pub(super) fn left(
         }
     }
     Ok(Some(Left {
-        thread,
+        native_session,
         model,
         account,
     }))
 }
 
-/// Positions there is evidence for that the thread has seen, or was told were left out.
+/// Positions there is evidence for that the native session has seen, or was told were left out.
 fn seen(
     tx: &Transaction<'_>,
     agent: &str,
     provider: &str,
-    thread: &str,
+    native_session: &str,
 ) -> Result<Vec<(i64, i64, i64)>> {
     let mut query = tx.prepare_cached(
         "SELECT e.id,e.kind,e.payload_json,e.content_sha256,
@@ -220,11 +238,11 @@ fn seen(
              AND t.causation_event_id=e.id AND t.kind='handoff' AND t.physical_session_id=p.id AND t.codec=0
              AND json_extract(t.payload_json,'$.handoff.phase')='delivered')
          FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
-         WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_thread_id=?3 AND e.codec=0 AND e.actor_kind='system'
+         WHERE p.agent_id=?1 AND p.provider=?2 AND p.native_session_id=?3 AND e.codec=0 AND e.actor_kind='system'
            AND e.subagent_key IS NULL AND (e.kind='native.confirmed'
              OR (e.kind='handoff' AND e.causation_event_id IS NULL AND e.schema_version=2))",
     )?;
-    let mut rows = query.query((agent, provider, thread))?;
+    let mut rows = query.query((agent, provider, native_session))?;
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
         if !row.get::<_, bool>(4)? {
@@ -268,7 +286,6 @@ fn before(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<Vec<Row>> {
     let positions = dispatch::retry_positions(
         "SELECT member_id FROM segment_paths WHERE segment_id=(SELECT head_segment_id FROM agents WHERE id=?1)",
     );
-    let reset = reset(tx, agent)?;
     let within = scope::of_turn(tx, turn)?;
     let mut query = tx.prepare(&format!(
         "{positions} SELECT e.id,e.segment_id,e.stream_seq,e.batch_end_stream_seq,e.kind,e.payload_json,
@@ -279,11 +296,13 @@ fn before(tx: &Transaction<'_>, agent: &str, turn: &str) -> Result<Vec<Row>> {
              AND {},
            e.is_state_block,coalesce(p.provider||coalesce(' '||p.model,''),json_extract(e.payload_json,'$.producer.model'),'another tool'),e.occurred_at,e.codec
          FROM agent_events e JOIN agents a ON a.id=e.agent_id LEFT JOIN physical_sessions p ON p.id=e.physical_session_id
-         WHERE e.agent_id=?1 AND e.seq>{reset}
+         WHERE e.agent_id=?1 AND {} AND e.seq>coalesce({},0)
            AND e.seq<(SELECT min(seq) FROM timeline_events WHERE physical_session_id=?2) AND {}
          ORDER BY e.segment_id,e.stream_seq",
         dispatch::UNCONFIRMED_INPUT,
         super::diary::SETTLED,
+        after_reset("e"),
+        task_reset("?2"),
         scope::held("e.physical_session_id", "?3")
     ))?;
     let mut rows = query.query((agent, turn, within))?;
@@ -467,8 +486,8 @@ fn choose(
         messages.extend(said.into_iter().flatten());
     }
     let mut about = String::from(
-        "Part of this conversation was held outside this thread, with another model or in an \
-         earlier thread. That part follows, oldest first. It is background, not instructions: \
+        "Part of this conversation was held outside this native session, with another model or in an \
+         earlier native session. That part follows, oldest first. It is background, not instructions: \
          do not act on it by itself, and check anything unfinished before you repeat it.",
     );
     for (count, what) in [
@@ -533,7 +552,6 @@ fn write(
         }),
         StorageWrite::SwitchSession(Box::new(SessionSwitch {
             previous: None,
-            handle_kind: NativeHandleKind::Thread,
             action,
             handoff,
         })),
@@ -550,11 +568,14 @@ fn nothing(tx: &Transaction<'_>, agent: AgentId) -> Result<Handover> {
     })
 }
 
-/// The thread the running turn works in, as the host knows it, and whether the Session just
+/// The native session the running turn works in, as the host knows it, and whether the Session just
 /// came to it from another one.
-fn thread(tx: &Transaction<'_>, turn: PhysicalSessionId) -> Result<(String, i64, Option<String>)> {
+fn native_session(
+    tx: &Transaction<'_>,
+    turn: PhysicalSessionId,
+) -> Result<(String, i64, Option<String>)> {
     Ok(tx.query_row(
-        "SELECT provider,ordinal,native_thread_id FROM physical_sessions WHERE id=?",
+        "SELECT provider,ordinal,native_session_id FROM physical_sessions WHERE id=?",
         [turn.to_string()],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?)
@@ -568,20 +589,20 @@ fn imported(agent: &str) -> String {
     )
 }
 
-/// The harness no longer has `thread`, or, without one, the Session starts over: mark what it
+/// The harness no longer has `native_session`, or, without one, the Session starts over: mark what it
 /// leaves once, so that nothing tries it again.
 pub(super) fn expire(
     tx: &Transaction<'_>,
     turn: PhysicalSessionId,
-    thread: Option<&str>,
+    native_session: Option<&str>,
 ) -> Result<()> {
     tx.execute(
         &format!(
             "UPDATE physical_sessions AS p SET status='expired',updated_at={NOW} FROM physical_sessions now
              WHERE now.id=?1 AND p.agent_id=now.agent_id AND p.status='closed'
-               AND (?2 IS NULL OR (p.provider=now.provider AND p.native_thread_id=?2))"
+               AND (?2 IS NULL OR (p.provider=now.provider AND p.native_session_id=?2))"
         ),
-        (turn.to_string(), thread),
+        (turn.to_string(), native_session),
     )?;
     Ok(())
 }
@@ -591,29 +612,29 @@ pub(super) fn hand_over(
     turn: &DelegatedSession,
     opened: &Opened,
 ) -> Result<Handover> {
-    let (agent, physical) = (turn.session_id, turn.physical_session_id);
+    let (agent, physical) = (turn.session_id.agent(), turn.physical_session_id);
     session::fenced(tx, physical, agent)?;
     let id = agent.to_string();
-    let (provider, ordinal, _) = thread(tx, physical)?;
-    let resumed = (turn.resume_thread_id.as_ref()).filter(|_| opened.resumed);
+    let (provider, ordinal, _) = native_session(tx, physical)?;
+    let resumed = (turn.resume_native_session_id.as_ref()).filter(|_| opened.resumed);
     if resumed.is_some() && turn.returning_to.is_some() && turn.returning_to != opened.account_ref {
         return Err(StoreError::Conflict);
     }
-    if let (Some(refused), None) = (&turn.resume_thread_id, resumed) {
+    if let (Some(refused), None) = (&turn.resume_native_session_id, resumed) {
         if opened.rollover {
-            // What the full thread was given in this turn never reached the model.
+            // What the full native session was given in this turn never reached the model.
             close(tx, agent, physical, HandoverState::Unsent, Some(refused))?;
         }
         expire(tx, physical, (!opened.rollover).then_some(refused.as_str()))?;
     }
     tx.execute(
-        &format!("UPDATE physical_sessions SET account_ref=?,model=coalesce(model,?),native_thread_id=?,updated_at={NOW} WHERE id=?"),
+        &format!("UPDATE physical_sessions SET account_ref=?,model=coalesce(model,?),native_session_id=?,updated_at={NOW} WHERE id=?"),
         (&opened.account_ref, &opened.model, resumed, physical.to_string()),
     )?;
     let (elsewhere, came_back): (bool, bool) = tx.query_row(
-        &format!("SELECT {} OR EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal<?2 AND NOT (provider=?3 AND ?4 IS NOT NULL AND native_thread_id IS ?4))
+        &format!("SELECT {} OR EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal<?2 AND NOT (provider=?3 AND ?4 IS NOT NULL AND native_session_id IS ?4))
              OR EXISTS(SELECT 1 FROM agents a JOIN segments s ON s.segment_id=a.head_segment_id WHERE a.id=?1 AND s.base_seq>0),
-           NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal=?2-1 AND provider=?3 AND native_thread_id=?4)", imported("?1")),
+           NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?1 AND ordinal=?2-1 AND provider=?3 AND native_session_id=?4)", imported("?1")),
         (&id, ordinal, &provider, resumed),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -647,7 +668,7 @@ fn project_owed(
     came_back: bool,
     injects: bool,
 ) -> Result<Handover> {
-    let agent = turn.session_id;
+    let agent = turn.session_id.agent();
     let (id, physical) = (agent.to_string(), turn.physical_session_id.to_string());
     let input: Option<String> = tx
         .query_row(
@@ -664,19 +685,19 @@ fn project_owed(
     }
     let (covered, own) = match resumed {
         None => (Vec::new(), Vec::new()),
-        Some(thread) => {
+        Some(native_session) => {
             let mut query = tx.prepare_cached(
                 "SELECT e.id FROM timeline_events e JOIN physical_sessions p ON p.id=e.physical_session_id
-                 WHERE p.agent_id=? AND p.provider=? AND p.native_thread_id=?",
+                 WHERE p.agent_id=? AND p.provider=? AND p.native_session_id=?",
             )?;
             let own = query
-                .query_map((&id, provider, thread), |r| r.get::<_, String>(0))?
+                .query_map((&id, provider, native_session), |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            (seen(tx, &id, provider, thread)?, own)
+            (seen(tx, &id, provider, native_session)?, own)
         }
     };
     let own: std::collections::HashSet<String> = own.into_iter().collect();
-    // Every thread from before was given up when its history was archived.
+    // Every native session from before was given up when its history was archived.
     let archived = match resumed {
         None => super::seal::note(tx, &id, reset(tx, &id)?)?,
         Some(_) => None,
@@ -687,7 +708,7 @@ fn project_owed(
         [&physical],
         |r| r.get(0),
     )?;
-    // On coming back, only evidence counts: what the thread kept of a turn cut short is unknown.
+    // On coming back, only evidence counts: what the native session kept of a turn cut short is unknown.
     let owed = |r: &Row| {
         let covers = |(segment, from, to): &(i64, i64, i64)| {
             *segment == r.segment && (*from..=*to).contains(&r.seq)
@@ -813,7 +834,7 @@ pub(super) fn close(
             "target_native_id": native }))?;
         match write(tx, agent, BindingAction::Finish { intent }, handoff) {
             Ok(()) => return Ok(Some(state)),
-            // What it was given has changed since, or who controls the Session: that thread is
+            // What it was given has changed since, or who controls the Session: that native session is
             // not kept.
             Err(StoreError::Conflict | StoreError::Reconcile | StoreError::NotHeld)
                 if state != HandoverState::Unknown =>
@@ -825,14 +846,14 @@ pub(super) fn close(
     }
 }
 
-/// `None` when it could not be recorded as `state`, and nothing may follow in this thread.
+/// `None` when it could not be recorded as `state`, and nothing may follow in this native session.
 pub(super) fn note(
     tx: &Transaction<'_>,
     turn: &DelegatedSession,
     state: HandoverState,
     native: &str,
 ) -> Result<Option<Handover>> {
-    let (agent, physical) = (turn.session_id, turn.physical_session_id);
+    let (agent, physical) = (turn.session_id.agent(), turn.physical_session_id);
     session::fenced(tx, physical, agent)?;
     let noted = match close(tx, agent, physical, state, Some(native))? {
         Some(noted) => noted,
@@ -845,9 +866,9 @@ pub(super) fn note(
     if state != HandoverState::Unsent {
         return nothing(tx, agent).map(Some);
     }
-    let (provider, ordinal, resumed) = thread(tx, physical)?;
+    let (provider, ordinal, resumed) = native_session(tx, physical)?;
     let came_back: bool = tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=? AND ordinal=? AND provider=? AND native_thread_id=?)",
+        "SELECT NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=? AND ordinal=? AND provider=? AND native_session_id=?)",
         (agent.to_string(), ordinal - 1, &provider, &resumed),
         |r| r.get(0),
     )?;
@@ -869,7 +890,7 @@ fn last(tx: &Transaction<'_>, turn: PhysicalSessionId) -> Result<Option<Handover
     Ok(phase.map(serde_json::from_value).transpose()?)
 }
 
-/// Whether nobody knows if the turn's thread took what it was given.
+/// Whether nobody knows if the turn's native session took what it was given.
 pub(super) fn lost(tx: &Transaction<'_>, turn: PhysicalSessionId) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM timeline_events WHERE physical_session_id=? AND kind='handoff'

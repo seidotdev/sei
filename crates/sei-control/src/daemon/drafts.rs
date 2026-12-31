@@ -84,7 +84,7 @@ impl Batches {
 pub(super) async fn may(shared: &Arc<Shared>, caller: Caller, panel: &PanelView) -> bool {
     let (method, mut about) = match panel.is.maker {
         Maker::Plugin { id, .. } => ("plugin.press", json!({ "plugin_id": id })),
-        Maker::Agent(id) => ("agent.send", json!({ "target": id })),
+        Maker::Agent(id) => ("agent.send", json!({ "target": SessionId::from(id) })),
     };
     view(shared, caller, method, &mut about).await.is_ok()
 }
@@ -275,7 +275,8 @@ pub(super) async fn allow(view: &View, params: &Value) -> Result<Value, SeiError
     let panel = there(&view.shared, view.caller, id).await?;
     let session = params["target"].as_str().unwrap_or_default();
     let session = listener(&view.store, session).await?.session_id;
-    if !matches!(panel.is.maker, Maker::Agent(of) if of == session) || !panel.is.wants_model {
+    if !matches!(panel.is.maker, Maker::Agent(of) if of == session.agent()) || !panel.is.wants_model
+    {
         return Err(invalid("nobody wants what is filled in in this panel"));
     }
     if params["allow"] == false {
@@ -376,7 +377,7 @@ pub(super) async fn list(view: &View, params: &Value) -> Result<Value, SeiError>
     let session = params["target"].as_str().unwrap_or_default();
     let session = listener(&view.store, session).await?.session_id;
     let mut all = Vec::new();
-    for panel in view.store.open_panels(session).await? {
+    for panel in view.store.open_panels(session.agent()).await? {
         let mut one = json!({ "panel_id": panel.id, "name": panel.is.name,
             "summary": panel.is.summary, "revision": panel.revision,
             "filled_in": panel.draft.is_some() });

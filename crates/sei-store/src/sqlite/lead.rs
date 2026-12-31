@@ -1,6 +1,6 @@
 //! Another Bot takes over what one has led. The work, its Sessions and what each Bot knows stay as
 //! they are, and no permission of the one before goes along.
-use super::{StoreError, StorePool, bots, duties, patrols, project::NOW};
+use super::{StoreError, StorePool, bots, duties, patrols, project::NOW, session};
 use rusqlite::{Connection, Transaction};
 use sei_types::{
     id::{AgentId, WorkItemId},
@@ -38,7 +38,7 @@ fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
                 title: r.get(2)?,
                 project_id: r.get(3)?,
                 revision: r.get(4)?,
-                session_id: r.get(5)?,
+                session_id: (r.get::<_, Option<String>>(5)?).and_then(|id| session::named(&id)),
                 running: r.get(6)?,
                 questions: r.get(7)?,
             };
@@ -102,16 +102,11 @@ pub(super) fn hand_over(tx: &Transaction<'_>, id: &str, to: AgentId, seen: &str)
     }
     let to = to.to_string();
     for one in &plan.moves {
-        // What came back to the one before and is not settled goes along by itself.
+        // What came back to the one before and is not settled goes along by itself. The Session stays
+        // where it was made.
         tx.execute(
             &format!("UPDATE work_items SET owner_agent_id=?,updated_at={NOW} WHERE id=?"),
             (&to, &one.id),
-        )?;
-        tx.execute(
-            &format!(
-                "UPDATE agents SET parent_agent_id=?,updated_at={NOW} WHERE id=? AND kind='session'"
-            ),
-            (&to, &one.session_id),
         )?;
         patrols::revoke(tx, &one.id, "another Bot leads it")?;
     }

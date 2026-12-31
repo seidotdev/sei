@@ -46,7 +46,7 @@ fn inside(dir: &Path, at: &(String, PathBuf), harness: &str, wanted: &Value) -> 
     }
     // Another turn of a Session, when that is given in place of a harness.
     let more = ["-p", "-r", harness, &prompt];
-    let args = if harness.starts_with("agt_") {
+    let args = if harness.starts_with("ses_") {
         &more[..]
     } else {
         &new

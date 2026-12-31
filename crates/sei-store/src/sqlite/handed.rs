@@ -186,12 +186,13 @@ fn delegate(
             Some(lead) => granted(tx, (lead, &project), &choice, &task, asked.tries)?,
             None => None,
         };
+        let asked_in = super::forest::note(tx, &agent, json!({ "work_item_id": own }))?;
         tx.execute(
             &format!(
-                "INSERT INTO delegations(work_item_id,by_work,by_agent,by_run,grant_id,until_at,created_at)
-                 VALUES(?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' hours'),{NOW})"
+                "INSERT INTO delegations(work_item_id,by_work,by_agent,by_run,grant_id,until_at,asked_in,created_at)
+                 VALUES(?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' hours'),?,{NOW})"
             ),
-            (&own, &task, &agent, &run, grant.as_ref().map(|(id, _)| id), asked.hours),
+            (&own, &task, &agent, &run, grant.as_ref().map(|(id, _)| id), asked.hours, asked_in.to_string()),
         )?;
         tx.execute(
             "UPDATE work_items SET owner_agent_id=coalesce(?,owner_agent_id) WHERE id=?",
@@ -567,8 +568,8 @@ pub(super) fn of(db: &Connection, task: &str) -> Result<Option<DelegatedBy>> {
         .query_row([task], |r| {
             Ok(DelegatedBy {
                 work_item_id: r.get(0)?,
-                session_id: (r.get::<_, String>(1)?.parse())
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                session_id: session::named(&r.get::<_, String>(1)?)
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
                 until: r.get(2)?,
                 waits: r.get(3)?,
                 why: r.get(4)?,

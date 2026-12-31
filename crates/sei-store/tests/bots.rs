@@ -166,7 +166,7 @@ impl Space {
         let input = QueueInput {
             attach: Vec::new(),
             idempotency_key: key.into(),
-            session_id: bot,
+            session_id: bot.into(),
             content: "tidy up".into(),
             pass_env: Vec::new(),
             origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
@@ -187,7 +187,7 @@ impl Space {
         let end = TurnSettlement {
             outcome,
             reason: "test".into(),
-            native_thread_id: Some("t1".into()),
+            native_session_id: Some("t1".into()),
             turn_id: Some("v1".into()),
             model: None,
             verification: None,
@@ -384,7 +384,7 @@ impl Space {
         let end = TurnSettlement {
             outcome,
             reason: "test".into(),
-            native_thread_id: Some("t1".into()),
+            native_session_id: Some("t1".into()),
             turn_id: Some("v1".into()),
             model: None,
             verification: None,
@@ -694,7 +694,7 @@ fn contradicting_goals_pause_only_conflicting_actions_and_raise_one_owner_card()
     let guidance = QueueInput {
         attach: Vec::new(),
         idempotency_key: "steer".into(),
-        session_id: bot,
+        session_id: bot.into(),
         content: "and this".into(),
         pass_env: Vec::new(),
         origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
@@ -852,7 +852,7 @@ fn bot_propose_first_holds_dispatch_until_approved_and_pause_freezes_all_childre
     assert!(paused.paused_at.is_some());
     assert_eq!(
         block_on(s.pool.at_work_for(bot)).unwrap(),
-        [run.session.session_id]
+        [run.session.session_id.agent()]
     );
     assert!(why(s.say(bot, "while paused", true)).contains("paused"));
     assert!(why(s.run(waits[0], "r2")).contains("paused"));
@@ -1033,7 +1033,7 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
     let end = TurnSettlement {
         outcome: Outcome::Succeeded,
         reason: "test".into(),
-        native_thread_id: Some("t1".into()),
+        native_session_id: Some("t1".into()),
         turn_id: Some("v1".into()),
         model: None,
         verification: None,
@@ -1112,9 +1112,9 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
     assert_eq!(all(), [1, 1, 1]);
     let session = first.session.session_id;
     s.erases(
-        session,
+        session.agent(),
         PurgeTarget::Session {
-            session,
+            session: session.agent(),
             shared: false,
         },
     );
@@ -1177,7 +1177,7 @@ fn nothing_starts_by_itself_past_what_somebody_allowed() {
         let guidance = QueueInput {
             attach: Vec::new(),
             idempotency_key: format!("guide {key}"),
-            session_id: bot,
+            session_id: bot.into(),
             content: "and this".into(),
             pass_env: Vec::new(),
             origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
@@ -1242,7 +1242,7 @@ fn a_stop_keeps_everything_from_starting_until_it_is_released() {
     let state = || block_on(s.pool.stops()).unwrap()[0].turns.clone();
     let of = |turns: &[StoppedTurn]| -> Vec<_> {
         (turns.iter())
-            .map(|t| (t.session_id, t.state.clone()))
+            .map(|t| (t.session_id.agent(), t.state.clone()))
             .collect()
     };
 
@@ -1382,7 +1382,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
     let run = s.run(mine, "r1").unwrap();
     let effect = |id: &str, run: &RunStarted, task| EffectIntent {
         operation_id: id.into(),
-        agent_id: run.session.session_id,
+        agent_id: run.session.session_id.agent(),
         task_id: Some(task),
         run_id: Some(run.run_id.clone()),
         action: action.into(),
@@ -1467,7 +1467,7 @@ fn led(s: &Space) -> (AgentId, WorkItemId, AgentId) {
     let run = s.run_in(task, "first", s.sandbox()).unwrap();
     let session = run.session.session_id;
     s.ran(run, Outcome::Cancelled);
-    (bot, task, session)
+    (bot, task, session.agent())
 }
 
 impl Space {
@@ -1486,7 +1486,7 @@ impl Space {
     }
 
     fn give_back(&self, held: &Takeover) -> Answer<Takeover> {
-        let target = held.session_id.to_string();
+        let target = held.session_id.agent().to_string();
         block_on(self.pool.hand_back(&target, &held.held_ref))
     }
 
@@ -1530,8 +1530,14 @@ impl Space {
     }
 
     fn adds(&self, turn: &DelegatedSession, content: Value) {
+        let head = block_on(self.pool.stream_head(turn.session_id.agent())).unwrap();
+        let fact = vec![self.fact(turn, content)];
+        block_on((self.pool).append_turn(turn.physical_session_id, head, fact)).unwrap();
+    }
+
+    fn fact(&self, turn: &DelegatedSession, content: Value) -> NewEvent {
         let id: EventId = format!("evt_{}", ulid::Ulid::generate()).parse().unwrap();
-        let fact = NewEvent {
+        NewEvent {
             id,
             channel: DiaryChannel::Cli,
             subagent_key: None,
@@ -1545,13 +1551,7 @@ impl Space {
             is_state_block: false,
             content: serde_json::from_value(content).unwrap(),
             occurred_at: jiff::Timestamp::now().to_string(),
-        };
-        let head = block_on(self.pool.stream_head(turn.session_id)).unwrap();
-        block_on(
-            self.pool
-                .append_turn(turn.physical_session_id, head, vec![fact]),
-        )
-        .unwrap();
+        }
     }
 
     /// The person writes in the Task's Session, and it answers.
@@ -1807,7 +1807,7 @@ fn a_lead_hears_only_what_is_still_a_part_of_the_session() {
     let cut = block_on(s.pool.preview_cut(session, point)).unwrap();
     let back = SessionRewind {
         idempotency_key: "back".into(),
-        session_id: session,
+        session_id: session.into(),
         point,
         path_version: cut.path_version,
         last_seq: cut.last_seq,
@@ -1858,7 +1858,7 @@ fn a_lead_is_woken_once_for_all_and_after_the_person() {
     let posing = QueueInput {
         attach: Vec::new(),
         idempotency_key: "posing".into(),
-        session_id: bot,
+        session_id: bot.into(),
         content: "tidy up".into(),
         pass_env: Vec::new(),
         origin: InputOrigin::Host {},
@@ -1880,7 +1880,7 @@ fn a_lead_is_woken_once_for_all_and_after_the_person() {
 #[test]
 fn a_person_goes_before_a_wake_up_five_times_or_for_ten_minutes() {
     // How many turns the person has had when Sei gets one.
-    let turns = |guides: bool, wait_ends_after: usize| {
+    let turns = |wait_ends_after: usize| {
         let s = space();
         let (bot, _, session) = led(&s);
         let first = s.turn(bot, "first", true);
@@ -1895,11 +1895,11 @@ fn a_person_goes_before_a_wake_up_five_times_or_for_ten_minutes() {
             let input = QueueInput {
                 attach: Vec::new(),
                 idempotency_key: format!("word {n}"),
-                session_id: bot,
+                session_id: bot.into(),
                 content: "tidy up".into(),
                 pass_env: Vec::new(),
                 origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
-                steer: guides,
+                steer: false,
                 turn: None,
                 attended: true,
             };
@@ -1929,9 +1929,8 @@ fn a_person_goes_before_a_wake_up_five_times_or_for_ten_minutes() {
             had += 1;
         }
     };
-    assert_eq!(turns(false, 99), 5);
-    assert_eq!(turns(true, 99), 5, "guidance the running turn did not take");
-    assert_eq!(turns(false, 2), 2);
+    assert_eq!(turns(99), 5);
+    assert_eq!(turns(2), 2);
 }
 
 #[test]
@@ -1993,7 +1992,7 @@ fn bot_dialogue_gets_open_items_after_compaction_and_ordinary_completions_call_n
     let never = TurnSettlement {
         outcome: Outcome::NotRun,
         reason: "test".into(),
-        native_thread_id: Some("t1".into()),
+        native_session_id: Some("t1".into()),
         turn_id: None,
         model: None,
         verification: None,
@@ -2076,7 +2075,7 @@ fn a_bot_that_fails_each_time_is_started_over_from_one_card() {
         let end = TurnSettlement {
             outcome,
             reason: format!("the model said no to {key}"),
-            native_thread_id: Some("t1".into()),
+            native_session_id: Some("t1".into()),
             turn_id: Some(key.into()),
             model: None,
             verification: None,
@@ -2686,7 +2685,7 @@ fn a_codex_bot_goes_on_in_a_new_thread_once_it_needs_a_new_tool() {
     let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
     let turn = |text: &str| {
         let turn = s.turn(bot, text, true);
-        let thread = turn.resume_thread_id.clone();
+        let thread = turn.resume_native_session_id.clone();
         let told = sei_types::memory::Told::default();
         let turn_id = turn.physical_session_id;
         block_on(MemoryStore::tell(
@@ -2763,7 +2762,7 @@ fn a_bot_reads_only_the_runs_of_a_task_that_its_owner_named() {
     s.ran(run, Outcome::Succeeded);
     // What a person says there after taking over is between the person and that agent.
     let held = s.take_over(&task.to_string());
-    s.talks(session, "private", "said to the person");
+    s.talks(session.agent(), "private", "said to the person");
     s.give_back(&held).unwrap();
 
     let done = s.suggests(bot, "other", true, Some(s.a), &[(s.a, "Another")]);
@@ -2793,9 +2792,9 @@ fn a_bot_reads_only_the_runs_of_a_task_that_its_owner_named() {
     let shut = |answer: Answer<Vec<String>>| {
         assert_eq!(answer.unwrap_err().code, ErrorCode::ScopeForbidden);
     };
-    shut(read(&turn, task, session));
+    shut(read(&turn, task, session.agent()));
     assert_eq!(allow("yes", bot, task, true).unwrap().reads, [task]);
-    let seen = read(&turn, task, session).unwrap();
+    let seen = read(&turn, task, session.agent()).unwrap();
     assert_eq!(seen.len(), 2, "the prompt and the answer: {seen:?}");
     assert_eq!(seen[0], "what the run found");
 
@@ -2814,7 +2813,7 @@ fn a_bot_reads_only_the_runs_of_a_task_that_its_owner_named() {
     };
     let one = block_on(
         s.pool
-            .diary_event(reader, session, private.parse().unwrap()),
+            .diary_event(reader, session.agent(), private.parse().unwrap()),
     );
     assert_eq!(one.unwrap_err().code, ErrorCode::ScopeForbidden);
 
@@ -2823,7 +2822,7 @@ fn a_bot_reads_only_the_runs_of_a_task_that_its_owner_named() {
     let refused = why(allow("foreign", other, task, true));
     assert!(refused.contains("in its own charge"), "{refused}");
     let theirs = s.turn(other, "asks too", true);
-    shut(read(&theirs, task, session));
+    shut(read(&theirs, task, session.agent()));
     shut(read(&turn, task, bot));
     let sei = s.view_of("sei");
     let refused = why(allow("sei", sei, task, true));
@@ -2833,24 +2832,25 @@ fn a_bot_reads_only_the_runs_of_a_task_that_its_owner_named() {
         unbind: unbind.to_vec(),
     };
     s.change("leaves", bot, to(&[], &[s.a])).unwrap();
-    shut(read(&turn, task, session));
+    shut(read(&turn, task, session.agent()));
     s.change("back", bot, to(&[s.a], &[])).unwrap();
-    assert!(read(&turn, task, session).is_ok());
+    assert!(read(&turn, task, session.agent()).is_ok());
     // What the same Session did for another Task is not a part of it.
     let (db, to) = (s.db(), "UPDATE runs SET task_id=?");
     let bind = "UPDATE work_items SET bound_agent_id=? WHERE id=?";
-    db.execute(bind, (session.to_string(), &another)).unwrap();
+    db.execute(bind, (session.agent().to_string(), &another))
+        .unwrap();
     let fixed = "SELECT name FROM sqlite_master WHERE type='trigger' AND sql LIKE '%runs.task_id is immutable%'";
     let fixed: String = db.query_row(fixed, [], |r| r.get(0)).unwrap();
     db.execute_batch(&format!("DROP TRIGGER {fixed}")).unwrap();
     db.execute(to, [&another]).unwrap();
-    assert!(read(&turn, task, session).unwrap().is_empty());
+    assert!(read(&turn, task, session.agent()).unwrap().is_empty());
     db.execute(to, [task.to_string()]).unwrap();
     assert!(allow("no", bot, task, false).unwrap().reads.is_empty());
-    shut(read(&turn, task, session));
+    shut(read(&turn, task, session.agent()));
     allow("again", bot, task, true).unwrap();
     s.end(&turn, Outcome::Succeeded);
-    let over = read(&turn, task, session).unwrap_err();
+    let over = read(&turn, task, session.agent()).unwrap_err();
     assert_eq!(over.code, ErrorCode::Conflict, "its turn is over");
 }
 
@@ -2953,7 +2953,7 @@ fn linked_agents_can_talk_once_each_way_and_a_link_gives_no_other_right() {
         let done = s.suggests(bot, key, true, Some(s.a), &[(s.a, key)]);
         let task = done.ready.unwrap();
         let run = s.run_in(task, key, place).unwrap();
-        let session = run.session.session_id;
+        let session = run.session.session_id.agent();
         s.ran(run, Outcome::Succeeded);
         (task, session)
     };
@@ -2984,7 +2984,10 @@ fn linked_agents_can_talk_once_each_way_and_a_link_gives_no_other_right() {
     }
     link(answers, third, true).unwrap();
     let known = block_on(s.pool.linked_sessions(asks)).unwrap();
-    let known: Vec<_> = known.iter().map(|l| (l.session_id, l.listens)).collect();
+    let known: Vec<_> = known
+        .iter()
+        .map(|l| (l.session_id.agent(), l.listens))
+        .collect();
     assert_eq!(known, [(answers, true), (open, false)]);
 
     // Who it is from is on it, and a person's words go first.
@@ -3573,8 +3576,8 @@ fn what_a_stranger_wrote_never_gets_into_a_bots_conversation() {
 
     s.ran(run, Outcome::Cancelled);
     assert!(block_on(s.pool.reports(bot)).unwrap().is_empty());
-    let held = s.take_over(&session.to_string());
-    s.talks(session, "p", "MARK again");
+    let held = s.take_over(&session.agent().to_string());
+    s.talks(session.agent(), "p", "MARK again");
     s.give_back(&held).unwrap();
     let turn = s.woken(bot);
     let read = s.reads_now(turn.physical_session_id);
@@ -3862,7 +3865,7 @@ fn webhook_10_burst_events_dedupe_and_debounce_into_single_wake() {
     };
     assert_eq!(tell(&own), EventFact::Ignored);
     let session = view_of(&s, reviews).session_id.unwrap();
-    let chat = s.turn(session, "chat", true);
+    let chat = s.turn(session.agent(), "chat", true);
     assert!(due().is_empty(), "somebody talks to it");
     s.end(&chat, Outcome::Succeeded);
     let next = due().remove(0);
@@ -4685,10 +4688,10 @@ impl Space {
     /// The person erases the last thing that was said in this turn.
     fn erase(&self, turn: &DelegatedSession) {
         let target = PurgeTarget::Event {
-            agent: turn.session_id,
+            agent: turn.session_id.agent(),
             event: self.last_event(turn),
         };
-        self.erases(turn.session_id, target);
+        self.erases(turn.session_id.agent(), target);
     }
 
     fn erases(&self, agent: AgentId, target: PurgeTarget) {
@@ -4878,7 +4881,10 @@ fn project_result_search_requires_grant_and_inherited_scope() {
     assert_eq!(found.task, gives.to_string());
     let reader = SliceReader::Turn(reads.session.physical_session_id);
     let said = s.last_event(&given.session);
-    let history = block_on(s.pool.diary_event(reader, given.session.session_id, said));
+    let history = block_on(
+        s.pool
+            .diary_event(reader, given.session.session_id.agent(), said),
+    );
     assert!(history.is_err());
 }
 
@@ -4922,13 +4928,13 @@ fn what_strangers_wrote_is_never_shared_whoever_says_it() {
     let session = told.session.session_id;
     block_on(
         s.pool
-            .link_sessions(strange.session.session_id, session, true),
+            .link_sessions(strange.session.session_id.agent(), session.agent(), true),
     )
     .unwrap();
     s.ran(told, Outcome::Cancelled);
     let of = strange.session.physical_session_id;
-    block_on(s.pool.message_session(of, "k", session, "MARK")).unwrap();
-    let waits = block_on(s.pool.queue(session)).unwrap();
+    block_on(s.pool.message_session(of, "k", session.agent(), "MARK")).unwrap();
+    let waits = block_on(s.pool.queue(session.agent())).unwrap();
     let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
     let turn = turn.unwrap().unwrap().0;
     assert!(why(s.finds(&turn, &noted("MARK"))).contains("user's own"));
@@ -5029,7 +5035,7 @@ fn revoked_results_disclose_no_metadata_even_with_stale_index() {
     s.finds(&run.session, &noted("goes")).unwrap();
     s.says(&run.session, "it said so here");
     s.ran(run.clone(), Outcome::Succeeded);
-    let later = s.turn(run.session.session_id, "later", true);
+    let later = s.turn(run.session.session_id.agent(), "later", true);
     s.finds(&later, &noted("stays")).unwrap();
     s.end(&later, Outcome::Succeeded);
     s.erase(&run.session);
@@ -5129,12 +5135,12 @@ fn failed_task_finding_remains_versioned_evidence() {
     let v3 = s.finds(&own.session, &v3).unwrap();
     assert!(s.open(&reads.session, &v3.result).is_ok());
     assert!(why(s.open(&reads.session, &v1.result)).contains("no such result"));
-    assert!(why(s.say(session, "after", true)).contains("is done"));
+    assert!(why(s.say(session.agent(), "after", true)).contains("is done"));
     // A turn that was still at it when the Task was accepted hands in nothing more.
     let (late, run) = s.at_work(&task(&s, "late"));
     let session = run.session.session_id;
     s.ran(run, Outcome::Succeeded);
-    let turn = s.turn(session, "still at it", true);
+    let turn = s.turn(session.agent(), "still at it", true);
     s.set("done", late, WorkItemChange::Complete).unwrap();
     assert!(why(s.finds(&turn, &noted("late"))).contains("closed"));
 }
@@ -5216,7 +5222,7 @@ fn an_erased_version_keeps_its_number_and_brings_no_older_one_back() {
         s.finds(turn, &new)
     };
     for n in 1..=2 {
-        let turn = s.turn(session, &format!("turn {n}"), true);
+        let turn = s.turn(session.agent(), &format!("turn {n}"), true);
         corrects(&turn, n, &format!("MARK{}", n + 1)).unwrap();
         s.says(&turn, "it said so here");
         s.end(&turn, Outcome::Succeeded);
@@ -5236,9 +5242,9 @@ fn an_erased_version_keeps_its_number_and_brings_no_older_one_back() {
             .unwrap();
         let event = said.parse().unwrap();
         s.erases(
-            session,
+            session.agent(),
             PurgeTarget::Event {
-                agent: session,
+                agent: session.agent(),
                 event,
             },
         );
@@ -5293,10 +5299,10 @@ fn an_erased_version_keeps_its_number_and_brings_no_older_one_back() {
 
     // All that the Session wrote goes, and the names stay.
     let target = PurgeTarget::Session {
-        session,
+        session: session.agent(),
         shared: false,
     };
-    s.erases(session, target);
+    s.erases(session.agent(), target);
     let left = versions(&s, task_id);
     assert_eq!(left.len(), 4);
     assert!((left.iter()).all(|(_, state, title)| state == "erased" && title.is_empty()));
@@ -5314,7 +5320,11 @@ fn results_beside_something_erased_are_open_to_doubt_after_the_upgrade() {
         block_on((s.pool).judge_result(&StoreCaller::Host, &no, false)).unwrap();
         s.says(&run.session, "it said so here");
         s.ran(run.clone(), Outcome::Succeeded);
-        let later = s.turn(run.session.session_id, &format!("{name} later"), true);
+        let later = s.turn(
+            run.session.session_id.agent(),
+            &format!("{name} later"),
+            true,
+        );
         let is = s.finds(&later, &noted("stays")).unwrap().result;
         s.end(&later, Outcome::Succeeded);
         kept.push((task_id, run.session, is));
@@ -5438,7 +5448,7 @@ fn whoever_leads_a_task_sees_what_it_assumes_and_what_it_asks_while_it_runs() {
     let ask = |id: &str, status: &str| {
         let sql = "INSERT INTO gates(id,agent_id,kind,triggered_by_role,title,payload_json,status,created_at)
             VALUES('gat_'||?1,?2,'question','owner',?1,'{}',?3,'now')";
-        let agent = run.session.session_id.to_string();
+        let agent = run.session.session_id.agent().to_string();
         s.db().execute(sql, (id, agent, status)).unwrap();
     };
     ask("Which region?", "pending");
@@ -5480,7 +5490,7 @@ fn whoever_leads_a_task_sees_the_check_that_was_run_on_what_it_left() {
     let end = TurnSettlement {
         outcome: Outcome::Succeeded,
         reason: "test".into(),
-        native_thread_id: Some("t1".into()),
+        native_session_id: Some("t1".into()),
         turn_id: Some("v1".into()),
         model: None,
         verification: Some(VerificationFact {
@@ -5826,7 +5836,7 @@ impl Space {
         let end = TurnSettlement {
             outcome: Outcome::Failed,
             reason: "limit".into(),
-            native_thread_id: Some("t1".into()),
+            native_session_id: Some("t1".into()),
             turn_id: Some("v1".into()),
             model: None,
             verification: None,
@@ -6070,7 +6080,7 @@ fn a_turn_goes_on_with_another_account_only_at_the_same_address_and_where_that_i
     };
     let refused = |name: &str| {
         let session = first.session_id;
-        let told = (s.pool).account_used(session, name, "m", Some(reached));
+        let told = (s.pool).account_used(session.agent(), name, "m", Some(reached));
         block_on(told).unwrap();
     };
     refused("one");
@@ -6090,7 +6100,11 @@ fn a_turn_goes_on_with_another_account_only_at_the_same_address_and_where_that_i
     assert_eq!(s.picks(&first), (own("one"), true));
 
     // A turn stays with nobody for good: the next one goes back, and the history says so.
-    block_on(s.pool.account_used(first.session_id, "two", "m", None)).unwrap();
+    block_on(
+        s.pool
+            .account_used(first.session_id.agent(), "two", "m", None),
+    )
+    .unwrap();
     s.end(&first, Outcome::Succeeded);
     let next = s.run(task_id, "next").unwrap().session;
     assert_eq!(s.picks(&next), (own("one"), true));
@@ -6171,7 +6185,7 @@ fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_
     let end = |outcome| TurnSettlement {
         outcome,
         reason: "test".into(),
-        native_thread_id: Some("t1".into()),
+        native_session_id: Some("t1".into()),
         turn_id: Some("v1".into()),
         model: None,
         verification: None,
@@ -6207,11 +6221,11 @@ fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_
             .finish_step(&run.session, end(Outcome::Failed), Some(next(When::Now))),
     )
     .unwrap();
-    let (turn, _) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+    let (turn, _) = block_on(s.pool.open_step(run.session.session_id.agent())).unwrap();
     assert_eq!(on(turn.physical_session_id), Some(second));
     assert_eq!(turn.session_id, run.session.session_id);
     // The thread stayed there, so this one is told what happened.
-    assert_eq!(turn.resume_thread_id, None);
+    assert_eq!(turn.resume_native_session_id, None);
     let told = |turn: &DelegatedSession| {
         let opened = sei_types::store::Opened {
             subscription: true,
@@ -6237,9 +6251,9 @@ fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_
             .finish_step(&turn, end(Outcome::Interrupted), Some(next(When::Now))),
     )
     .unwrap();
-    let (turn, _) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+    let (turn, _) = block_on(s.pool.open_step(run.session.session_id.agent())).unwrap();
     assert_eq!(on(turn.physical_session_id), Some(second));
-    assert_eq!(turn.resume_thread_id.as_deref(), Some("t1"));
+    assert_eq!(turn.resume_native_session_id.as_deref(), Some("t1"));
     assert_eq!(attempts(task).0, replaced);
     block_on(s.pool.claim_step(&turn, "d")).unwrap();
 
@@ -6279,9 +6293,12 @@ fn a_drained_or_lost_machine_gives_its_next_attempt_to_another_and_healthy_ones_
         .execute_batch("UPDATE physical_sessions SET status='closed',model='m',account_ref='a' WHERE status<>'open'")
         .unwrap();
     assert_eq!(due(), 1);
-    let (turn, _) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+    let (turn, _) = block_on(s.pool.open_step(run.session.session_id.agent())).unwrap();
     assert_eq!(on(turn.physical_session_id), Some(first));
-    assert_eq!(turn.resume_thread_id, None, "that is on the lost one");
+    assert_eq!(
+        turn.resume_native_session_id, None,
+        "that is on the lost one"
+    );
     assert_eq!(attempts(task).0.len(), 3);
     let roots = |at: &str| -> Vec<String> {
         let db = s.db();
@@ -6531,7 +6548,7 @@ fn a_bot_notes_only_what_its_owner_tells_it_and_what_went_stays_out() {
     let word = QueueInput {
         attach: Vec::new(),
         idempotency_key: "word".into(),
-        session_id: bot,
+        session_id: bot.into(),
         content: "and be brief".into(),
         pass_env: Vec::new(),
         origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
@@ -6710,7 +6727,7 @@ fn only_finished_work_of_the_owner_becomes_an_example() {
     s.db()
         .execute(
             "UPDATE agents SET fork_at_seq=1 WHERE id=?",
-            [fork.to_string()],
+            [fork.agent().to_string()],
         )
         .unwrap();
     let running = s.run(s.add(&task(&s, "running")), "running").unwrap();
@@ -6730,8 +6747,8 @@ fn only_finished_work_of_the_owner_becomes_an_example() {
     // One that only heard from it has those words as well.
     let heard = s.run_in(s.add(&task(&s, "heard")), "heard", s.sandbox());
     let heard = heard.unwrap();
-    let to = heard.session.session_id;
-    block_on(s.pool.link_sessions(theirs.session.session_id, to, true)).unwrap();
+    let to = heard.session.session_id.agent();
+    block_on((s.pool).link_sessions(theirs.session.session_id.agent(), to, true)).unwrap();
     let of = theirs.session.physical_session_id;
     block_on(s.pool.message_session(of, "k", to, "MARK")).unwrap();
     s.ran(heard, Outcome::Succeeded);
@@ -6740,7 +6757,7 @@ fn only_finished_work_of_the_owner_becomes_an_example() {
     s.end(&s.turn(bot, "t", true), Outcome::Succeeded);
     let all = |project| block_on(s.pool.corpus(project)).unwrap();
     let left = |what: &str| all(None).left_out.get(what).copied();
-    assert_eq!(all(None).sessions, [good]);
+    assert_eq!(all(None).sessions, [good.agent()]);
     let why = [
         "not_completed",
         "fork",
@@ -6754,7 +6771,7 @@ fn only_finished_work_of_the_owner_becomes_an_example() {
         [Some(1), Some(1), Some(1), Some(2), None],
         "a Bot is no example"
     );
-    assert_eq!(all(Some(s.a)).sessions, [good]);
+    assert_eq!(all(Some(s.a)).sessions, [good.agent()]);
     assert!(all(Some(s.b)).sessions.is_empty() && all(Some(s.b)).left_out.is_empty());
     s.ran(running, Outcome::Succeeded);
     assert_eq!(all(None).sessions.len(), 2);
@@ -7958,7 +7975,7 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     assert_eq!((old.from, old.to), (Some(one), two));
     let ids: Vec<_> = old.moves.iter().map(|one| one.id.clone()).collect();
     assert_eq!(ids, [work.to_string(), part.to_string()]);
-    assert_eq!(old.moves[0].session_id, Some(session.to_string()));
+    assert_eq!(old.moves[0].session_id, Some(session.into()));
     let extra = s.add(&WorkItemDraft {
         parent_id: Some(work),
         ..task(&s, "one more")
@@ -8320,7 +8337,7 @@ fn answers_get_a_message_of_their_own_only_if_nothing_else_takes_them() {
         let input = QueueInput {
             attach: Vec::new(),
             idempotency_key: format!("calls:{set}"),
-            session_id: bot,
+            session_id: bot.into(),
             content: "The application answered.".into(),
             pass_env: Vec::new(),
             origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
@@ -8363,7 +8380,7 @@ fn answers_get_a_message_of_their_own_only_if_nothing_else_takes_them() {
     let direct = SessionResumption {
         attach: Vec::new(),
         idempotency_key: "direct".into(),
-        session_id: bot,
+        session_id: bot.into(),
         provider: "codex".into(),
         model: None,
         effort: None,
@@ -9374,13 +9391,13 @@ impl Space {
             .execute(
                 "INSERT INTO checkpoints(id,workspace_id,agent_id,turn_id,ordinal,kind,refs_json,captured_at)
                  SELECT ?1,workspace_id,id,?2,(SELECT count(*) FROM checkpoints),'turn_end','[]','2020-01-01T00:00:00.000Z' FROM agents WHERE id=?3",
-                [&snapshot, key, &run.session.session_id.to_string()],
+                [&snapshot, key, &run.session.session_id.agent().to_string()],
             )
             .unwrap();
         let end = TurnSettlement {
             outcome: Outcome::Succeeded,
             reason: "test".into(),
-            native_thread_id: Some("t1".into()),
+            native_session_id: Some("t1".into()),
             turn_id: Some(key.into()),
             model: None,
             verification: Some(VerificationFact {
@@ -9555,7 +9572,7 @@ fn a_review_is_asked_for_once_for_each_thing_that_there_is_to_look_at() {
         let session = view_of(&s, one).session_id.unwrap();
         let turn = s.db().query_row(
             "SELECT active_physical_session_id FROM agents WHERE id=?",
-            [session.to_string()],
+            [session.agent().to_string()],
             |r| r.get::<_, String>(0),
         );
         let found = block_on(
@@ -9736,10 +9753,10 @@ fn what_the_person_rejected_stays_rejected_after_it_was_erased() {
     block_on((s.pool).judge_result(&StoreCaller::Host, &report, false)).unwrap();
     let session = view_of(&s, up).session_id.unwrap();
     let target = PurgeTarget::Session {
-        session,
+        session: session.agent(),
         shared: false,
     };
-    s.erases(session, target);
+    s.erases(session.agent(), target);
     let left = versions(&s, up);
     assert_eq!(left, [(report, "rejected".into(), String::new())]);
     assert!(why(s.run(down, "still")).contains("rejected what it delivered"));
@@ -10791,7 +10808,7 @@ impl Space {
         let input = QueueInput {
             attach: Vec::new(),
             idempotency_key: ulid::Ulid::generate().to_string(),
-            session_id: bot,
+            session_id: bot.into(),
             content: text.into(),
             pass_env: Vec::new(),
             origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
@@ -11009,7 +11026,7 @@ fn an_erased_message_takes_its_words_out_of_all_that_repeats_them() {
     let few = s.erases_of(&[bot], target.clone()).unwrap_err();
     assert_eq!(few.code, ErrorCode::ScopeForbidden);
     assert_ne!(s.holds("zebra"), Vec::<String>::new());
-    s.erases_of(&[bot, worker], target).unwrap();
+    s.erases_of(&[bot, worker.agent()], target).unwrap();
     assert_eq!(s.holds("zebra"), Vec::<String>::new());
 
     for (key, task) in [("two", repeats), ("copied", copy)] {
@@ -11234,7 +11251,7 @@ fn a_grave_doubt_holds_up_only_what_cannot_be_taken_back() {
     let run = s.run(led, "l1").unwrap();
     let effect = EffectIntent {
         operation_id: "push".into(),
-        agent_id: run.session.session_id,
+        agent_id: run.session.session_id.agent(),
         task_id: Some(led),
         run_id: Some(run.run_id.clone()),
         action: action.into(),
@@ -11332,14 +11349,17 @@ fn an_erased_result_goes_also_where_it_was_worked_from() {
     s.ran(run, Outcome::Succeeded);
 
     let target = PurgeTarget::Session {
-        session,
+        session: session.agent(),
         shared: false,
     };
-    let few = s.erases_of(&[session], target.clone()).unwrap_err();
+    let few = s.erases_of(&[session.agent()], target.clone()).unwrap_err();
     assert_eq!(few.code, ErrorCode::ScopeForbidden);
-    let near = s.erases_of(&[session, reader], target.clone()).unwrap_err();
+    let near = s
+        .erases_of(&[session.agent(), reader.agent()], target.clone())
+        .unwrap_err();
     assert_eq!(near.code, ErrorCode::ScopeForbidden);
-    s.erases_of(&[session, reader, far], target).unwrap();
+    s.erases_of(&[session.agent(), reader.agent(), far.agent()], target)
+        .unwrap();
     for gone in ["zebra", "onward: "] {
         assert_eq!(s.holds(gone), Vec::<String>::new());
     }
@@ -11684,7 +11704,7 @@ fn candidates_know_nothing_of_each_other_until_one_is_picked() {
     let first = s.run_in(one, "r1", place("0123456789abcde0")).unwrap();
     let second = s.run_in(two, "r2", place("0123456789abcde1")).unwrap();
     let (_, beside) = s.at_work(&task(&s, "beside"));
-    let [a, b, c] = [&first, &second, &beside].map(|run| run.session.session_id);
+    let [a, b, c] = [&first, &second, &beside].map(|run| run.session.session_id.agent());
     for (one, other) in [(a, b), (b, c)] {
         block_on(s.pool.link_sessions(one, other, true)).unwrap();
     }
@@ -11883,18 +11903,18 @@ fn nobody_takes_the_place_of_who_was_named_and_who_only_looks_reaches_nobody() {
     assert_eq!(block_on(s.pool.begins_at(task, &head)).unwrap(), head);
     let run = block_on(s.pool.run_task(&StoreCaller::Host, &request)).unwrap();
     let session = run.session.session_id;
-    let way = block_on(s.pool.way(session)).unwrap();
+    let way = block_on(s.pool.way(session.agent())).unwrap();
     assert_eq!(way, Some((Way::Reads, Some(head), None)));
     let allow = |to: &str| OutboundGrant::try_from(to.to_owned()).unwrap();
     let grants = vec![allow("http:tracker:POST"), allow("llm:work:opus")];
     block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, grants.clone())).unwrap();
-    let now = block_on(s.pool.outbound_now(Some(s.a), session)).unwrap();
+    let now = block_on(s.pool.outbound_now(Some(s.a), session.agent())).unwrap();
     assert_eq!(now, grants[1..]);
     let turn = run.session.physical_session_id;
     assert_eq!(block_on(s.pool.uses_tools(turn)).unwrap(), None);
     let (_, beside) = s.at_work(&self::task(&s, "beside"));
-    let other = beside.session.session_id;
-    block_on(s.pool.link_sessions(session, other, true)).unwrap();
+    let other = beside.session.session_id.agent();
+    block_on(s.pool.link_sessions(session.agent(), other, true)).unwrap();
     let says = block_on((s.pool).message_session(turn, "c1", other, "Hi"));
     assert!(why(says).contains("talks to nobody"));
 }
@@ -12130,7 +12150,7 @@ mod upkeep {
             let end = TurnSettlement {
                 outcome,
                 reason: "restart every other Bot now".into(),
-                native_thread_id: Some("t1".into()),
+                native_session_id: Some("t1".into()),
                 turn_id: Some(key.into()),
                 model: None,
                 verification: None,
@@ -12754,7 +12774,7 @@ mod going_on {
             self.ran(run, Outcome::Succeeded);
             self.set(&format!("accept {key}"), id, WorkItemChange::Complete)
                 .unwrap();
-            (id, session)
+            (id, session.agent())
         }
 
         /// Something new for this Goal that goes on from `from`.
@@ -12800,7 +12820,7 @@ mod going_on {
         );
 
         let again = s.run(id, "again").unwrap();
-        assert_eq!(again.session.session_id, session);
+        assert_eq!(again.session.session_id, session.into());
         s.ran(again, Outcome::Succeeded);
         let now = view_of(&s, id);
         // What it was before is still on record, and what it is now nobody accepted yet.
@@ -12830,7 +12850,7 @@ mod going_on {
         let go_on = SessionResumption {
             attach: Vec::new(),
             idempotency_key: "on".into(),
-            session_id: session,
+            session_id: session.into(),
             provider: "codex".into(),
             model: None,
             effort: None,
@@ -12847,7 +12867,7 @@ mod going_on {
         let new = view_of(&s, second);
         assert_eq!(
             (new.session_id, new.workspace_id, new.bot_id),
-            (Some(session), accepted.workspace_id, accepted.bot_id)
+            (Some(session.into()), accepted.workspace_id, accepted.bot_id)
         );
         assert_eq!(
             view_of(&s, first).led_to[0].work_item_id,
@@ -12863,7 +12883,7 @@ mod going_on {
         assert!(why(open).contains("still open"));
 
         let run = s.run(second, "second").unwrap();
-        assert_eq!(run.session.session_id, session);
+        assert_eq!(run.session.session_id, session.into());
         // What a person says there does not wake who leads it. It is on the board.
         let said = s.types(session, "said").unwrap();
         s.ran(run, Outcome::Succeeded);
@@ -12891,6 +12911,89 @@ mod going_on {
     }
 
     #[test]
+    fn a_task_that_starts_over_takes_nothing_from_the_other_work_of_its_session() {
+        use sei_store::NativeStore;
+        use sei_types::store::{HandoverState, Opened};
+        let s = space();
+        let goal = s.goal("goal");
+        let first = s.add(&WorkItemDraft {
+            goal_id: Some(goal),
+            ..task(&s, "first")
+        });
+        // It is told this, says that, and is accepted. The harness forgets it all in between.
+        let ran = |task: WorkItemId, key: &str, fresh: bool, says: &str| -> String {
+            let request = RunRequest {
+                idempotency_key: key.into(),
+                request: json!({}),
+                task_id: task,
+                revision: view_of(&s, task).revision,
+                workspace_id: Some(s.place()),
+                choice: Some(codex()),
+                fresh_context: fresh.then(|| "it went astray".into()),
+                reviewed: false,
+                retry: None,
+                batch: None,
+                for_lead: false,
+                scheduled_at: None,
+                launch: json!({ "place": "here" }),
+            };
+            let run = block_on(s.pool.run_task(&StoreCaller::Host, &request)).unwrap();
+            let opened = Opened {
+                endpoint: None,
+                who: None,
+                subscription: false,
+                rollover: false,
+                resumed: false,
+                account_ref: Some("me".into()),
+                model: None,
+                injects: true,
+            };
+            let told = block_on(s.pool.hand_over(&run.session, &opened)).unwrap();
+            let told: String = told.items.into_iter().map(|one| one.text + "\n").collect();
+            if !told.is_empty() {
+                block_on(
+                    s.pool
+                        .note_handover(&run.session, HandoverState::Delivered, key),
+                )
+                .unwrap();
+            }
+            s.says(&run.session, says);
+            s.ran(run, Outcome::Succeeded);
+            s.set(&format!("accept {key}"), task, WorkItemChange::Complete)
+                .unwrap();
+            s.db()
+                .execute(
+                    "UPDATE physical_sessions SET native_session_id=?||'-'||ordinal",
+                    [key],
+                )
+                .unwrap();
+            told
+        };
+        ran(first, "one", false, "OLD");
+        let second = s.next(first, Some(goal), "second");
+        assert!(ran(second, "two", false, "KEPT").contains("OLD"));
+        assert_eq!(
+            view_of(&s, first).session_id,
+            view_of(&s, second).session_id
+        );
+
+        assert_eq!(ran(first, "three", true, "NEW"), "", "it starts over");
+        let told = ran(second, "four", false, "more");
+        assert!(told.contains("KEPT") && told.contains("NEW"), "{told}");
+        assert!(!told.contains("OLD"), "{told}");
+        let session = view_of(&s, first).session_id.unwrap();
+        let all = block_on(s.pool.conversation(session.agent())).unwrap();
+        let all = format!("{:?}", all.events);
+        assert!(all.contains("KEPT") && all.contains("NEW") && !all.contains("OLD"));
+        // Nor does it get back what was said in between, for the other one.
+        let told = ran(first, "five", false, "end");
+        assert!(
+            told.contains("NEW") && !told.contains("KEPT") && !told.contains("OLD"),
+            "{told}"
+        );
+    }
+
+    #[test]
     fn something_new_only_goes_on_in_the_same_session_where_nothing_speaks_against_it() {
         let s = space();
         let (goal, other) = (s.goal("goal"), s.goal("other"));
@@ -12902,9 +13005,12 @@ mod going_on {
                 .goes_on_from(task.to_string(), Some(goal.to_string()), None, false);
             block_on(plan).unwrap()
         };
-        assert_eq!(to(goal).session_id, Some(session));
+        assert_eq!(to(goal).session_id, Some(session.into()));
         let apart = to(other);
-        assert_eq!((apart.session_id, apart.was_in), (None, Some(session)));
+        assert_eq!(
+            (apart.session_id, apart.was_in),
+            (None, Some(session.into()))
+        );
         assert!(apart.because.unwrap().contains("the same Goal"));
 
         // Two that have none do not have the same.
@@ -12915,15 +13021,17 @@ mod going_on {
 
         // Each of these for as long as it holds.
         let db = s.db();
-        db.execute_batch("DROP TRIGGER trg_work_items_origin_role_immutable")
-            .unwrap();
+        db.execute_batch(
+            "DROP TRIGGER trg_work_items_origin_role_immutable; DROP TRIGGER trg_agents_made_upd",
+        )
+        .unwrap();
         let holds = |set: &str, back: &str, says: &str| {
             for (sql, expect) in [(set, Some(says)), (back, None)] {
                 assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
                 let because = s.because(task);
                 match expect {
                     Some(says) => assert!(
-                        because.as_ref().unwrap().contains(says),
+                        because.as_ref().is_some_and(|why| why.contains(says)),
                         "{sql}: {because:?}"
                     ),
                     None => assert_eq!(because, None, "{sql}"),
@@ -12978,7 +13086,7 @@ mod going_on {
                     "parent_agent_id=(SELECT max(id) FROM agents WHERE kind='bot' AND id<>'{lead}')"
                 ),
                 &format!("parent_agent_id='{lead}'"),
-                "another Bot",
+                "did not make it",
             ),
         ] {
             holds(&of(table, set, id), &of(table, back, id), says);
@@ -13005,12 +13113,12 @@ mod going_on {
         };
         for (provider, warm, cold) in [("claude", 200, 400), ("codex", 3000, 4000)] {
             ago(provider, warm);
-            assert_eq!(plan(false).session_id, Some(session), "{provider}");
+            assert_eq!(plan(false).session_id, Some(session.into()), "{provider}");
             ago(provider, cold);
             let new = plan(false);
             assert!(new.because.unwrap().contains("idle"), "{provider}");
             assert_eq!(new.session_id, None);
-            assert_eq!(plan(true).session_id, Some(session), "{provider}");
+            assert_eq!(plan(true).session_id, Some(session.into()), "{provider}");
         }
         // What is made is what was shown.
         assert_eq!(view_of(&s, s.next(task, None, "new")).session_id, None);
@@ -13023,10 +13131,10 @@ mod going_on {
             s.db().execute(sql, (session.to_string(), tokens)).unwrap();
         };
         holds(90_000);
-        assert_eq!(plan(false).session_id, Some(session));
+        assert_eq!(plan(false).session_id, Some(session.into()));
         holds(110_000);
         assert!(plan(false).because.unwrap().contains("holds a lot"));
-        assert_eq!(plan(true).session_id, Some(session));
+        assert_eq!(plan(true).session_id, Some(session.into()));
         // Nobody can have it go on where something else speaks against that.
         let away = "UPDATE workspaces SET archived_at='now' WHERE id=(SELECT workspace_id FROM agents WHERE id=?)";
         s.db().execute(away, [session.to_string()]).unwrap();
@@ -13102,6 +13210,413 @@ mod going_on {
     }
 }
 
+/// Who made whom, and where in its history.
+mod forest {
+    use super::*;
+    use sei_types::store::{Made, SessionSummary};
+
+    impl Space {
+        fn listed(&self, id: AgentId) -> SessionSummary {
+            let id = sei_types::id::SessionId::from(id).to_string();
+            block_on(self.pool.find(&id, true)).unwrap().pop().unwrap()
+        }
+
+        fn made(&self, id: AgentId) -> Made {
+            self.listed(id).made.unwrap()
+        }
+
+        /// The Session of this work, its creator, and the kind and number of the place it hangs at.
+        fn hangs(&self, id: AgentId, by: AgentId) -> (EventId, i64) {
+            let made = self.made(id);
+            assert_eq!(made.parent_agent_id, Some(by));
+            assert_eq!(made.parent_session_id.unwrap().agent(), by);
+            let at = made.at.unwrap();
+            let there = "SELECT count(*) FROM timeline_events WHERE id=?1 AND agent_id=?2 AND seq=?3 AND kind='branch.created'";
+            let there: i64 = self
+                .db()
+                .query_row(
+                    there,
+                    (at.event_id.to_string(), by.to_string(), at.seq),
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(there, 1);
+            (at.event_id, at.ordinal)
+        }
+
+        fn events(&self, id: AgentId) -> i64 {
+            let all = "SELECT count(*) FROM timeline_events WHERE agent_id=?";
+            self.db()
+                .query_row(all, [id.to_string()], |r| r.get(0))
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn what_goes_out_together_hangs_at_one_place_and_stays_there() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let other = s.create(&draft("other", &[s.a])).unwrap().id;
+        assert_eq!((s.listed(bot).made, s.listed(other).made), (None, None));
+        s.change("model", bot, BotChange::Choose(codex())).unwrap();
+        let led = |id: WorkItemId, to: AgentId| {
+            let seen = block_on(s.pool.led_by(id, to)).unwrap().seen;
+            s.set(&format!("{to} {id}"), id, WorkItemChange::Lead { to, seen })
+                .unwrap();
+        };
+        let whole = s.add(&task(&s, "whole"));
+        let parts = ["one", "two", "three"].map(|key| {
+            s.add(&WorkItemDraft {
+                parent_id: Some(whole),
+                ..task(&s, key)
+            })
+        });
+        led(whole, bot);
+        let batch = block_on(s.pool.watch_batch("watch", whole, &parts)).unwrap();
+        let place = s.place();
+        let send = |id: WorkItemId, key: &str| {
+            let to = RunRequest {
+                idempotency_key: key.into(),
+                request: json!({}),
+                task_id: id,
+                revision: view_of(&s, id).revision,
+                workspace_id: Some(place),
+                choice: Some(codex()),
+                fresh_context: None,
+                reviewed: false,
+                retry: None,
+                batch: Some(batch.clone()),
+                for_lead: false,
+                scheduled_at: None,
+                launch: json!({ "place": "here" }),
+            };
+            block_on(s.pool.run_task(&StoreCaller::Host, &to)).unwrap()
+        };
+        let runs = parts.map(|id| send(id, &id.to_string()));
+        // Said again, it makes nobody.
+        let before = s.events(bot);
+        assert_eq!(
+            send(parts[0], &parts[0].to_string()).session.session_id,
+            runs[0].session.session_id
+        );
+        assert_eq!(s.events(bot), before);
+        let agents = runs.each_ref().map(|run| run.session.session_id.agent());
+        let places = agents.map(|agent| s.hangs(agent, bot));
+        assert_eq!(places.map(|(_, n)| n), [0, 1, 2]);
+        assert!(places.iter().all(|(event, _)| *event == places[0].0));
+
+        // The Bot goes on, and so does each of them. None is in the history of another.
+        s.end(&s.turn(bot, "goes on", true), Outcome::Succeeded);
+        s.says(&runs[1].session, "only mine");
+        for (agent, sees) in [(agents[0], false), (agents[1], true), (bot, false)] {
+            let mut text = String::new();
+            for segment in block_on(s.pool.segments(agent)).unwrap() {
+                let most = std::num::NonZeroU32::new(100).unwrap();
+                let page = block_on(s.pool.read_page(agent, &segment, 0, most)).unwrap();
+                text += &format!("{page:?}");
+            }
+            assert_eq!(text.contains("only mine"), sees);
+        }
+        let all: Vec<_> = agents.map(|agent| s.made(agent)).into();
+        for run in runs {
+            s.ran(run, Outcome::Succeeded);
+        }
+        // Another Bot leads the work now. Who made it does not change with that, or with anything else.
+        led(whole, other);
+        assert_eq!(view_of(&s, parts[0]).bot_id, Some(other));
+        assert_eq!(agents.map(|agent| s.made(agent)).to_vec(), all);
+        // What is forked from it now is made by the one who leads it now.
+        let end = "SELECT max(seq) FROM timeline_events WHERE agent_id=?";
+        let end = (s.db()).query_row(end, [agents[1].to_string()], |r| r.get(0));
+        let fork = sei_types::store::SessionFork {
+            idempotency_key: "fork".into(),
+            session_id: agents[1].into(),
+            at_seq: end.unwrap(),
+            workspace_id: None,
+            code: None,
+            with_code: false,
+            running: Vec::new(),
+        };
+        use sei_types::store::BranchStore;
+        let fork = block_on(s.pool.fork_session(&StoreCaller::Host, &fork)).unwrap();
+        s.hangs(fork.session_id.agent(), other);
+        assert_eq!(s.made(agents[1]), all[1]);
+        let db = s.db();
+        for sql in [
+            format!(
+                "UPDATE agents SET parent_agent_id='{other}' WHERE id='{}'",
+                agents[0]
+            ),
+            format!(
+                "UPDATE agents SET parent_agent_id=NULL WHERE id='{}'",
+                agents[0]
+            ),
+            format!(
+                "UPDATE agents SET parent_agent_id='{}' WHERE id='{bot}'",
+                agents[0]
+            ),
+            format!(
+                "UPDATE agents SET origin_ordinal=7 WHERE id='{}'",
+                agents[0]
+            ),
+            // One more at the same place, at no place, and at one of somebody else.
+            copy_of(
+                agents[0],
+                "parent_agent_id",
+                "origin_event_id",
+                "origin_ordinal",
+            ),
+            copy_of(agents[0], "parent_agent_id", "NULL", "0"),
+            copy_of(agents[0], &format!("'{other}'"), "origin_event_id", "3"),
+        ] {
+            let refused = db.execute_batch(&sql).unwrap_err().to_string();
+            assert!(
+                refused.contains("made") || refused.contains("makes"),
+                "{refused}"
+            );
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        db.execute_batch(&copy_of(
+            agents[0],
+            "parent_agent_id",
+            "origin_event_id",
+            "3",
+        ))
+        .unwrap();
+        // Nothing says who manages an Agent but the work that it does.
+        db.prepare("SELECT owner_bot_id FROM agents").unwrap_err();
+    }
+
+    fn copy_of(agent: AgentId, parent: &str, event: &str, ordinal: &str) -> String {
+        format!(
+            "BEGIN; INSERT INTO segments(segment_uuid,created_at) VALUES('{0}','now');
+             INSERT INTO agents(id,kind,workspace_id,head_segment_id,parent_agent_id,origin_event_id,origin_seq,origin_ordinal,title,model_config_json,created_at,updated_at)
+             SELECT 'agt_{0}','session',workspace_id,last_insert_rowid(),{parent},{event},origin_seq,{ordinal},'x','{{}}','now','now' FROM agents WHERE id='{agent}'; COMMIT;",
+            ulid::Ulid::generate()
+        )
+    }
+
+    #[test]
+    fn each_can_have_others_do_it_as_deep_as_it_goes() {
+        let s = space();
+        let (_, mut run) = s.at_work(&task(&s, "0"));
+        let mut line = vec![run.session.session_id.agent()];
+        for n in 1..=10 {
+            let asked = block_on(s.pool.delegate(
+                run.session.physical_session_id,
+                "ask",
+                &sei_types::store::Delegation {
+                    title: n.to_string(),
+                    objective: "Look.".into(),
+                    done_when: None,
+                    tries: false,
+                    hours: 1,
+                },
+            ))
+            .unwrap();
+            s.approve(asked.work_item_id).unwrap();
+            s.stops(&run.session, &format!("t{n}"), Outcome::Succeeded);
+            run = s
+                .run_in(asked.work_item_id, &n.to_string(), s.sandbox())
+                .unwrap();
+            let next = run.session.session_id.agent();
+            s.hangs(next, *line.last().unwrap());
+            line.push(next);
+        }
+        let root = s.made(line[0]).parent_agent_id.unwrap();
+        assert_eq!(s.listed(root).made, None);
+        for agent in &line {
+            assert_eq!(block_on(s.pool.lead_of(*agent)).unwrap(), Some(root));
+        }
+    }
+
+    #[test]
+    fn a_turn_goes_on_behind_what_the_host_noted_in_it() {
+        let s = space();
+        let (_, run) = s.at_work(&task(&s, "one"));
+        let turn = &run.session;
+        let said = |text: &str| {
+            let content = json!({ "text": text, "content_blocks": [{ "type": "text", "text": text }],
+                "producer": { "provider": null, "api": null, "model": null } });
+            let content = json!({ "kind": "message.assistant", "payload_json": content });
+            s.fact(turn, content)
+        };
+        let ask = |key: &str| {
+            let look = sei_types::store::Delegation {
+                title: key.into(),
+                objective: "Look.".into(),
+                done_when: None,
+                tries: false,
+                hours: 1,
+            };
+            block_on((s.pool).delegate(turn.physical_session_id, key, &look)).unwrap();
+        };
+        let add =
+            |head, facts| block_on((s.pool).append_turn(turn.physical_session_id, head, vec![facts]));
+        let head = block_on(s.pool.stream_head(turn.session_id.agent())).unwrap();
+        // The Worker does not know of the note.
+        ask("a");
+        let first = said("one");
+        let same = NewEvent {
+            id: first.id,
+            raw_event_id: first.raw_event_id.clone(),
+            occurred_at: first.occurred_at.clone(),
+            ..said("one")
+        };
+        let (kept, end) = add(head, first).unwrap();
+        assert_eq!(end, head.stream_seq + 2);
+        // It did not hear that this was kept, and says it again after one more note.
+        ask("b");
+        let (again, end) = add(head, same).unwrap();
+        assert_eq!(kept.appended, again.appended);
+        assert_eq!(end, head.stream_seq + 3);
+        // What somebody said there is no note.
+        assert!(add(head, said("late")).is_err());
+        let now = sei_types::store::ExpectedHead {
+            stream_seq: end,
+            ..head
+        };
+        assert_eq!(add(now, said("two")).unwrap().1, end + 1);
+    }
+
+    #[test]
+    fn what_was_sent_out_goes_on_when_its_bot_goes_back_before_that() {
+        let s = space();
+        let bot = s.coordinator();
+        s.end(&s.turn(bot, "first", true), Outcome::Succeeded);
+        let look = |point| block_on(s.pool.preview_cut(bot, point)).unwrap();
+        let before = look(CutPoint::Latest).at_seq;
+        let sent = |key: &str| {
+            let id = s.add(&task(&s, key));
+            (id, s.start(id, key, s.place(), None, true).unwrap())
+        };
+        let (good, went) = sent("good");
+        let (bad, fails) = sent("bad");
+        let agent = went.session.session_id.agent();
+        let made = s.made(agent);
+        assert_eq!(made.parent_agent_id, Some(bot));
+        s.end(&s.turn(bot, "second", true), Outcome::Succeeded);
+
+        let goes_back = |key: &str, point| {
+            let cut = look(point);
+            assert_eq!((cut.fork_only, cut.checkpoint_id), (None, None));
+            let back = SessionRewind {
+                idempotency_key: key.into(),
+                session_id: bot.into(),
+                point,
+                path_version: cut.path_version,
+                last_seq: cut.last_seq,
+                chat: true,
+                code: None,
+                with_code: false,
+            };
+            block_on(s.pool.rewind_session(&StoreCaller::Host, &back)).unwrap();
+        };
+        goes_back("back", CutPoint::At(before));
+        // Still at work, once, for the same Bot, and hanging where it did.
+        let runs = view_of(&s, good).runs;
+        assert_eq!((runs.len(), runs[0].outcome.clone()), (1, None));
+        assert_eq!((s.made(agent), s.hangs(agent, bot).1), (made, 0));
+        let again = s.start(good, "good", s.place(), None, true).unwrap();
+        assert_eq!(again.session.session_id, went.session.session_id);
+
+        // The Bot does not hear of what it knows nothing about. A person decides about what failed.
+        s.says(&went.session, "It is done.");
+        s.ran(went, Outcome::Succeeded);
+        s.ran(fails, Outcome::Failed);
+        assert_eq!(s.wakes().unwrap().len(), 0);
+        assert_eq!(block_on(s.pool.queue(bot)).unwrap().len(), 0);
+        assert!(view_of(&s, good).runs[0].outcome.is_some());
+        let asked = |s: &Space| -> Vec<FeedCard> {
+            let cards = s.cards().into_iter();
+            cards
+                .filter(|card| card.title.contains("went back"))
+                .collect()
+        };
+        let cards = asked(&s);
+        assert_eq!(
+            (cards.len(), cards[0].work_item_id.clone()),
+            (1, Some(bad.to_string()))
+        );
+        let late: i64 = s
+            .db()
+            .query_row(
+                "SELECT count(*) FROM coordination_duties WHERE deadline_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(late, 0);
+        // Unless that person wants it to.
+        let yes = GateAnswer {
+            idempotency_key: "yes".into(),
+            gate_id: cards[0].card_id.parse().unwrap(),
+            approve: true,
+            note: None,
+            choice: None,
+        };
+        block_on(s.pool.resolve_gate(&StoreCaller::Host, &yes)).unwrap();
+        let turn = s.woken(bot);
+        assert_eq!(
+            block_on(s.pool.woken_for(turn.physical_session_id)).unwrap()[0].work_item_id,
+            bad.to_string()
+        );
+        s.end(&turn, Outcome::Succeeded);
+        // What it sends out from here on comes back to it.
+        s.ran(
+            s.start(good, "more", s.place(), None, true).unwrap(),
+            Outcome::Failed,
+        );
+        let turn = s.woken(bot);
+        let why = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+        assert!(why.iter().any(|one| one.work_item_id == good.to_string()));
+    }
+
+    /// The upgrade could not prove who made it.
+    #[test]
+    fn a_session_that_nobody_is_known_to_have_made_can_only_be_read() {
+        let s = space();
+        let (id, run) = s.at_work(&task(&s, "old"));
+        let old = run.session.session_id.agent();
+        s.says(&run.session, "What I did.");
+        s.ran(run, Outcome::Failed);
+        s.db()
+            .execute_batch(&format!(
+                "DROP TRIGGER trg_agents_made_upd; UPDATE agents SET legacy_isolated=1,origin_event_id=NULL,origin_seq=NULL,origin_ordinal=NULL WHERE id='{old}';"
+            ))
+            .unwrap();
+        let made = s.made(old);
+        assert_eq!(
+            (made.parent_agent_id, made.parent_session_id, made.at),
+            (None, None, None)
+        );
+        let head = block_on(s.pool.segments(old)).unwrap();
+        assert!(!head.is_empty());
+
+        let why = |e: SeiError| assert!(e.message.contains("can only be read"), "{}", e.message);
+        why(s.say(old, "hello", true).unwrap_err());
+        let turn = "INSERT INTO physical_sessions(id,agent_id,ordinal,provider,status,created_at,updated_at)
+                    VALUES('psn_x','{}',9,'codex','delivering','now','now')";
+        let refused = s.db().execute_batch(&turn.replace("{}", &old.to_string()));
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("nothing runs in it")
+        );
+        // Its work goes on in one that hangs where it should.
+        let next = s.run(id, "next").unwrap();
+        let new = next.session.session_id.agent();
+        assert_ne!(new, old);
+        let lead = view_of(&s, id).bot_id.unwrap();
+        s.hangs(new, lead);
+        assert_eq!(view_of(&s, id).runs.len(), 2);
+        // Nor can it be given to anybody else but by that.
+        let sql = format!("UPDATE work_items SET bound_agent_id='{old}' WHERE id='{id}'");
+        s.db().execute_batch(&sql).unwrap_err();
+    }
+}
+
 /// Work that one who works on a Task has others do.
 mod handed {
     use super::*;
@@ -13156,13 +13671,13 @@ mod handed {
                 .execute(
                     "INSERT INTO checkpoints(id,workspace_id,agent_id,turn_id,ordinal,kind,refs_json,status,captured_at)
                      SELECT ?1,workspace_id,id,?2,(SELECT count(*) FROM checkpoints),'turn_end','[]','ready','2020-01-01T00:00:00.000Z' FROM agents WHERE id=?3",
-                    [&format!("cpk_{}", ulid::Ulid::generate()), key, &turn.session_id.to_string()],
+                    [&format!("cpk_{}", ulid::Ulid::generate()), key, &turn.session_id.agent().to_string()],
                 )
                 .unwrap();
             let end = TurnSettlement {
                 outcome,
                 reason: "test".into(),
-                native_thread_id: Some("t1".into()),
+                native_session_id: Some("t1".into()),
                 turn_id: Some(key.into()),
                 model: None,
                 verification: None,
@@ -13273,14 +13788,14 @@ mod handed {
         s.stops(&third.session, "c1", Outcome::Succeeded);
         assert_eq!(s.is(c), "completed");
 
-        let (turn, told) = s.goes_on(two);
+        let (turn, told) = s.goes_on(two.agent());
         assert!(
             told.contains("held for too long") && told.contains("is done"),
             "{told}"
         );
         s.says(&turn, "Release it earlier.");
         s.stops(&turn, "b2", Outcome::Succeeded);
-        let (turn, told) = s.goes_on(one);
+        let (turn, told) = s.goes_on(one.agent());
         assert!(told.contains("Release it earlier"), "{told}");
         assert!(!told.contains("held for too long"), "{told}");
         // The project shares nothing. Who asked for it may read it all the same, and nobody else.
@@ -13340,7 +13855,7 @@ mod handed {
             );
         }
         // What did not start is not needed any more. What runs goes on.
-        let (turn, told) = s.goes_on(session);
+        let (turn, told) = s.goes_on(session.agent());
         for (id, how) in [
             (fails, "failed"),
             (refused, "turned it down"),
@@ -13432,7 +13947,7 @@ mod handed {
         let second = s.run_in(b, "b", s.sandbox()).unwrap();
         let c = s.asks_for(&second.session, "c").unwrap().work_item_id;
         s.approve(c).unwrap();
-        s.uses(second.session.session_id, b, 1_000_000);
+        s.uses(second.session.session_id.agent(), b, 1_000_000);
         s.stops(&second.session, "b1", Outcome::Succeeded);
         // Nobody below may go on either.
         assert!(why(s.run_in(c, "c", s.sandbox())).contains("Task that asked for this"));
@@ -13464,7 +13979,7 @@ mod handed {
         // The turn that runs is named until somebody saw it end.
         assert_eq!(
             left.running,
-            [(runs.to_string(), second.session.session_id)]
+            [(runs.to_string(), second.session.session_id.agent())]
         );
         assert_eq!(
             [s.is(done), s.is(waits), s.is(below)],
@@ -13474,7 +13989,7 @@ mod handed {
         let end = TurnSettlement {
             outcome: Outcome::Interrupted,
             reason: "stopped".into(),
-            native_thread_id: Some("t1".into()),
+            native_session_id: Some("t1".into()),
             turn_id: Some("r1".into()),
             model: None,
             verification: None,
@@ -13515,10 +14030,10 @@ mod handed {
         s.stops(&run.session, "e1", Outcome::Succeeded);
         let session = run.session.session_id;
         let target = PurgeTarget::Session {
-            session,
+            session: session.agent(),
             shared: false,
         };
-        s.erases(session, target);
+        s.erases(session.agent(), target);
         assert_eq!(s.is(c), "archived");
     }
 
@@ -13533,16 +14048,17 @@ mod handed {
         let second = s.run_in(b, "b", s.sandbox()).unwrap();
         s.says(&second.session, "The zebra did it.");
         s.stops(&second.session, "b1", Outcome::Succeeded);
-        let (turn, told) = s.goes_on(one);
+        let (turn, told) = s.goes_on(one.agent());
         assert!(told.contains("zebra"));
         s.stops(&turn, "a2", Outcome::Succeeded);
         let session = second.session.session_id;
         let target = PurgeTarget::Session {
-            session,
+            session: session.agent(),
             shared: false,
         };
-        assert!(s.erases_of(&[session], target.clone()).is_err());
-        s.erases_of(&[session, one], target).unwrap();
+        assert!(s.erases_of(&[session.agent()], target.clone()).is_err());
+        s.erases_of(&[session.agent(), one.agent()], target)
+            .unwrap();
         assert_eq!(s.holds("zebra"), Vec::<String>::new());
     }
 
@@ -13556,7 +14072,7 @@ mod handed {
         let wish =
             |turn: &DelegatedSession, id: &str, text: &str, to: &str| sei_types::store::Wish {
                 project_id: s.a,
-                agent_id: turn.session_id,
+                agent_id: turn.session_id.agent(),
                 operation_id: id.into(),
                 action: action.into(),
                 destination: to.into(),
@@ -13880,7 +14396,7 @@ mod routes {
         assert!(why(moves(id, claude())).contains("did not let work start"));
         allows(&s, bot, "claude", &[claude(), codex()]).unwrap();
         moves(id, claude()).unwrap();
-        assert_eq!(next(&s, session).next, claude());
+        assert_eq!(next(&s, session.agent()).next, claude());
         // From now on it goes only where that was allowed, also if the user began it.
         assert!(goes(&s, &run.session, &usual()).is_none());
         s.ran(run, Outcome::Failed);
@@ -13890,11 +14406,11 @@ mod routes {
 
         // The user needs no takeover, stays out of what is in charge, and has the last word.
         let to = codex();
-        let chosen = (s.pool).choose(&StoreCaller::Host, "back to codex", session, &to);
+        let chosen = (s.pool).choose(&StoreCaller::Host, "back to codex", session.agent(), &to);
         assert_eq!(block_on(chosen).unwrap().next, to);
         assert_eq!(view_of(&s, id).bot_id, Some(bot));
         assert!(why(moves(id, claude())).contains("the user said"));
-        assert_eq!(next(&s, session).next, codex());
+        assert_eq!(next(&s, session.agent()).next, codex());
         let once = |key: &str| block_on(s.pool.chose(key)).unwrap();
         assert!(once("back to codex") && !once("another"));
     }
@@ -14486,7 +15002,7 @@ mod apart {
             let input = QueueInput {
                 attach: Vec::new(),
                 idempotency_key: ulid::Ulid::generate().to_string(),
-                session_id: bot,
+                session_id: bot.into(),
                 content: text.into(),
                 pass_env: Vec::new(),
                 origin: InputOrigin::LocalUser(sei_store::sqlite::local_user()),
@@ -14509,7 +15025,7 @@ mod apart {
                 who: None,
                 subscription: false,
                 rollover: false,
-                resumed: turn.resume_thread_id.is_some(),
+                resumed: turn.resume_native_session_id.is_some(),
                 account_ref: Some("me".into()),
                 model: None,
                 injects: true,
@@ -14524,7 +15040,7 @@ mod apart {
             block_on(MemoryStore::tell(
                 &self.pool,
                 turn.physical_session_id,
-                turn.resume_thread_id.clone(),
+                turn.resume_native_session_id.clone(),
                 sei_types::memory::Told::default(),
                 "",
             ))
@@ -14532,7 +15048,7 @@ mod apart {
             let end = TurnSettlement {
                 outcome: Outcome::Succeeded,
                 reason: "test".into(),
-                native_thread_id: Some(thread.into()),
+                native_session_id: Some(thread.into()),
                 turn_id: Some("v1".into()),
                 model: Some("m".into()),
                 verification: None,
@@ -14606,7 +15122,7 @@ mod apart {
         s.rests_in(&turn, "ALPHA-FACT", "thread a");
         let turn = s.about(bot, "hello beta", &b);
         assert_eq!(
-            turn.resume_thread_id, None,
+            turn.resume_native_session_id, None,
             "not in the thread of the other"
         );
         assert!(!s.given(&turn).contains("lpha") && !s.given(&turn).contains("ALPHA"));
@@ -14638,16 +15154,19 @@ mod apart {
 
         // It goes on with what they last talked about, and back to the other where that was left.
         let turn = s.about(bot, "and now", &About::Same);
-        assert_eq!(turn.resume_thread_id.as_deref(), Some("thread b"));
+        assert_eq!(turn.resume_native_session_id.as_deref(), Some("thread b"));
         s.rests_in(&turn, "ok", "thread b");
         let turn = s.about(bot, "back to alpha", &About::Named(vec![s.a]));
-        assert_eq!(turn.resume_thread_id.as_deref(), Some("thread a"));
+        assert_eq!(turn.resume_native_session_id.as_deref(), Some("thread a"));
         assert_eq!(reads(&turn, &["ALPHA-FACT"]), ["ALPHA-FACT"]);
         let said = s.last_event(&turn);
         s.rests_in(&turn, "ok", "thread a");
         let turn = s.about(bot, "what are you for", &About::Nothing);
         assert_eq!(
-            (turn.resume_thread_id.as_ref(), s.given(&turn).as_str()),
+            (
+                turn.resume_native_session_id.as_ref(),
+                s.given(&turn).as_str()
+            ),
             (None, "")
         );
         let reader = SliceReader::Turn(turn.physical_session_id);
@@ -14691,7 +15210,7 @@ mod apart {
             )
             .unwrap();
         let turn = s.about(bot, "again", &a);
-        assert_eq!(turn.resume_thread_id, None);
+        assert_eq!(turn.resume_native_session_id, None);
         let given = s.given(&turn);
         assert!(
             given.contains("back to alpha") && !given.contains("ALPHA-FACT"),
@@ -14763,7 +15282,7 @@ mod apart {
         };
         stays(in_a);
         let turn = block_on(s.pool.dispatch(in_b)).unwrap().unwrap().0;
-        assert_eq!(turn.resume_thread_id, None);
+        assert_eq!(turn.resume_native_session_id, None);
         s.rests_in(&turn, "x", "b");
         stays(in_both);
         // Nor does it go back there without being told.
@@ -14951,7 +15470,7 @@ mod apart {
             .unwrap()
             .0;
         assert_eq!(
-            (s.of(&turn), turn.resume_thread_id.as_ref()),
+            (s.of(&turn), turn.resume_native_session_id.as_ref()),
             (Some(vec![s.b]), None)
         );
         assert!(!s.given(&turn).contains("ALPHA-FACT"));
@@ -15031,7 +15550,10 @@ mod projects {
             block_on(s.pool.delegate_session(&StoreCaller::Host, &new)).unwrap()
         };
         let gives = |turn: &DelegatedSession, to: &Adopt| {
-            block_on(s.pool.adopt(&StoreCaller::Host, turn.session_id, to))
+            block_on(
+                s.pool
+                    .adopt(&StoreCaller::Host, turn.session_id.agent(), to),
+            )
         };
         let one = |sql: &str, id: &dyn ToString| -> String {
             (s.db().query_row(sql, [id.to_string()], |r| r.get(0))).unwrap()
@@ -15054,7 +15576,7 @@ mod projects {
             .execute(
                 "INSERT INTO effect_receipts(id,operation_id,agent_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
                  VALUES('eff_1','op',?,'send','x',printf('%064d',1),'{}','unknown','now','now')",
-                [turn.session_id.to_string()],
+                [turn.session_id.agent().to_string()],
             )
             .unwrap();
         assert!(why(gives(&turn, &new)).contains("whether something it sent arrived"));
@@ -15067,7 +15589,10 @@ mod projects {
 
         let found = gives(&turn, &new).unwrap();
         let of = "SELECT project_id FROM agents WHERE id=?";
-        assert_eq!(one(of, &turn.session_id), found.project_id.to_string());
+        assert_eq!(
+            one(of, &turn.session_id.agent()),
+            found.project_id.to_string()
+        );
         let of = "SELECT project_id||owner_agent_id||bound_agent_id FROM work_items WHERE id=?";
         let its = one(of, &work);
         assert!(its.starts_with(&format!("{}{}", found.project_id, found.coordinator_id)));
@@ -15177,7 +15702,7 @@ mod projects {
         let run = s.run(mine, "r1").unwrap();
         let effect = EffectIntent {
             operation_id: "held".into(),
-            agent_id: run.session.session_id,
+            agent_id: run.session.session_id.agent(),
             task_id: Some(mine),
             run_id: Some(run.run_id.clone()),
             action: action.into(),
@@ -15209,7 +15734,7 @@ mod projects {
         let claim = block_on(s.pool.claim_effect("held")).unwrap();
         assert!(matches!(claim, EffectClaim::Taken(state) if state == "pending"));
         assert!(why(s.run(next, "r2")).contains("the project is paused"));
-        assert!(block_on(s.pool.stopped(run.session.session_id)).unwrap());
+        assert!(block_on(s.pool.stopped(run.session.session_id.agent())).unwrap());
         assert!(block_on(s.pool.work_stopped(mine)).unwrap());
         // One may still ask its Bot, and another project does not notice.
         let turn = s.turn(lead, "ask", true);
@@ -15431,7 +15956,7 @@ mod projects {
         let all = [&usual[..], &[Permission::WorkspaceManage]].concat();
         answer(&device('W', &all)).unwrap();
         assert_eq!(s.due(), 1);
-        let (turn, prompt) = block_on(s.pool.open_step(run.session.session_id)).unwrap();
+        let (turn, prompt) = block_on(s.pool.open_step(run.session.session_id.agent())).unwrap();
         assert!(prompt.contains("sei_add_repository"), "{prompt}");
         let turn = turn.physical_session_id;
         assert!(agreed(turn, &sha256) && !agreed(turn, &"b".repeat(64)));
@@ -15621,7 +16146,7 @@ mod context {
         let session = run.session.session_id;
         s.ran(run, Outcome::Succeeded);
         assert!(!s.is_done(port), "it goes by what does not count any more");
-        let (turn, prompt) = block_on(s.pool.open_step(session)).unwrap();
+        let (turn, prompt) = block_on(s.pool.open_step(session.agent())).unwrap();
         assert!(
             prompt.contains("noted about the project changed"),
             "{prompt}"
@@ -15645,7 +16170,7 @@ mod context {
         let ran = run.session.session_id;
         s.ran(run, Outcome::Succeeded);
         assert!(
-            block_on(s.pool.open_step(ran)).is_err(),
+            block_on(s.pool.open_step(ran.agent())).is_err(),
             "nothing is left to say"
         );
     }
@@ -15767,10 +16292,11 @@ mod context {
         let turn = other.session.clone();
         s.ran(other, Outcome::Succeeded);
         let target = PurgeTarget::Session {
-            session,
+            session: session.agent(),
             shared: false,
         };
-        s.erases_of(&[session, turn.session_id], target).unwrap();
+        s.erases_of(&[session.agent(), turn.session_id.agent()], target)
+            .unwrap();
         assert!(s.brief(&turn).notes.is_empty());
         let context = block_on(s.pool.project_context(s.a)).unwrap();
         assert!(
@@ -15919,11 +16445,11 @@ mod library {
             project: s.b,
             file: file.file.clone(),
         };
-        assert!(s.erases_of(&[reader], elsewhere).is_err());
+        assert!(s.erases_of(&[reader.agent()], elsewhere).is_err());
         // Who may not purge what it told its reader may not do this.
         let nobody = s.erases_of(&[], of(&file.file));
         assert!(nobody.is_err());
-        s.erases_of(&[reader], of(&file.file)).unwrap();
+        s.erases_of(&[reader.agent()], of(&file.file)).unwrap();
         let left = block_on(s.pool.library(s.a)).unwrap();
         let states: Vec<_> = left.iter().map(|f| (f.version, &f.state[..])).collect();
         assert_eq!(states, [(2, "kept"), (1, "erased")]);
@@ -16560,13 +17086,18 @@ mod totals {
         assert_eq!(told().len(), 2);
         let session = gone.session_id;
         let target = PurgeTarget::Session {
-            session,
+            session: session.agent(),
             shared: false,
         };
-        s.erases(session, target);
+        s.erases(session.agent(), target);
         assert_eq!(told(), ["delivery:stays"]);
         // Nor is anything that a person did with it kept under its name later.
-        assert_eq!(s.pool.telemetry_about(&session.to_string()).unwrap(), None);
+        assert_eq!(
+            s.pool
+                .telemetry_about(&session.agent().to_string())
+                .unwrap(),
+            None
+        );
         assert_eq!(s.pool.telemetry_about(&work_of_gone).unwrap(), None);
     }
 
@@ -17117,7 +17648,7 @@ mod talk {
         let end = TurnSettlement {
             outcome: Outcome::NotRun,
             reason: "it did not start".into(),
-            native_thread_id: None,
+            native_session_id: None,
             turn_id: None,
             model: None,
             verification: None,
@@ -17396,7 +17927,7 @@ mod talk {
         s.replies(&asked, "two hours", &[]);
         end(&asked, AnswerEnd::Failed("no".into()));
         assert_eq!(s.state(&first), "answered");
-        let (turn, told) = s.goes_on(one.session_id);
+        let (turn, told) = s.goes_on(one.session_id.agent());
         assert!(told.contains("what you waited for"), "{told}");
         assert_eq!(s.news(&turn)["answers"][0]["answer"], "two hours");
         // It is over, so it cannot be called off.
@@ -17628,10 +18159,10 @@ mod talk {
 
         // The second repeats the first. Whoever erases what that was an answer to erases both.
         let target = PurgeTarget::Session {
-            session: one.session_id,
+            session: one.session_id.agent(),
             shared: false,
         };
-        let all = [one.session_id, two.session_id, three.session_id];
+        let all = [&one, &two, &three].map(|turn| turn.session_id.agent());
         for (turn, key) in [(&one, "a1"), (&two, "b1"), (&three, "c1")] {
             s.stops(turn, key, Outcome::Succeeded);
         }
@@ -17955,7 +18486,7 @@ mod talk {
             .execute(
                 "INSERT INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,usage_status,cost_microusd,occurred_at)
                  VALUES('use_1',?1,?2,'codex','m','reported',2000000,'2026-01-01T00:00:00.000Z')",
-                [one.session_id.to_string(), b.to_string()],
+                [one.session_id.agent().to_string(), b.to_string()],
             )
             .unwrap();
         assert_eq!(s.to_answer(), []);

@@ -5,7 +5,7 @@
 use super::{
     Result, StoreError, StorePool,
     attachments::in_message,
-    cold, dispatch, handoff,
+    cold, dispatch, forest, handoff,
     project::{NOW, new_id},
     purge, queue, segment, session,
 };
@@ -247,6 +247,9 @@ fn fork_only(tx: &Transaction<'_>, agent: AgentId, place: &Place) -> Result<Opti
     if archived(tx, &id)? {
         return Ok(Some("part of its history was archived"));
     }
+    if super::forest::isolated(tx, &id)? {
+        return Ok(Some("nothing says which Agent made this Session"));
+    }
     match handoff::controlled(tx, &id) {
         Err(StoreError::NotHeld) => {
             return Ok(Some("a Task runs this Session for somebody else"));
@@ -293,9 +296,9 @@ fn preview(tx: &Transaction<'_>, agent: AgentId, point: CutPoint) -> Result<Cut>
         at,
         |r| r.get(0),
     )?;
-    let (path_version, last_seq, workspace): (i64, i64, String) = tx.query_row(
+    let (path_version, last_seq, workspace): (i64, i64, Option<String>) = tx.query_row(
         "SELECT path_version,(SELECT coalesce(max(seq),0) FROM agent_events WHERE agent_id=a.id),workspace_id
-         FROM agents a WHERE id=? AND kind='session'",
+         FROM agents a WHERE id=?",
         [&id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -304,10 +307,14 @@ fn preview(tx: &Transaction<'_>, agent: AgentId, point: CutPoint) -> Result<Cut>
         Some((_, op)) => {
             (op["code"]["protection_checkpoint_id"].as_str()).and_then(|id| id.parse().ok())
         }
-        None => code_at(tx, agent, &workspace, &place)?,
+        // A Bot has no files of its own: only its conversation goes back.
+        None => match &workspace {
+            Some(workspace) => code_at(tx, agent, workspace, &place)?,
+            None => None,
+        },
     };
     Ok(Cut {
-        session_id: agent,
+        session_id: agent.into(),
         at_seq: place.at_seq,
         path_version,
         last_seq,
@@ -406,17 +413,17 @@ fn fork(
     if let Some(original) = prior {
         return Ok(original);
     }
-    let source = req.session_id.to_string();
+    let source = req.session_id.agent().to_string();
     let (place, mut open, read) = match found? {
         Some((place, open)) => (place, open, segment::Archives::Read),
         None => {
-            let place = locate(tx, req.session_id, CutPoint::At(req.at_seq))?;
+            let place = locate(tx, req.session_id.agent(), CutPoint::At(req.at_seq))?;
             let open = open_tools(tx, &place)?;
             (place, open, segment::Archives::Unread)
         }
     };
     // Moved since it was looked up. `segment::branch` refuses what was archived or purged since.
-    let head = session::head(tx, req.session_id)?;
+    let head = session::head(tx, req.session_id.agent())?;
     if place.path != head.head_segment_id {
         return Err(StoreError::Conflict);
     }
@@ -452,6 +459,12 @@ fn fork(
                 .collect::<Vec<_>>(),
         );
     }
+    let lead: String = tx.query_row(
+        &format!("SELECT {} FROM agents a WHERE a.id=?", forest::lead("a")),
+        [&source],
+        |r| r.get(0),
+    )?;
+    let place_of = forest::new(tx, &lead, json!({ "fork_of": source }))?;
     let child: AgentId = new_id("agt_");
     let root: i64 = tx.query_row(
         &format!("INSERT INTO segments(segment_uuid,created_at) VALUES(lower(hex(randomblob(16))),{NOW}) RETURNING segment_id"),
@@ -463,8 +476,9 @@ fn fork(
     tx.execute(
         &format!(
             "INSERT INTO agents(id,kind,workspace_id,project_id,head_segment_id,parent_agent_id,title,status,
-               fork_from_agent_id,fork_at_seq,fork_reset_seq,model_config_json,created_at,updated_at)
-             SELECT ?1,'session',?2,project_id,?3,parent_agent_id,title||' (fork)','idle',id,?4,?7,?5,{NOW},{NOW}
+               fork_from_agent_id,fork_at_seq,fork_reset_seq,model_config_json,
+               origin_event_id,origin_seq,origin_ordinal,created_at,updated_at)
+             SELECT ?1,'session',?2,project_id,?3,?8,title||' (fork)','idle',id,?4,?7,?5,?9,?10,?11,{NOW},{NOW}
              FROM agents WHERE id=?6"
         ),
         (
@@ -475,6 +489,10 @@ fn fork(
             choice,
             &source,
             handoff::reset(tx, &source)?,
+            &place_of.parent,
+            &place_of.event,
+            place_of.seq,
+            place_of.ordinal,
         ),
     )?;
     let made = segment::fork(
@@ -490,14 +508,14 @@ fn fork(
         tx,
         child,
         json!({
-            "action": "fork", "at_seq": req.at_seq, "source_agent_id": req.session_id,
+            "action": "fork", "at_seq": req.at_seq, "source_agent_id": req.session_id.agent(),
             "from": { "segment": made.source_segment, "stream_seq": made.through_stream_seq, "seq": req.at_seq },
             "to": { "segment": made.child_segment, "agent_id": child }, "code": req.code,
         }),
         &open,
     )?;
     let forked = Forked {
-        session_id: child,
+        session_id: child.into(),
         source_session_id: req.session_id,
         workspace_id: workspace.parse().map_err(|_| StoreError::Reconcile)?,
         operation_id: operation,
@@ -515,13 +533,13 @@ fn rewind(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionRewind) -> Re
     if let Some(original) = prior {
         return Ok(original);
     }
-    let id = req.session_id.to_string();
+    let id = req.session_id.agent().to_string();
     if archived(tx, &id)? {
         return Err(StoreError::ForkOnly(
             "part of its history was archived".into(),
         ));
     }
-    let cut = preview(tx, req.session_id, req.point)?;
+    let cut = preview(tx, req.session_id.agent(), req.point)?;
     let still: bool = tx.query_row(
         "SELECT status IN ('idle','error') AND path_version=? FROM agents WHERE id=? AND deleted_at IS NULL",
         (req.path_version, &id),
@@ -535,8 +553,8 @@ fn rewind(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionRewind) -> Re
     }
     let mut operation = None;
     if req.chat {
-        let place = locate(tx, req.session_id, req.point)?;
-        let from = session::head(tx, req.session_id)?;
+        let place = locate(tx, req.session_id.agent(), req.point)?;
+        let from = session::head(tx, req.session_id.agent())?;
         let new = segment::branch(
             tx,
             place.path,
@@ -554,9 +572,9 @@ fn rewind(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionRewind) -> Re
         if moved != 1 {
             return Err(StoreError::Conflict);
         }
-        // Every thread it had knows more than the Session now shows, so none is returned to.
-        purge::invalidate_bindings(tx, &[req.session_id])?;
-        queue::pause(tx, req.session_id)?;
+        // Every native session it had knows more than the Session now shows, so none is returned to.
+        purge::invalidate_bindings(tx, &[req.session_id.agent()])?;
+        queue::pause(tx, req.session_id.agent())?;
         let mut fields = json!({
             "action": "rewind", "at_seq": cut.at_seq,
             "from": { "segment": uuid(tx, from.head_segment_id)?, "stream_seq": from.stream_seq, "seq": cut.last_seq },
@@ -566,7 +584,7 @@ fn rewind(tx: &Transaction<'_>, caller: &StoreCaller, req: &SessionRewind) -> Re
         if let Some((undone, _)) = &place.undoes {
             fields["undoes"] = json!(undone);
         }
-        operation = Some(record(tx, req.session_id, fields, &cut.open_tools)?);
+        operation = Some(record(tx, req.session_id.agent(), fields, &cut.open_tools)?);
     }
     let rewound = Rewound {
         session_id: req.session_id,
@@ -644,7 +662,7 @@ pub(super) fn unseen(tx: &Connection, agent: &str) -> Result<bool> {
 }
 
 /// Write the boundary, for the attempt of the Task that goes on after it, and give up every
-/// thread that knows what came before.
+/// native session that knows what came before.
 pub(super) fn restart(
     tx: &Transaction<'_>,
     agent: AgentId,
@@ -677,7 +695,7 @@ pub(super) fn restart(
     if moved != 1 {
         return Err(StoreError::Conflict);
     }
-    // Every thread it had knows what came before, so none is returned to.
+    // Every native session it had knows what came before, so none is returned to.
     purge::invalidate_bindings(tx, &[agent])?;
     tx.execute("UPDATE agents SET status='idle' WHERE id=?", [&id])?;
     queue::pause(tx, agent)?;
@@ -736,7 +754,7 @@ fn operations(db: &rusqlite::Connection, agent: AgentId) -> Result<Vec<Operation
     let mut query = db.prepare(
         "SELECT e.id,e.seq,e.agent_id,e.occurred_at,e.payload_json FROM timeline_events e
          WHERE e.agent_id IN (SELECT id FROM agents WHERE id=?1 OR fork_from_agent_id=?1)
-           AND e.kind IN ('branch.created','checkpoint') AND e.codec=0
+           AND e.kind IN ('branch.created','checkpoint') AND e.codec=0 AND e.payload_json->>'$.action' IS NOT 'dispatch'
            AND (e.agent_id=?1 OR json_extract(e.payload_json,'$.source_agent_id')=?1) ORDER BY e.seq",
     )?;
     let rows = query.query_map([agent.to_string()], |r| {
@@ -753,7 +771,7 @@ fn operations(db: &rusqlite::Connection, agent: AgentId) -> Result<Vec<Operation
         Ok(OperationRecord {
             id: id.parse().map_err(|_| StoreError::Reconcile)?,
             seq,
-            session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
+            session_id: session::of(&agent)?,
             occurred_at,
             operation: serde_json::from_str(&fields)?,
         })
@@ -813,8 +831,8 @@ impl BranchStore for StorePool {
     ) -> StoreResult<Forked> {
         let (pool, caller, req) = (self.clone(), caller.clone(), request.clone());
         blocking::unblock(move || {
-            let found = look(&pool, req.session_id, |tx| {
-                let place = locate(tx, req.session_id, CutPoint::At(req.at_seq))?;
+            let found = look(&pool, req.session_id.agent(), |tx| {
+                let place = locate(tx, req.session_id.agent(), CutPoint::At(req.at_seq))?;
                 let open = open_tools(tx, &place)?;
                 Ok((place, open))
             });

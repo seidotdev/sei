@@ -66,7 +66,7 @@ fn call(of: Columns) -> Result<ClientCall> {
     let answer = receipt.as_deref().map(serde_json::from_str).transpose()?;
     Ok(ClientCall {
         id: id(&own)?,
-        session: id(&session)?,
+        session: super::session::of(&session)?,
         set: id(&text(&is["set"]))?,
         turn: id(&text(&is["turn"]))?,
         call: text(&is["call"]),
@@ -428,7 +428,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
             title,
             project_id: None,
             work_item_id: None,
-            session_id: Some(call.session.to_string()),
+            session_id: Some(call.session),
             lead: None,
             options,
             details: json!({ "input": call.input, "device": call.by.unwrap_or(call.offered_by),

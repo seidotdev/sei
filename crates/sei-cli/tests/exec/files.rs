@@ -267,7 +267,7 @@ fn files_go_on_where_they_stopped_and_only_for_whom_they_were_opened() {
         let (mine, _mine) = device(&remote::invite(home, &[])).await;
         let (other, _other) = device(&remote::invite(home, &["--scope", &project])).await;
         let large = events(home, &session, "tool.result").await.pop().unwrap();
-        let what = json!({ "agent_id": session, "event_id": large });
+        let what = json!({ "session_id": session, "event_id": large });
         let open = does(&mine, "query", "file.open", what).await.unwrap();
         assert_eq!(open["sha256"], sum(whole));
         assert_eq!(open["byte_length"], whole.len());
@@ -290,7 +290,7 @@ fn files_go_on_where_they_stopped_and_only_for_whom_they_were_opened() {
 
         // The file that went with the message.
         let sent = events(home, &session, "message.user").await.remove(0);
-        let what = |n: u64| json!({ "agent_id": session, "event_id": sent, "attachment": n });
+        let what = |n: u64| json!({ "session_id": session, "event_id": sent, "attachment": n });
         let open = does(&mine, "query", "file.open", what(0)).await.unwrap();
         let picture = open["resource_id"].as_str().unwrap();
         let (_, _, got) = sends(&mine, "GET", picture, ("accept", "*/*"), b"").await;
@@ -372,7 +372,7 @@ fn nothing_that_lasts_keeps_a_device_from_stopping_everything() {
         // Nobody reads any of these.
         let began = Instant::now();
         let large = events(home, &done, "tool.result").await.pop().unwrap();
-        let what = json!({ "agent_id": done, "event_id": large });
+        let what = json!({ "session_id": done, "event_id": large });
         let mut unread = Vec::new();
         for _ in 0..3 {
             let open = does(&mine, "query", "file.open", what.clone())

@@ -16,10 +16,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Trace {
     pub trace_id: String,
-    pub session_id: String,
+    pub session_id: crate::id::SessionId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_item_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,9 +56,9 @@ pub struct Span {
 }
 
 /// A Session's history, gone through again from its first event without a model or a tool.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Replay {
-    pub session_id: String,
+    pub session_id: crate::id::SessionId,
     pub events: u64,
     /// Of every event in order. The same before and after the history is archived.
     pub digest: String,

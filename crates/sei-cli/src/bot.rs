@@ -745,7 +745,7 @@ async fn send(
     let item = (call(home, "agent.queue_list", params, None).await).map_err(fail)?;
     waited(&item)?;
     // Newest first: its answer is what it said after the last thing it was told.
-    let params = json!({ "agent_id": bot["id"], "limit": 100 });
+    let params = json!({ "session_id": crate::session_of(text(bot, "id")), "limit": 100 });
     let page = (call(home, "diary.read", params, None).await).map_err(fail)?;
     let mut said: Vec<&Value> = all(&page["entries"])
         .take_while(|e| text(e, "kind") != "message.user")

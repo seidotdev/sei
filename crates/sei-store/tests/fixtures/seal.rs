@@ -8,8 +8,12 @@ pub fn create_delegated_session(db: &Connection, source: &str) {
           SELECT 'wks_p','prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',id,'chk_p','w','now','now' FROM hosts;
         INSERT INTO segments(segment_uuid,created_at) VALUES('delegated','now');
         INSERT INTO segment_paths VALUES(3,3,NULL);").unwrap();
-    db.execute("INSERT INTO agents(id,kind,parent_agent_id,workspace_id,head_segment_id,title,model_config_json,created_at,updated_at)
-        VALUES(?,'session',?,'wks_p',3,'shared','{}','now','now')",(source, "agt_01ARZ3NDEKTSV4RRFFQ69G5FAV")).unwrap();
+    let bot = "agt_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    db.execute("INSERT INTO timeline_events(id,segment_id,stream_seq,batch_end_stream_seq,agent_id,channel,acts_for_role,actor_kind,kind,payload_json,content_sha256,occurred_at)
+        SELECT 'evt_dispatch',1,n,n,?1,'cli','owner','system','branch.created','{\"action\":\"dispatch\"}','dispatch','now'
+        FROM (SELECT coalesce(max(stream_seq),0)+1 AS n FROM timeline_events WHERE segment_id=1)",[bot]).unwrap();
+    db.execute("INSERT INTO agents(id,kind,parent_agent_id,origin_event_id,origin_seq,origin_ordinal,workspace_id,head_segment_id,title,model_config_json,created_at,updated_at)
+        SELECT ?,'session',?,id,seq,0,'wks_p',3,'shared','{}','now','now' FROM timeline_events WHERE id='evt_dispatch'",(source, bot)).unwrap();
 }
 
 pub fn register_pack(

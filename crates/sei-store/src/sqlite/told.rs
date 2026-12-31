@@ -43,7 +43,7 @@ pub(super) fn done(tx: &Transaction<'_>, item: &str) -> Result<()> {
              FROM work_items w,agents a WHERE w.id=? AND a.id=? AND a.kind='bot' AND a.deleted_at IS NULL",
             soon("a.id")
         ),
-        (item, from.to_string()),
+        (item, from.agent().to_string()),
     )?;
     Ok(())
 }

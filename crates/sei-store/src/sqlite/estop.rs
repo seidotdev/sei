@@ -3,7 +3,7 @@
 use super::{
     Result, StoreError, StorePool, effects,
     project::NOW,
-    session::{OBSERVED, caller_key, prior_receipt, receipt},
+    session::{self, OBSERVED, caller_key, prior_receipt, receipt},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -263,7 +263,7 @@ fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
                 _ => "stopped",
             };
             Ok(StoppedTurn {
-                session_id: session.parse().map_err(|_| StoreError::Reconcile)?,
+                session_id: session::of(&session)?,
                 turn: turn.parse().map_err(|_| StoreError::Reconcile)?,
                 title,
                 state: state.into(),

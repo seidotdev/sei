@@ -31,7 +31,7 @@ pub(super) fn enqueue(
     input: &QueueInput,
     about: &About,
 ) -> Result<QueueEntry> {
-    let sender = authorization::input_origin(tx, input.session_id, input.origin)?;
+    let sender = authorization::input_origin(tx, input.session_id.agent(), input.origin)?;
     // Local callers share the receipts of the other local methods.
     let caller = match input.origin {
         InputOrigin::LocalUser(_) => "host".to_owned(),
@@ -45,7 +45,7 @@ pub(super) fn enqueue(
         return Err(StoreError::InvalidEvent);
     }
     let mut request = json!({
-        "session_id": input.session_id, "content": input.content, "pass_env": input.pass_env,
+        "session_id": input.session_id.agent(), "content": input.content, "pass_env": input.pass_env,
     });
     // Added only when asked for, so older receipts keep their digest.
     if input.steer {
@@ -75,22 +75,30 @@ pub(super) fn enqueue(
         let item = receipt["queue_item_id"].as_str().map(str::parse);
         return entry(tx, item.and_then(|v| v.ok()).ok_or(StoreError::Reconcile)?);
     }
-    let agent = input.session_id.to_string();
+    let agent = input.session_id.agent().to_string();
     check_open(tx, &agent)?;
     let running = running(tx, &agent)?;
     // It was meant for another turn, and possibly for another Task.
     if (input.turn).is_some_and(|turn| running != Some(turn.to_string())) {
-        return Err(StoreError::Fenced);
+        return Err(OVER);
     }
     // Guidance goes to the running turn, whatever waits behind that. That turn never gets to know of
     // another project.
-    let now = match running.as_deref().filter(|_| input.steer) {
+    let steer = input.steer;
+    if steer && running.is_none() {
+        return Err(OVER);
+    }
+    let now = match running.as_deref().filter(|_| steer) {
         Some(turn) => scope::of_turn(tx, turn)?,
         None => None,
     };
     let within = scope::asked(tx, &agent, about, now.as_deref())?;
-    let steer = input.steer && running.is_some() && now == within;
-    let held = !steer && (blocked(tx, input.session_id)? || exists(tx, &agent, "status='paused'")?);
+    if steer && now != within {
+        return Err(StoreError::CannotRun(
+            "the running turn is about something else and never gets to know of this; send it as a message of its own",
+        ));
+    }
+    let held = !steer && held(tx, input.session_id.agent())?;
     // What a person says goes before what Sei has to say. That keeps its own order: two inputs in
     // one place would each wait for the other.
     tx.execute(
@@ -114,15 +122,15 @@ pub(super) fn enqueue(
     tx.execute(
         &format!(
             "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_device_id,
-               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,attachments_json,scope_json,created_at,updated_at)
+               origin_local_uid,content,pass_env_json,status,urgency,target_task_id,model_config_json,attended,attachments_json,scope_json,expected_turn_id,created_at,updated_at)
              VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2 AND NOT (origin_host=1 AND status='pending')),
-               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,?12,?13,{NOW},{NOW})"
+               'cli',?3,?4,?5,?6,?7,?8,?9,(SELECT id FROM work_items WHERE active_agent_id=?2 AND ?9='steer'),?10,?11,?12,?13,?14,{NOW},{NOW})"
         ),
         (id.to_string(), &agent, sender, device, uid, &input.content, json!(input.pass_env).to_string(),
          if held { "paused" } else { "pending" }, if steer { "steer" } else { "queued" },
          // Fixed now: a later switch is for later inputs.
          serde_json::to_string(&handoff::choice(tx, &agent)?)?,
-         input.attended && uid.is_some(), attachments::stored(&files)?, within),
+         input.attended && uid.is_some(), attachments::stored(&files)?, within, running.filter(|_| steer)),
     )?;
     // Only the ID: a copy of the text would outlive a purge.
     session::receipt(
@@ -168,7 +176,7 @@ fn enqueue_answers(
     set: EffectId,
     input: &QueueInput,
 ) -> Result<Option<QueueItemId>> {
-    let agent = input.session_id.to_string();
+    let agent = input.session_id.agent().to_string();
     let open = calls::open(tx, &agent)?;
     let Some(first) = (open.first()).filter(|one| one.set == set) else {
         return Ok(None);
@@ -176,7 +184,7 @@ fn enqueue_answers(
     if !open.iter().all(ClientCall::settled) {
         return Ok(None);
     }
-    let queue = entries(tx, input.session_id)?;
+    let queue = entries(tx, input.session_id.agent())?;
     // The turn that asked cannot take them.
     let turn = running(tx, &agent)?.filter(|turn| *turn != first.turn.to_string());
     let with = queue.iter().find(|one| match &turn {
@@ -206,10 +214,11 @@ fn running(tx: &Transaction<'_>, agent: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// A Session whose vendor thread is lost can only go on after an explicit rebuild. A Bot just
-/// goes on: its conversation is the history, whichever thread it is in.
+/// A Session whose native session is lost can only go on after an explicit rebuild. A Bot just
+/// goes on: its conversation is the history, whichever native session it is in.
 pub(super) fn check_open(tx: &Transaction<'_>, agent: &str) -> Result<()> {
     super::seal::not_archived(tx, agent)?;
+    super::forest::known(tx, agent)?;
     super::bots::listens(tx, agent)?;
     super::followup::takes_input(tx, agent)?;
     let open: bool = tx.query_row(
@@ -242,11 +251,26 @@ fn blocked(tx: &Transaction<'_>, agent: AgentId) -> Result<bool> {
     Ok(!running && dispatch::unresolved(tx, &agent)?)
 }
 
+/// Whether nothing is sent until somebody lets the queue go on. A draft of guidance holds nothing.
+fn held(tx: &Transaction<'_>, agent: AgentId) -> Result<bool> {
+    Ok(blocked(tx, agent)?
+        || exists(
+            tx,
+            &agent.to_string(),
+            "status='paused' AND urgency='queued'",
+        )?)
+}
+
 /// Refuse a turn that would go past inputs that wait. After a lost turn was reviewed, a
-/// rebuilt thread may start while the rest stays paused.
+/// rebuilt native session may start while the rest stays paused.
 pub(super) fn check_bypass(tx: &Transaction<'_>, agent: AgentId, rebuild: bool) -> Result<()> {
     if blocked(tx, agent)?
-        || (!rebuild && exists(tx, &agent.to_string(), "status IN ('pending','paused')")?)
+        || (!rebuild
+            && exists(
+                tx,
+                &agent.to_string(),
+                "(status='pending' OR status='paused' AND urgency='queued')",
+            )?)
     {
         return Err(StoreError::QueuePaused);
     }
@@ -277,6 +301,10 @@ fn due_wake(db: &rusqlite::Connection, agent: &str) -> Result<Option<String>> {
     )?.query_row([agent], |r| r.get(0)).optional()?)
 }
 
+const OVER: StoreError = StoreError::CannotRun(
+    "nothing was sent: that turn is over, or none runs, and guidance goes to no other; send it without `steer` to open the next one",
+);
+
 /// Queue what wakes `lead`, or find what waits there already. Not when its queue is held, or it
 /// could not take it. A turn of a specialist is only about `within`.
 pub(super) fn wake(
@@ -290,7 +318,7 @@ pub(super) fn wake(
         Err(StoreError::Conflict | StoreError::CannotRun(_)) => return Ok(None),
         choice => choice?,
     };
-    if blocked(tx, agent)? || exists(tx, lead, "status='paused'")? {
+    if held(tx, agent)? {
         return Ok(None);
     }
     let waits = tx
@@ -340,20 +368,58 @@ pub(super) fn pause(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     Ok(())
 }
 
-/// The turn that guidance was meant for is over. What it did not take becomes an ordinary
-/// input for the next one, unless the Session has moved to another Task or its queue is held.
+/// The turn that guidance was meant for is over. What it did not take stays as a draft.
+/// Nothing sends that by itself, and nothing waits for it.
 pub(super) fn release_steers(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     tx.execute(
         &format!(
-            "UPDATE agent_queue_items SET urgency='queued',updated_at={NOW},status=CASE
-               WHEN target_task_id IS NOT (SELECT id FROM work_items WHERE active_agent_id=?1)
-                 OR EXISTS(SELECT 1 FROM agent_queue_items o WHERE o.agent_id=?1 AND o.status='paused')
-               THEN 'paused' ELSE status END
-             WHERE agent_id=?1 AND urgency='steer' AND status IN ('pending','paused')"
+            "UPDATE agent_queue_items SET status='paused',updated_at={NOW}
+             WHERE agent_id=? AND urgency='steer' AND status='pending'"
         ),
         [agent.to_string()],
     )?;
     Ok(())
+}
+
+/// Send guidance that its turn did not take as a message of its own, because a person says so.
+fn send_draft(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
+    let found = entry(tx, item)?;
+    let agent = found.session_id.agent();
+    // Asked for again.
+    if found.urgency == QueueItemUrgency::Queued && found.status == QueueItemStatus::Pending {
+        return Ok(found);
+    }
+    let unsent =
+        found.status == QueueItemStatus::Paused || found.steer == Some(SteerState::NotTaken);
+    if found.urgency != QueueItemUrgency::Steer || !unsent {
+        return Err(StoreError::Conflict);
+    }
+    check_open(tx, &agent.to_string())?;
+    let status = if held(tx, agent)? {
+        "paused"
+    } else {
+        "pending"
+    };
+    let changed = tx.execute(
+        &format!(
+            "UPDATE agent_queue_items SET status=?2,urgency='queued',expected_turn_id=NULL,target_task_id=NULL,updated_at={NOW},
+               content=coalesce(content,(SELECT e.payload_json->>'$.text' FROM timeline_events e WHERE e.id=input_event_id AND e.codec=0)),
+               input_event_id=NULL,model_config_json=?4,
+               position=(SELECT max(position)+1 FROM agent_queue_items WHERE agent_id=?3)
+             WHERE id=?1 AND (content IS NOT NULL
+               OR EXISTS(SELECT 1 FROM timeline_events e WHERE e.id=input_event_id AND e.codec=0 AND e.payload_json->>'$.text'<>''))"
+        ),
+        (
+            item.to_string(),
+            status,
+            agent.to_string(),
+            serde_json::to_string(&handoff::choice(tx, &agent.to_string())?)?,
+        ),
+    )?;
+    if changed != 1 {
+        return Err(StoreError::Conflict);
+    }
+    entry(tx, item)
 }
 
 /// The running turn's ID on facts the host states: a queued turn has the host's own.
@@ -399,7 +465,7 @@ fn steer(
     turn: Option<PhysicalSessionId>,
 ) -> Result<QueueEntry> {
     let found = entry(tx, item)?;
-    let agent = found.session_id.to_string();
+    let agent = found.session_id.agent().to_string();
     let running = running(tx, &agent)?.ok_or(StoreError::Fenced)?;
     if turn.is_some_and(|turn| turn.to_string() != *running) {
         return Err(StoreError::Fenced);
@@ -413,9 +479,9 @@ fn steer(
     }
     let changed = tx.execute(
         &format!(
-            "UPDATE agent_queue_items SET urgency='steer',updated_at={NOW},
+            "UPDATE agent_queue_items SET urgency='steer',status='pending',expected_turn_id=?3,updated_at={NOW},
                target_task_id=(SELECT id FROM work_items WHERE active_agent_id=?2)
-             WHERE id=?1 AND status='pending' AND urgency='queued' AND input_event_id IS NULL AND origin_host=0
+             WHERE id=?1 AND (status='pending' AND urgency='queued' OR status='paused' AND urgency='steer') AND input_event_id IS NULL AND origin_host=0
                AND scope_json IS (SELECT scope_json FROM physical_sessions WHERE id=?3)
                AND (model_config_json IS NULL OR EXISTS(SELECT 1 FROM physical_sessions p WHERE p.id=?3
                  AND p.provider=json_extract(model_config_json,'$.provider')
@@ -464,13 +530,13 @@ fn take_steer(
             .query_row(
                 "SELECT q.id,q.content,q.origin_device_id,q.origin_local_uid FROM agent_queue_items q
                  JOIN space_state s ON s.singleton=1 AND s.estop_at IS NULL AND s.transfer_state='normal'
-                 WHERE q.agent_id=?1 AND q.status='pending' AND q.urgency='steer' AND q.content IS NOT NULL
+                 WHERE q.agent_id=?1 AND q.status='pending' AND q.urgency='steer' AND q.expected_turn_id=?2 AND q.content IS NOT NULL
                    AND q.target_task_id IS (SELECT id FROM work_items WHERE active_agent_id=?1)
                    AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.status='pending' AND coalesce(g.payload_json->'$.conflict',g.payload_json->'$.stuck',g.payload_json->'$.look',g.payload_json->'$.plan',g.payload_json->'$.duty_id') IS NULL
                      AND (g.agent_id=q.agent_id OR g.work_item_id=q.target_task_id))
                    AND NOT EXISTS (SELECT 1 FROM rpc_idempotency_receipts WHERE kind='purge_outbox' AND state='pending')
                  ORDER BY q.position,q.id LIMIT 1",
-                [agent.to_string()],
+                (agent.to_string(), physical.to_string()),
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -681,7 +747,7 @@ fn entry(tx: &rusqlite::Connection, item: QueueItemId) -> Result<QueueEntry> {
     let mut entry = QueueEntry {
         attachments: attachments::of_input(tx, &item.to_string())?,
         queue_item_id: item,
-        session_id: agent.parse().map_err(|_| StoreError::Reconcile)?,
+        session_id: session::of(&agent)?,
         position,
         status,
         choice: choice.map(|c| serde_json::from_str(&c)).transpose()?,
@@ -788,7 +854,7 @@ fn reorder(
     item: QueueItemId,
     before: Option<QueueItemId>,
 ) -> Result<QueueEntry> {
-    let agent = entry(tx, item)?.session_id;
+    let agent = entry(tx, item)?.session_id.agent();
     let (mut ids, positions): (Vec<String>, Vec<i64>) = tx
         .prepare(
             "SELECT id,position FROM agent_queue_items WHERE agent_id=? AND status IN ('pending','paused')
@@ -822,7 +888,7 @@ fn resume_queue(tx: &Transaction<'_>, agent: AgentId) -> Result<Vec<QueueEntry>>
     }
     check_open(tx, &agent.to_string())?;
     tx.execute(
-        &format!("UPDATE agent_queue_items SET status='pending',updated_at={NOW} WHERE agent_id=? AND status='paused'"),
+        &format!("UPDATE agent_queue_items SET status='pending',updated_at={NOW} WHERE agent_id=? AND status='paused' AND urgency='queued'"),
         [agent.to_string()],
     )?;
     entries(tx, agent)
@@ -833,7 +899,7 @@ fn review(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
     let (Some(input), true) = (found.input_event_id, found.needs_review) else {
         return Err(StoreError::Conflict);
     };
-    if !blocked(tx, found.session_id)? {
+    if !blocked(tx, found.session_id.agent())? {
         return Err(StoreError::Conflict);
     }
     let (intent, ..) = dispatch::attempt(tx, &input.to_string())?.ok_or(StoreError::Reconcile)?;
@@ -873,7 +939,7 @@ fn review(tx: &Transaction<'_>, item: QueueItemId) -> Result<QueueEntry> {
         ),
         occurred_at: jiff::Timestamp::now().to_string(),
     };
-    session::append(tx, session::head(tx, found.session_id)?, vec![fact])?;
+    session::append(tx, session::head(tx, found.session_id.agent())?, vec![fact])?;
     entry(tx, item)
 }
 
@@ -900,7 +966,7 @@ pub(super) fn origin(
 fn dispatch(tx: &Transaction<'_>, item: QueueItemId) -> Result<Option<(DelegatedSession, String)>> {
     type Head = (String, Option<String>, Option<u32>, bool, Option<String>);
     let queued = entry(tx, item)?;
-    let agent = queued.session_id;
+    let agent = queued.session_id.agent();
     unwake(tx, &agent.to_string(), false)?;
     // The final dispatch check also enforces physical queue order. Move only the due input
     // under this transaction, after any concurrent enqueue, reorder or steer conversion.
@@ -1139,8 +1205,12 @@ impl QueueStore for StorePool {
         self.queued(move |tx| steer(tx, item, turn)).await
     }
 
+    async fn send_draft(&self, item: QueueItemId) -> StoreResult<QueueEntry> {
+        self.queued(move |tx| send_draft(tx, item)).await
+    }
+
     async fn take_steer(&self, turn: &DelegatedSession) -> StoreResult<Option<Steer>> {
-        let (agent, physical) = (turn.session_id, turn.physical_session_id);
+        let (agent, physical) = (turn.session_id.agent(), turn.physical_session_id);
         self.queued(move |tx| take_steer(tx, agent, physical)).await
     }
 
@@ -1151,7 +1221,7 @@ impl QueueStore for StorePool {
         state: SteerState,
         reason: String,
     ) -> StoreResult<i64> {
-        let (agent, physical) = (turn.session_id, turn.physical_session_id);
+        let (agent, physical) = (turn.session_id.agent(), turn.physical_session_id);
         self.queued(move |tx| note_steer(tx, agent, physical, item, state, reason))
             .await
     }

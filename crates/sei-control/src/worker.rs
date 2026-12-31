@@ -116,7 +116,7 @@ struct Record {
     project: Option<ProjectId>,
     env: Vec<String>,
     harness: String,
-    thread: Option<String>,
+    native_session: Option<String>,
     context: Value,
     /// Hashes of the permissions it has at the credential proxy.
     #[serde(default)]
@@ -438,9 +438,9 @@ pub(crate) struct Runtime {
     pub project: Option<ProjectId>,
     /// The approved variables it was started with.
     pub env: Vec<String>,
-    /// The harness it runs, and the vendor thread that is open in it.
+    /// The harness it runs, and the native session that is open in it.
     pub harness: String,
-    pub thread: Option<String>,
+    pub native_session: Option<String>,
     /// What the next daemon needs to go on with the turn, as the caller gave it.
     pub context: Value,
     /// Tools that ran when this daemon joined the Worker.
@@ -853,7 +853,7 @@ impl Runtime {
                 project,
                 env,
                 harness,
-                thread: None,
+                native_session: None,
                 context: Value::Null,
                 tools: Value::Null,
                 pinned: false,
@@ -933,7 +933,7 @@ impl Runtime {
             project: record.project,
             env: record.env,
             harness: record.harness,
-            thread: record.thread,
+            native_session: record.native_session,
             print: (record.context["print"].as_str()).map(str::to_owned),
             engine: serde_json::from_value(record.context["plugin"].clone()).unwrap_or_default(),
             context: record.context,
@@ -972,7 +972,7 @@ impl Runtime {
             project: self.project,
             env: self.env.clone(),
             harness: self.harness.clone(),
-            thread: self.thread.clone(),
+            native_session: self.native_session.clone(),
             context: self.context.clone(),
             leases: self.leases.hashes.clone(),
         };
@@ -1158,10 +1158,10 @@ impl Runtime {
             }
         };
         running.groups = host.groups;
-        self.thread = match &ended {
-            Ok(Ended::Reported(report)) => {
-                report["outcome"]["thread_id"].as_str().map(str::to_owned)
-            }
+        self.native_session = match &ended {
+            Ok(Ended::Reported(report)) => report["outcome"]["native_session_id"]
+                .as_str()
+                .map(str::to_owned),
             _ => None,
         };
         ended
@@ -1262,7 +1262,7 @@ pub(crate) struct TurnHost<'a> {
     pub account: Option<sei_types::store::Account>,
     /// Where Sei itself sends what the model is told, if that goes through it.
     pub to: Option<sei_types::store::Destination>,
-    /// Who pays for an aside, once its thread was open.
+    /// Who pays for an aside, once its native session was open.
     pub opened: Option<sei_types::store::Opened>,
     /// What its harness was seen to do. Outside of a sandbox that holds for one login.
     pub tried: Option<Tried>,
@@ -1351,7 +1351,7 @@ impl<'a> TurnHost<'a> {
         params: Value,
     ) -> Result<Value, SeiError> {
         let opened: sei_types::store::Opened = serde_json::from_value(params)
-            .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
+            .map_err(|_| invalid("an open native session needs to say if it was resumed"))?;
         let refused = match self.untried(&opened).await? {
             None => (self.store.may_ask(about, opened.subscription, self.daily)).await?,
             refused => refused,
@@ -1412,7 +1412,7 @@ impl<'a> TurnHost<'a> {
                 let captured = checkpoints
                     .capture(
                         workspace,
-                        self.session.session_id,
+                        self.session.session_id.agent(),
                         sei_types::schema::CheckpointKind::TurnEnd,
                         params["turn_id"].as_str().map(str::to_owned),
                     )
@@ -1460,8 +1460,10 @@ impl<'a> TurnHost<'a> {
                 Ok(answer)
             }
             "worker.opened" => {
-                let opened: sei_types::store::Opened = serde_json::from_value(params)
-                    .map_err(|_| invalid("an open thread needs to say if it was resumed"))?;
+                let opened: sei_types::store::Opened =
+                    serde_json::from_value(params).map_err(|_| {
+                        invalid("an open native session needs to say if it was resumed")
+                    })?;
                 // Only now is it known who pays, and where it goes. Nothing was sent yet.
                 let to = (self.to.clone()).unwrap_or_else(|| sei_types::store::Destination {
                     endpoint: opened.endpoint.clone(),
@@ -1492,13 +1494,16 @@ impl<'a> TurnHost<'a> {
             }
             "worker.handed_over" => {
                 let state = serde_json::from_value(params["state"].clone()).ok();
-                let (Some(state), Some(thread)) = (state, params["native_thread_id"].as_str())
+                let (Some(state), Some(native_session)) =
+                    (state, params["native_session_id"].as_str())
                 else {
-                    return Err(invalid("a handover needs its thread and what became of it"));
+                    return Err(invalid(
+                        "a handover needs its native session and what became of it",
+                    ));
                 };
                 let next = self
                     .store
-                    .note_handover(self.session, state, thread)
+                    .note_handover(self.session, state, native_session)
                     .await?;
                 self.told();
                 Ok(json!(next))
@@ -1527,7 +1532,7 @@ impl<'a> TurnHost<'a> {
                     Some(_) if !asked["task"].is_null() => {
                         crate::bots::about(self.store, turn, &asked["task"]).await?
                     }
-                    _ => (SliceReader::Turn(turn), self.session.session_id),
+                    _ => (SliceReader::Turn(turn), self.session.session_id.agent()),
                 };
                 let own = Some(source);
                 let answer = match tool {
@@ -1559,7 +1564,7 @@ impl<'a> TurnHost<'a> {
                 let derived = self.derived.ok_or_else(|| invalid("no such tool"))?;
                 let project = match &self.bot {
                     Some(_) => {
-                        let who = (self.session.session_id, turn);
+                        let who = (self.session.session_id.agent(), turn);
                         Some(crate::bots::project_of(self.store, who, asked).await?)
                     }
                     None => None,
@@ -1569,7 +1574,7 @@ impl<'a> TurnHost<'a> {
             Some(sei_worker::harness::LIBRARY) => {
                 let project = match &self.bot {
                     Some(_) => {
-                        let who = (self.session.session_id, turn);
+                        let who = (self.session.session_id.agent(), turn);
                         Some(crate::bots::project_of(self.store, who, asked).await?)
                     }
                     None => None,
@@ -1594,7 +1599,7 @@ impl<'a> TurnHost<'a> {
                     crate::bots::answer(self.store, self.session, redactor, tool, asked).await
                 }
                 None if tool == Some("sei_session_message") => {
-                    let who = (self.session.session_id, turn);
+                    let who = (self.session.session_id.agent(), turn);
                     crate::links::message(self.store, who, &self.clean, asked).await
                 }
                 None if tool == Some("sei_share_finding") => {
@@ -1679,7 +1684,7 @@ impl<'a> TurnHost<'a> {
                 .ok_or_else(|| invalid("head is incomplete"))
         };
         let expected = ExpectedHead {
-            agent_id: self.session.session_id,
+            agent_id: self.session.session_id.agent(),
             head_segment_id: field("segment_id")?,
             path_version: field("path_version")?,
             stream_seq: field("expected_end_seq")?,
@@ -1691,14 +1696,15 @@ impl<'a> TurnHost<'a> {
         for fact in facts {
             events.push(new_event(self.session, fact, &self.uploaded)?);
         }
-        let receipt = self
+        let (receipt, end) = self
             .store
             .append_turn(self.session.physical_session_id, expected, events)
             .await?;
         // Only what is committed ends live text.
         let ended = (facts.iter()).filter_map(|fact| fact["raw_event_id"].as_str());
         (self.turn).committed(ended.filter_map(sei_link::live::block_of));
-        Ok(json!({ "appended": receipt.appended }))
+        // Further than what came, when the host noted something too.
+        Ok(json!({ "appended": receipt.appended, "expected_end_seq": end }))
     }
 }
 
@@ -1770,9 +1776,9 @@ fn new_event(
 /// How the host settles a turn from the Worker's report, or from its absence.
 pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> TurnSettlement {
     let outcome = report.map(|r| &r["outcome"]);
-    // A harness that names a blank thread has named none.
+    // A harness that names a blank native session has named none.
     let opened = outcome
-        .and_then(|o| o["thread_id"].as_str())
+        .and_then(|o| o["native_session_id"].as_str())
         .filter(|id| !id.trim().is_empty());
     if let Some(why) = outcome.and_then(|o| o["not_sent"].as_str()) {
         return TurnSettlement {
@@ -1781,14 +1787,18 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
                 .and_then(|o| o["end"]["reason"].as_str())
                 .unwrap_or("the prompt was not sent")
                 .to_owned(),
-            // Kept unless the vendor said the thread is gone, so a later try can continue it.
+            // Kept unless the vendor said the native session is gone, so a later try can continue it.
             // One that was opened in its place got nothing worth continuing.
-            native_thread_id: session.resume_thread_id.clone().filter(|thread| {
-                matches!(
-                    why,
-                    "over_budget" | "circuit_open" | "elsewhere" | "not_started"
-                ) || why == "unavailable" && opened.is_none_or(|opened| opened == thread)
-            }),
+            native_session_id: session
+                .resume_native_session_id
+                .clone()
+                .filter(|native_session| {
+                    matches!(
+                        why,
+                        "over_budget" | "circuit_open" | "elsewhere" | "not_started"
+                    ) || why == "unavailable"
+                        && opened.is_none_or(|opened| opened == native_session)
+                }),
             turn_id: None,
             model: None,
             verification: None,
@@ -1832,7 +1842,7 @@ pub(crate) fn settlement(report: Option<&Value>, session: &DelegatedSession) -> 
     TurnSettlement {
         outcome: outcome_kind,
         reason,
-        native_thread_id: opened.map(str::to_owned),
+        native_session_id: opened.map(str::to_owned),
         turn_id: outcome
             .and_then(|o| o["turn_id"].as_str())
             .map(str::to_owned),
@@ -1921,8 +1931,11 @@ mod tests {
         let served = tokio::spawn(async move {
             let mut link = Link::over(daemon_r, daemon_w, &Arc::default(), Vec::new());
             let queues = watch::channel(()).0;
-            let turn =
-                crate::live::Turn::new(session.session_id, session.physical_session_id, true);
+            let turn = crate::live::Turn::new(
+                session.session_id.agent(),
+                session.physical_session_id,
+                true,
+            );
             let leaving = watch::channel(false).1;
             let mut host = TurnHost::new(&pool, &session, turn, &queues, None, leaving, "UTC");
             let activity = Some(json!({ "prompt": "p" }));
@@ -1987,7 +2000,11 @@ mod tests {
         let (pool, session) = delegated(&dir.path().join("space")).await;
         let (daemon, mut worker) = tokio::io::duplex(64 * 1024);
         let (daemon_r, daemon_w) = tokio::io::split(daemon);
-        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, false);
+        let turn = crate::live::Turn::new(
+            session.session_id.agent(),
+            session.physical_session_id,
+            false,
+        );
         // Nobody listens yet.
         turn.stop();
         let served = tokio::spawn(async move {
@@ -2075,9 +2092,9 @@ mod tests {
     async fn a_thread_is_given_up_only_when_the_vendor_says_it_is_lost() {
         let dir = tempfile::tempdir().unwrap();
         let (_pool, mut session) = delegated(&dir.path().join("space")).await;
-        session.resume_thread_id = Some("t1".into());
+        session.resume_native_session_id = Some("t1".into());
         let kept = |outcome: Value| {
-            settlement(Some(&json!({ "outcome": outcome })), &session).native_thread_id
+            settlement(Some(&json!({ "outcome": outcome })), &session).native_session_id
         };
         for why in [
             "not_started",
@@ -2087,14 +2104,14 @@ mod tests {
             "elsewhere",
         ] {
             for blank in [json!(null), json!(""), json!(" ")] {
-                let outcome = json!({ "not_sent": why, "thread_id": blank });
+                let outcome = json!({ "not_sent": why, "native_session_id": blank });
                 assert_eq!(kept(outcome).as_deref(), Some("t1"), "{why} {blank}");
             }
         }
-        for why in ["thread_gone", "history_changed", "handover_lost"] {
+        for why in ["native_session_gone", "history_changed", "handover_lost"] {
             assert_eq!(kept(json!({ "not_sent": why })), None, "{why}");
         }
-        let done = json!({ "end": { "status": "completed" }, "thread_id": " " });
+        let done = json!({ "end": { "status": "completed" }, "native_session_id": " " });
         assert_eq!(
             kept(done),
             None,
@@ -2106,13 +2123,17 @@ mod tests {
     async fn a_worker_cannot_settle_the_turn_or_cite_objects_it_did_not_upload() {
         let dir = tempfile::tempdir().unwrap();
         let (pool, session) = delegated(&dir.path().join("space")).await;
-        let turn = crate::live::Turn::new(session.session_id, session.physical_session_id, true);
+        let turn = crate::live::Turn::new(
+            session.session_id.agent(),
+            session.physical_session_id,
+            true,
+        );
         let (mut frames, _) = turn.subscribe();
         let queues = watch::channel(()).0;
         let leaving = watch::channel(false).1;
         let mut host = TurnHost::new(&pool, &session, turn, &queues, None, leaving, "UTC");
         // The turn's prompt is already on the stream.
-        let start = pool.stream_head(session.session_id).await.unwrap();
+        let start = pool.stream_head(session.session_id.agent()).await.unwrap();
         let head = json!({ "segment_id": start.head_segment_id,
                            "path_version": start.path_version, "expected_end_seq": start.stream_seq });
         let now = jiff::Timestamp::now().to_string();
@@ -2222,7 +2243,7 @@ mod tests {
         // Who answers says it has `says`. Returns what it was told, if anything.
         let join = async |pid: u32, says: &str| {
             let record = json!({ "pid": pid, "session": session, "project": ProjectId::from_str("prj_01KD0000000000000000000001").unwrap(),
-                "env": [], "harness": "codex", "thread": null, "context": {} });
+                "env": [], "harness": "codex", "native_session": null, "context": {} });
             std::fs::write(post.0.with_extension("json"), record.to_string()).unwrap();
             let answering = async {
                 let (mut stream, _) = listener.accept().await.unwrap();

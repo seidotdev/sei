@@ -61,7 +61,7 @@ pub(super) fn record(
         JOIN agents a ON a.id=q.agent_id JOIN physical_sessions p ON p.id=a.active_physical_session_id AND p.agent_id=a.id
         JOIN space_state s ON s.singleton=1
         WHERE q.id=?1 AND q.agent_id=?2 AND p.id=?3
-          AND ((p.status='active' AND (p.native_session_id IS NOT NULL OR p.native_thread_id IS NOT NULL)
+          AND ((p.status='active' AND p.native_session_id IS NOT NULL
                 AND a.status='idle' AND (a.kind='session')=?5)
             -- Or a Bot or a delegated Session without a Task, opened for this one input just now.
             OR (p.status='delivering' AND a.status='running' AND NOT ?5
@@ -489,7 +489,7 @@ pub(super) fn review_paused(
     };
     let changed=tx.execute("UPDATE agent_queue_items SET status=?1,content=CASE WHEN ?1='cancelled' THEN NULL ELSE content END,attachments_json=CASE WHEN ?1='cancelled' THEN NULL ELSE attachments_json END,
         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        WHERE id=?2 AND agent_id=?3 AND target_task_id IS ?4 AND status='paused' AND input_event_id IS NULL",
+        WHERE id=?2 AND agent_id=?3 AND target_task_id IS ?4 AND status='paused' AND (?1='cancelled' OR urgency='queued') AND input_event_id IS NULL",
         (status,item.to_string(),agent,task.map(|t|t.to_string())))?;
     if changed != 1 {
         return Err(StoreError::Conflict);

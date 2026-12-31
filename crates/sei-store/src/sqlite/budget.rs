@@ -219,8 +219,11 @@ fn refuses(
     subscription: bool,
     daily: Option<SpendingLimit>,
 ) -> Result<Option<Refused>> {
-    let (agent, physical) = (turn.session_id.to_string(), turn.physical_session_id);
-    session::fenced(tx, physical, turn.session_id)?;
+    let (agent, physical) = (
+        turn.session_id.agent().to_string(),
+        turn.physical_session_id,
+    );
+    session::fenced(tx, physical, turn.session_id.agent())?;
     tx.execute(
         "UPDATE physical_sessions SET subscription=? WHERE id=?",
         (subscription, physical.to_string()),
@@ -309,7 +312,7 @@ impl StorePool {
         .await
     }
 
-    /// Whether the thread that was opened for `turn` may get its prompt.
+    /// Whether the native session that was opened for `turn` may get its prompt.
     pub async fn may_send(
         &self,
         turn: &DelegatedSession,

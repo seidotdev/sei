@@ -180,7 +180,7 @@ fn public_model(name: &str) -> &str {
 
 /// Named as OpenTelemetry names what a model did, where it has a name for it.
 fn of(trace: &Trace, span: &Span) -> Value {
-    let mut all = vec![text("sei.session.id", &trace.session_id)];
+    let mut all = vec![text("sei.session.id", &trace.session_id.to_string())];
     let mut say = |key: &str, value: Option<&str>| all.extend(value.map(|v| text(key, v)));
     say("sei.task.id", trace.work_item_id.as_deref());
     say("sei.run.id", trace.run_id.as_deref());

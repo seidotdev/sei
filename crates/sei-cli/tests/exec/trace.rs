@@ -117,7 +117,7 @@ fn only_figures_leave_and_only_once_somebody_asks_for_them() {
             assert!(!text.contains(private), "{what}: {private}: {text}");
         }
     }
-    assert!(!page.contains("agt_"), "{page}");
+    assert!(!page.contains("agt_") && !page.contains("ses_"), "{page}");
     // The same turn has the same IDs here.
     let session = shown("sei.session.id")["stringValue"]
         .as_str()

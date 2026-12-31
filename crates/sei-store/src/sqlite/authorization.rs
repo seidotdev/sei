@@ -507,10 +507,10 @@ pub(super) fn authorize(
                 let project = auth.agent_project(agent)?;
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items t
                     JOIN agents a ON a.id=t.bound_agent_id AND a.kind='session'
-                    JOIN agents owner ON owner.id=a.parent_agent_id AND owner.kind='bot' AND owner.deleted_at IS NULL AND owner.status<>'archived'
+                    JOIN agents owner ON owner.id=t.owner_agent_id AND owner.kind='bot' AND owner.deleted_at IS NULL AND owner.status<>'archived'
                     JOIN projects p ON p.id=t.project_id AND p.archived_at IS NULL AND p.deleted_at IS NULL
                     WHERE t.id=? AND t.kind='task' AND a.id=? AND t.project_id=?
-                      AND t.owner_agent_id=owner.id AND t.goal_id IS a.goal_id
+                      AND t.goal_id IS a.goal_id
                       AND (t.workspace_id IS NULL OR t.workspace_id=a.workspace_id)
                       AND (owner.project_id=p.id OR EXISTS(SELECT 1 FROM bot_projects bp WHERE bp.bot_id=owner.id AND bp.project_id=p.id)))",
                     (task.task_id.to_string(),agent.to_string(),project.map(|p|p.to_string())),|r|r.get::<_,bool>(0))? {

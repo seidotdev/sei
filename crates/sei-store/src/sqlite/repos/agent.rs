@@ -5,7 +5,7 @@ use sei_types::{
     event::Handoff,
     id::{EventId, PhysicalSessionId},
     schema::ReadEvent,
-    store::{BindingAction, HostOperation, NativeHandleKind, SessionSwitch},
+    store::{BindingAction, HostOperation, SessionSwitch},
 };
 
 pub(in crate::sqlite) struct HandoffFact {
@@ -33,7 +33,6 @@ fn check_coverage(
     let mut ends = HashSet::new();
     let mut locations = HashMap::new();
     let agent = agent.to_string();
-    let reset = super::super::handoff::reset(tx, &agent)?;
     for range in ranges.as_slice() {
         let segment =
             i64::try_from(range.segment_id.get()).map_err(|_| StoreError::InvalidEvent)?;
@@ -43,8 +42,9 @@ fn check_coverage(
             i64::try_from(range.to_stream_seq.get()).map_err(|_| StoreError::InvalidEvent)?;
         let unconfirmed = super::super::dispatch::UNCONFIRMED_INPUT;
         let positions = super::super::dispatch::retry_positions("SELECT ?2");
+        let after_reset = super::super::handoff::after_reset("e");
         let mut q = tx.prepare_cached(&format!("{positions} SELECT e.stream_seq,e.batch_end_stream_seq,e.kind,
-            e.subagent_key IS NULL AND e.codec=0 AND NOT ({unconfirmed}) AND e.seq>{reset}
+            e.subagent_key IS NULL AND e.codec=0 AND NOT ({unconfirmed}) AND {after_reset}
             AND e.id NOT IN (SELECT input_event_id FROM agent_queue_items WHERE agent_id=?1
                 AND status IN ('recalled','cancelled') AND input_event_id IS NOT NULL) AS retained
             FROM agent_events e JOIN agents a ON a.id=e.agent_id
@@ -127,9 +127,9 @@ pub(in crate::sqlite) fn switch_session(
     if !guard && running.is_none() {
         return Err(StoreError::Conflict);
     }
-    let remember = |thread: bool| {
-        tx.execute(&format!("INSERT INTO temp.live_handoffs SELECT ?1,a.path_version,a.active_physical_session_id,{reset},?2 FROM agents a WHERE a.id=?3"),
-            (op.id.to_string(), thread, &agent))
+    let remember = || {
+        tx.execute(&format!("INSERT INTO temp.live_handoffs SELECT ?1,a.path_version,a.active_physical_session_id,{reset} FROM agents a WHERE a.id=?2"),
+            (op.id.to_string(), &agent))
     };
     let (target, intent) = match (&change.action, &change.handoff) {
         (
@@ -143,9 +143,8 @@ pub(in crate::sqlite) fn switch_session(
             super::super::handoff::may_hand_over(tx, &agent)?;
             check_coverage(tx, op.expected.agent_id, &change.handoff)?;
             let native = target_native_id.as_ref().map(|id| id.as_str());
-            let (session, thread) = handles(change.handle_kind, native);
-            check_untaken(tx, *target, session, thread, true)?;
-            remember(matches!(change.handle_kind, NativeHandleKind::Thread))?;
+            check_untaken(tx, *target, native, true)?;
+            remember()?;
             (*target, None)
         }
         (
@@ -177,25 +176,23 @@ pub(in crate::sqlite) fn switch_session(
             }
             check_coverage(tx, op.expected.agent_id, &change.handoff)?;
             let native = target_native_id.as_ref().map(|id| id.as_str());
-            let (session, thread) = handles(change.handle_kind, native);
             let host = host_id.map(|id| id.to_string());
             let strategy = serde_json::to_value(strategy)?;
             let inserted = tx.execute(
-                "INSERT INTO physical_sessions(id,agent_id,ordinal,provider,model,account_ref,host_id,native_session_id,native_thread_id,handoff_strategy,status,created_at,updated_at)
-                 SELECT ?1,?2,coalesce((SELECT max(ordinal) FROM physical_sessions WHERE agent_id=?2),0)+1,?3,?4,?5,?6,?7,?8,?9,'delivering',?10,?10
+                "INSERT INTO physical_sessions(id,agent_id,ordinal,provider,model,account_ref,host_id,native_session_id,handoff_strategy,status,created_at,updated_at)
+                 SELECT ?1,?2,coalesce((SELECT max(ordinal) FROM physical_sessions WHERE agent_id=?2),0)+1,?3,?4,?5,?6,?7,?8,'delivering',?9,?9
                  WHERE NOT EXISTS(SELECT 1 FROM physical_sessions WHERE agent_id=?2 AND status='delivering')",
-                 rusqlite::params![target_physical_session_id.to_string(),agent,provider,model,account_ref,host,session,thread,strategy.as_str(),op.occurred_at])?;
+                 rusqlite::params![target_physical_session_id.to_string(),agent,provider,model,account_ref,host,native,strategy.as_str(),op.occurred_at])?;
             if inserted != 1 {
                 return Err(StoreError::Conflict);
             }
             check_native_handle(
                 tx,
                 *target_physical_session_id,
-                session,
-                thread,
+                native,
                 strategy.as_str() == Some("delta_since_last_seen"),
             )?;
-            remember(matches!(change.handle_kind, NativeHandleKind::Thread))?;
+            remember()?;
             (*target_physical_session_id, None)
         }
         (BindingAction::Finish { intent }, terminal) => {
@@ -262,12 +259,12 @@ pub(in crate::sqlite) fn switch_session(
             {
                 return Err(StoreError::Conflict);
             }
-            let (session, thread) = handles(change.handle_kind, native.or(known));
+            let native = native.or(known);
             if !matches!(terminal, Handoff::Unknown { .. }) {
                 let live: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM temp.live_handoffs h JOIN agents a
                     ON a.path_version=h.path_version AND {reset}=h.reset_seq AND a.active_physical_session_id IS h.previous
-                    WHERE h.intent_id=?1 AND a.id=?2 AND h.thread=?3)"),
-                    (intent.to_string(), &agent, matches!(change.handle_kind, NativeHandleKind::Thread)), |r|r.get(0))?;
+                    WHERE h.intent_id=?1 AND a.id=?2)"),
+                    (intent.to_string(), &agent), |r|r.get(0))?;
                 if !live {
                     return Err(StoreError::Reconcile);
                 }
@@ -276,14 +273,12 @@ pub(in crate::sqlite) fn switch_session(
                 if status == "active" {
                     super::super::handoff::may_hand_over(tx, &agent)?;
                     check_coverage(tx, op.expected.agent_id, &original)?;
-                    check_untaken(tx, *target, session, thread, true)?;
+                    check_untaken(tx, *target, native, true)?;
                 }
                 let kept = tx.execute(
-                    "UPDATE physical_sessions SET native_session_id=coalesce(?2,native_session_id),
-                       native_thread_id=coalesce(?3,native_thread_id),updated_at=?4 WHERE id=?1
-                       AND (?2 IS NULL OR native_session_id IS NULL OR native_session_id=?2)
-                       AND (?3 IS NULL OR native_thread_id IS NULL OR native_thread_id=?3)",
-                    (target.to_string(), session, thread, &op.occurred_at),
+                    "UPDATE physical_sessions SET native_session_id=coalesce(?2,native_session_id),updated_at=?3 WHERE id=?1
+                       AND (?2 IS NULL OR native_session_id IS NULL OR native_session_id=?2)",
+                    (target.to_string(), native, &op.occurred_at),
                 )?;
                 if kept != 1 {
                     return Err(StoreError::Conflict);
@@ -305,13 +300,15 @@ pub(in crate::sqlite) fn switch_session(
                 check_coverage(tx, op.expected.agent_id, &original)?;
                 let resume: bool=tx.query_row("SELECT handoff_strategy IS 'delta_since_last_seen' FROM physical_sessions WHERE id=?",
                     [target.to_string()],|r|r.get(0))?;
-                check_native_handle(tx, *target, session, thread, resume && known.is_some())?;
+                check_native_handle(tx, *target, native, resume && known.is_some())?;
             }
             let status = if invalidated { "expired" } else { status };
-            let changed=tx.execute("UPDATE physical_sessions SET status=?3,updated_at=?4,
-                native_session_id=?5,native_thread_id=?6 WHERE agent_id=?1 AND id=?2 AND status='delivering'
-                AND (native_session_id IS NULL OR native_session_id IS ?5) AND (native_thread_id IS NULL OR native_thread_id IS ?6)",
-                (&agent,target.to_string(),status,&op.occurred_at,session,thread))?;
+            let changed = tx.execute(
+                "UPDATE physical_sessions SET status=?3,updated_at=?4,
+                native_session_id=?5 WHERE agent_id=?1 AND id=?2 AND status='delivering'
+                AND (native_session_id IS NULL OR native_session_id IS ?5)",
+                (&agent, target.to_string(), status, &op.occurred_at, native),
+            )?;
             if changed != 1 {
                 return Err(StoreError::Conflict);
             }
@@ -340,7 +337,7 @@ pub(in crate::sqlite) fn switch_session(
     })
 }
 
-/// Nobody knows what the target's thread holds now, so no binding returns to it.
+/// Nobody knows what the target's native session holds now, so no binding returns to it.
 fn quarantine(
     tx: &Transaction<'_>,
     op: &HostOperation,
@@ -349,26 +346,25 @@ fn quarantine(
 ) -> Result<()> {
     tx.execute("UPDATE physical_sessions AS old SET status='expired',updated_at=?1 WHERE old.agent_id=?2 AND old.status='closed'
         AND EXISTS(SELECT 1 FROM physical_sessions t WHERE t.id=?3 AND t.provider=old.provider AND t.host_id IS old.host_id
-        AND t.account_ref IS old.account_ref AND (t.native_session_id=old.native_session_id OR t.native_thread_id=old.native_thread_id))",
+        AND t.account_ref IS old.account_ref AND t.native_session_id=old.native_session_id)",
         (&op.occurred_at, agent, target.to_string()))?;
     Ok(())
 }
 
-/// No other binding uses the thread; with `resume`, the agent's own closed ones may have.
+/// No other binding uses the native session; with `resume`, the agent's own closed ones may have.
 fn check_untaken(
     tx: &Transaction<'_>,
     target: PhysicalSessionId,
-    session: Option<&str>,
-    thread: Option<&str>,
+    native: Option<&str>,
     resume: bool,
 ) -> Result<()> {
     let id = target.to_string();
     let collision: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM physical_sessions t JOIN physical_sessions p
         ON p.provider=t.provider AND p.account_ref IS t.account_ref AND p.host_id IS t.host_id
-        WHERE t.id=?1 AND p.id<>t.id AND (p.native_session_id=?2 OR p.native_thread_id=?3)
-        AND (?4=0 OR p.agent_id<>t.agent_id OR p.status<>'closed'))",
-        (&id, session, thread, resume),
+        WHERE t.id=?1 AND p.id<>t.id AND p.native_session_id=?2
+        AND (?3=0 OR p.agent_id<>t.agent_id OR p.status<>'closed'))",
+        (&id, native, resume),
         |r| r.get(0),
     )?;
     if collision {
@@ -380,19 +376,18 @@ fn check_untaken(
 fn check_native_handle(
     tx: &Transaction<'_>,
     target: PhysicalSessionId,
-    session: Option<&str>,
-    thread: Option<&str>,
+    native: Option<&str>,
     resume: bool,
 ) -> Result<()> {
-    check_untaken(tx, target, session, thread, resume)?;
+    check_untaken(tx, target, native, resume)?;
     let id = target.to_string();
     if resume {
         let latest: bool = tx.query_row(
             "SELECT t.account_ref,t.model,coalesce((SELECT p.status='closed' AND p.account_ref=t.account_ref
-             AND p.host_id=t.host_id AND p.model=t.model AND (p.native_session_id=?2 OR p.native_thread_id=?3)
+             AND p.host_id=t.host_id AND p.model=t.model AND p.native_session_id=?2
              FROM physical_sessions p WHERE p.agent_id=t.agent_id AND p.provider=t.provider AND p.id<>t.id
              ORDER BY ordinal DESC LIMIT 1),0) FROM physical_sessions t WHERE t.id=?1",
-            (&id,session,thread), |row| {
+            (&id,native), |row| {
                 let account:Option<String>=row.get(0)?;
                 let model:Option<String>=row.get(1)?;
                 Ok(account.is_some_and(|s|!s.trim().is_empty())
@@ -403,13 +398,6 @@ fn check_native_handle(
         }
     }
     Ok(())
-}
-
-fn handles(kind: NativeHandleKind, native: Option<&str>) -> (Option<&str>, Option<&str>) {
-    match kind {
-        NativeHandleKind::Session => (native, None),
-        NativeHandleKind::Thread => (None, native),
-    }
 }
 
 /// The previous writer can no longer attest delivery. Resolve each retained intent separately.
@@ -476,11 +464,11 @@ fn recover_one(tx: &Transaction<'_>, target: &str) -> Result<()> {
     }
     let mut head = tx.prepare_cached(&format!(
         "SELECT a.head_segment_id,a.path_version,{},
-            a.active_physical_session_id,p.native_thread_id IS NOT NULL
+            a.active_physical_session_id
          FROM agents a JOIN physical_sessions p ON p.agent_id=a.id WHERE p.id=?",
         super::super::seal::end_of("a.head_segment_id")
     ))?;
-    let (expected, previous, is_thread) = head.query_row([target], |r| {
+    let (expected, previous) = head.query_row([target], |r| {
         Ok((
             ExpectedHead {
                 agent_id: row.agent_id,
@@ -489,7 +477,6 @@ fn recover_one(tx: &Transaction<'_>, target: &str) -> Result<()> {
                 stream_seq: r.get(2)?,
             },
             r.get::<_, Option<String>>(3)?,
-            r.get::<_, bool>(4)?,
         ))
     })?;
     let (now, millis, entropy): (String,i64,[u8;10]) = tx.query_row(
@@ -516,11 +503,6 @@ fn recover_one(tx: &Transaction<'_>, target: &str) -> Result<()> {
         }),
         StorageWrite::SwitchSession(Box::new(SessionSwitch {
             previous,
-            handle_kind: if is_thread {
-                NativeHandleKind::Thread
-            } else {
-                NativeHandleKind::Session
-            },
             action: BindingAction::Finish { intent: row.id },
             handoff: Handoff::Unknown {
                 handoff_id,

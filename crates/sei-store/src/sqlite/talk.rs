@@ -54,7 +54,7 @@ const NOBODY: StoreError = StoreError::CannotRun(
 /// `m` was not told yet, or only to a turn that never reached a model.
 const UNTOLD: &str =
     "(m.told_in IS NULL OR EXISTS(SELECT 1 FROM physical_sessions p WHERE p.id=m.told_in
-    AND p.status<>'delivering' AND p.native_thread_id IS NULL))";
+    AND p.status<>'delivering' AND p.native_session_id IS NULL))";
 
 /// Who may talk because of which grant, and for which Task. Work that has to find its answer by
 /// itself, and what somebody outside wrote or told, is never in it.

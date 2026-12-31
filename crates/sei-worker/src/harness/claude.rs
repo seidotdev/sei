@@ -67,7 +67,7 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
             path.display().to_string()
         }
     };
-    let session = match spec.resume_thread_id {
+    let session = match spec.resume_native_session_id {
         Some(_) => "--resume",
         None => "--session-id",
     };
@@ -382,7 +382,7 @@ impl Session {
                     for error in errors.filter_map(Value::as_str) {
                         if error.starts_with("No conversation found") {
                             let gone = io::Error::other("Claude Code no longer has it");
-                            return Err((NotSent::ThreadGone, gone));
+                            return Err((NotSent::NativeSessionGone, gone));
                         }
                         // It names what to install, and quotes nothing.
                         if error.starts_with("Sandbox required but unavailable") {
@@ -456,7 +456,7 @@ impl Session {
         ))
     }
 
-    pub fn thread_id(&self) -> &str {
+    pub fn native_session_id(&self) -> &str {
         &self.thread
     }
 

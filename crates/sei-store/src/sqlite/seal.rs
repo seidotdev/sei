@@ -51,7 +51,7 @@ fn at_rest(db: &Connection, age: Duration, only: Option<AgentId>) -> Result<Vec<
         return Ok(Vec::new());
     }
     let mut query = db.prepare_cached(
-        "SELECT a.id FROM agents a JOIN agents lead ON lead.id=a.parent_agent_id AND lead.kind='bot'
+        "SELECT a.id FROM agents a
            JOIN segments own ON own.segment_id=a.head_segment_id AND own.parent_id IS NULL
          WHERE a.kind='session' AND a.deleted_at IS NULL AND a.status IN ('idle','error','archived')
            AND (?2 IS NULL OR a.id=?2) AND unixepoch(a.updated_at)<=unixepoch('now')-?1
@@ -79,7 +79,7 @@ fn at_rest(db: &Connection, age: Duration, only: Option<AgentId>) -> Result<Vec<
 }
 
 /// Whether somebody still has to find out what became of its last turn or of an input, or a note
-/// is in force that every new thread has to be given.
+/// is in force that every new native session has to be given.
 fn unfinished(db: &Connection, agent: AgentId) -> Result<bool> {
     let agent = agent.to_string();
     let noted: bool = db.query_row(
@@ -288,7 +288,7 @@ fn commit(tx: &Transaction<'_>, pack: &Pack, file: &Connection, age: Duration) -
         ],
     )?;
     remove(tx, file)?;
-    // Its threads belong to history that is no longer open.
+    // Its native sessions belong to history that is no longer open.
     purge::invalidate_bindings(tx, &[pack.agent])
 }
 
@@ -358,7 +358,7 @@ impl StorePool {
     }
 }
 
-/// What a thread that is new to the Session is told about archived history: its last report, as
+/// What a native session that is new to the Session is told about archived history: its last report, as
 /// far as the Session may still show it.
 pub(super) fn note(tx: &Transaction<'_>, agent: &str, reset: i64) -> Result<Option<String>> {
     let last: Option<(Option<String>, bool)> = tx

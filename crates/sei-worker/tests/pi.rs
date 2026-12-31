@@ -40,7 +40,7 @@ fn spec(dir: &Path, prompt: &str) -> (TurnSpec, Receiver<Out>) {
         program: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-pi.py"),
         cwd: dir.join("work"),
         prompt: prompt.into(),
-        resume_thread_id: None,
+        resume_native_session_id: None,
         env: clean_env(host, &["FAKE_TURNS_LOG".into()], "run-1"),
         policy: Policy::default(),
         limits: TurnLimits::default(),
@@ -131,7 +131,7 @@ async fn the_daemon_answers_what_the_model_looks_up_and_no_copy_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let calls = json!([
         ["sei_diary_read", { "limit": 1 }],
-        ["sei_diary_read", { "agent_id": "other" }],
+        ["sei_diary_read", { "session_id": "other" }],
         ["sei_diary_event_payload", { "event_id": "e", "tail": 5 }],
     ]);
     let (outcome, facts) = once(dir.path(), &files(calls)).await;
@@ -349,7 +349,7 @@ async fn a_session_is_resumed_only_with_its_last_turn_on_the_current_branch() {
     let (first, _) = once(dir.path(), "first").await;
     let resume = async |last: Option<String>| {
         let (mut turn, _outs) = spec(dir.path(), "again");
-        turn.resume_thread_id = first.thread_id.clone();
+        turn.resume_native_session_id = first.native_session_id.clone();
         turn.last_turn_id = last;
         let mut runtime = None;
         let outcome = run_turn(&mut runtime, turn, pending()).await.unwrap();
@@ -364,7 +364,7 @@ async fn a_session_is_resumed_only_with_its_last_turn_on_the_current_branch() {
     assert_eq!(outcome.not_sent, Some(NotSent::HistoryChanged));
     fs::remove_file(log(dir.path()) + ".session").unwrap();
     let outcome = resume(first.turn_id.clone()).await;
-    assert_eq!(outcome.not_sent, Some(NotSent::ThreadGone));
+    assert_eq!(outcome.not_sent, Some(NotSent::NativeSessionGone));
     assert_eq!(sent(dir.path(), "prompt:"), ["first", "again"]);
 }
 

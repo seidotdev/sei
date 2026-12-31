@@ -124,26 +124,32 @@ fn a_space_of_a_newer_sei_is_left_alone() {
     runtime().block_on(async {
         let listener = UnixListener::bind(&socket).unwrap();
         #[cfg(unix)]
-        fs::set_permissions(
-            &socket,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )
-        .unwrap();
-        let newer = async {
+        fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let (dev, ino) = sei_os::fs::id(&home).unwrap();
+        let answers = async |version: u64| {
             let (mut stream, _) = listener.accept().await.unwrap();
             let Ok(Some(Envelope::Request { id, .. })) = frame::read(&mut stream).await else {
                 panic!("expected a greeting");
             };
-            let ready = json!({ "protocol_version": local::PROTOCOL_VERSION + 1, "daemon_version": "99.0" });
+            let ready = json!({ "protocol_version": version, "daemon_version": "99.0",
+                "home": { "dev": dev, "ino": ino } });
             let answer = json!({ "t": "res", "id": id, "ok": true, "result": ready });
             let answer: Envelope = serde_json::from_value(answer).unwrap();
             frame::write(&mut stream, &answer).await.unwrap();
         };
-        let (said, ()) = tokio::join!(local::connect(&home, false, None), newer);
-        let Err(LinkError::Refused(e)) = said else {
-            panic!("it was used");
-        };
-        assert!(e.message.contains("99.0"), "{}", e.message);
+        for version in [local::PROTOCOL_VERSION + 1, 1] {
+            let (said, ()) = tokio::join!(local::connect(&home, false, None), answers(version));
+            let Err(LinkError::Refused(e)) = said else {
+                panic!("it was used");
+            };
+            assert!(e.message.contains("99.0"), "{}", e.message);
+        }
+        // Too old for anything else, but it can still be replaced or stopped.
+        let (old, ()) = tokio::join!(local::connect_to_end(&home, false), answers(1));
+        assert!(old.unwrap().is_some());
+        let newer = answers(local::PROTOCOL_VERSION + 1);
+        let (newer, ()) = tokio::join!(local::connect_to_end(&home, false), newer);
+        assert!(matches!(newer, Err(LinkError::Refused(_))));
     });
 }
 

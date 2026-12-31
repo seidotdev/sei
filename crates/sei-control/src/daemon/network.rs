@@ -445,7 +445,8 @@ pub(super) fn random() -> Result<String, SeiError> {
 
 fn target(id: &str) -> Option<GrantTarget> {
     let project = id.parse().map(GrantTarget::Project).ok();
-    project.or_else(|| id.parse().map(GrantTarget::Agent).ok())
+    let session = || id.parse().map(SessionId::agent).ok();
+    project.or_else(|| session().map(GrantTarget::Agent))
 }
 
 /// What `params` says that a device may do. Without a word on it, it may use the whole Space or

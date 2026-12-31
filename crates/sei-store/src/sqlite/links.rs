@@ -69,7 +69,7 @@ fn all(db: &Connection, session: &str) -> Result<Vec<Linked>> {
         .map(|(id, title, status)| {
             Ok(Linked {
                 listens: authorization::confined(db, &id)?,
-                session_id: id.parse().map_err(|_| StoreError::Reconcile)?,
+                session_id: session::of(&id)?,
                 title,
                 status,
             })
@@ -151,7 +151,7 @@ fn send(
     }
     let busy: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_items WHERE bound_agent_id=?1 AND lifecycle='open' AND held_by_member_id IS NOT NULL)
-           OR EXISTS(SELECT 1 FROM agent_queue_items WHERE agent_id=?1 AND status='paused')",
+           OR EXISTS(SELECT 1 FROM agent_queue_items WHERE agent_id=?1 AND status='paused' AND urgency='queued')",
         [&target],
         |r| r.get(0),
     )?;

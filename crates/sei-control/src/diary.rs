@@ -6,7 +6,7 @@ use sei_link::blob::Sending;
 use sei_store::{BlobStore, TimelineStore, sqlite::StorePool};
 use sei_types::{
     error::{ErrorCode, SeiError},
-    id::{AgentId, EventId},
+    id::{AgentId, EventId, SessionId},
     store::{DiaryQuery, SliceReader},
 };
 use serde_json::{Value, json};
@@ -53,18 +53,18 @@ fn text<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, SeiError> {
 
 /// Whose diary: a model names none, and may only name its own.
 fn source(own: Option<AgentId>, params: &Value) -> Result<AgentId, SeiError> {
-    let named = text(params, "agent_id")?;
+    let named = text(params, "session_id")?;
     let named = named
-        .map(|id| id.parse::<AgentId>().map_err(|_| invalid("agent_id")))
+        .map(|id| id.parse::<SessionId>().map_err(|_| invalid("session_id")))
         .transpose()?;
     match (own, named) {
-        (Some(own), Some(named)) if named != own => Err(error(
+        (Some(own), Some(named)) if named.agent() != own => Err(error(
             ErrorCode::ScopeForbidden,
             "only this Session's own diary can be read",
         )),
         (Some(own), _) => Ok(own),
-        (None, Some(named)) => Ok(named),
-        (None, None) => Err(invalid("agent_id is required")),
+        (None, Some(named)) => Ok(named.agent()),
+        (None, None) => Err(invalid("session_id is required")),
     }
 }
 
@@ -106,7 +106,7 @@ pub async fn read(
     let limit = number(params, "limit")?.unwrap_or(20).clamp(1, 100);
     let limit = NonZeroU32::new(limit as u32).expect("at least one");
     let page = store.diary_slice(reader, &query, limit).await?;
-    let mut answer = json!({ "agent_id": source, "entries": page.entries, "more": page.more });
+    let mut answer = json!({ "session_id": SessionId::from(source), "entries": page.entries, "more": page.more });
     if let Some(last) = page.entries.last().filter(|_| page.more) {
         answer["before_seq"] = json!(last.seq);
     }

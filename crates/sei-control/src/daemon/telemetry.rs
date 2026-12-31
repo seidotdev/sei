@@ -897,7 +897,10 @@ pub(super) fn saw(
             );
         }
         "session.exec" => {
-            let session = &result["session"]["session_id"];
+            // Counted by its Agent, as everything else about it is.
+            let session = result["session"]["session_id"].as_str();
+            let session = session.and_then(|id| id.parse::<SessionId>().ok());
+            let session = &json!(session.map(SessionId::agent));
             let harness = about(session).and_then(|(_, about)| about.harness);
             let props = json!({ "session": session, "harness": harness });
             new("session_started", session, Some(props));

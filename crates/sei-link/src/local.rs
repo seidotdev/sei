@@ -180,7 +180,6 @@ impl Connection {
             hello["automation"] = json!(true);
         }
         let ready = (self.exchange("session.hello", hello, None, &mut |_| {})).await?;
-        rpc::fits(&ready)?;
         Ok(ready)
     }
 
@@ -189,6 +188,7 @@ impl Connection {
         let mut connection = Self::over(stream);
         connection.far = Some(far);
         connection.ready = connection.hello(false).await?;
+        rpc::fits(&connection.ready)?;
         Ok(connection)
     }
 
@@ -404,7 +404,7 @@ impl Connection {
     /// Get all that one event of a Session says into the file `to`, which appears only once all
     /// of it arrived and proved to be right. What an earlier try got stays next to it, and this
     /// one goes on from there.
-    pub async fn fetch(&mut self, agent: &str, event: &str, to: &Path) -> Result<(), LinkError> {
+    pub async fn fetch(&mut self, session: &str, event: &str, to: &Path) -> Result<(), LinkError> {
         let mut part = to.as_os_str().to_owned();
         part.push(".part");
         let part = PathBuf::from(part);
@@ -412,7 +412,7 @@ impl Connection {
             private(fs::File::options().read(true).append(true).create(true)).open(&part)?;
         let mut hash = Sha256::new();
         let offset = io::copy(&mut file, &mut hash)?;
-        let params = json!({ "agent_id": agent, "event_id": event, "offset": offset });
+        let params = json!({ "session_id": session, "event_id": event, "offset": offset });
         let got = match self.take(params, offset, hash, &mut file).await {
             Err(e) => Err(self.why(e).await),
             got => got,
@@ -540,7 +540,12 @@ enum Probe {
     Leaving,
 }
 
-async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Probe, LinkError> {
+async fn probe(
+    home: &Path,
+    keep_alive: bool,
+    patience: Duration,
+    older: bool,
+) -> Result<Probe, LinkError> {
     ours(home)?;
     let stream = match UnixStream::connect(home.join(uds::SOCKET)).await {
         Ok(stream) => stream,
@@ -580,6 +585,10 @@ async fn probe(home: &Path, keep_alive: bool, patience: Duration) -> Result<Prob
         }
         Err(e) => return Err(e),
     }
+    let version = connection.ready["protocol_version"].as_u64().unwrap_or(0);
+    if !(older && rpc::too_old(version)) {
+        rpc::fits(&connection.ready)?;
+    }
     // A path alias or a moved socket must not reach another Space.
     let (dev, ino) = sei_os::fs::id(home)?;
     if connection.ready["home"] != json!({ "dev": dev, "ino": ino }) {
@@ -604,7 +613,16 @@ pub async fn connect(
     keep_alive: bool,
     start: Option<&'static Launcher>,
 ) -> Result<Option<Connection>, LinkError> {
-    connect_holding(home, keep_alive, start, None).await
+    connect_holding(home, keep_alive, start, None, false).await
+}
+
+/// Connect to the daemon that runs to have it end or be replaced, also if it is too old for
+/// anything else.
+pub async fn connect_to_end(
+    home: &Path,
+    keep_alive: bool,
+) -> Result<Option<Connection>, LinkError> {
+    connect_holding(home, keep_alive, None, None, true).await
 }
 
 /// Have the daemon `successor` starts take over from the one that runs now, or `None` when no
@@ -617,7 +635,7 @@ pub async fn replace(
     successor: impl FnOnce(&Path, &str, &Value) -> Result<Child, LinkError>,
     wait: Duration,
 ) -> Result<Option<(Value, Connection)>, LinkError> {
-    let Some(mut old) = connect(home, true, None).await? else {
+    let Some(mut old) = connect_to_end(home, true).await? else {
         return Ok(None);
     };
     let status = old.call("daemon.status", json!({})).await?;
@@ -635,7 +653,7 @@ pub async fn replace(
     old.call("daemon.drain", request).await?;
     let child = successor(home, old.generation(), &status)?;
     // Its connection stays open until then: the old daemon goes on when it closes.
-    let new = connect_holding(home, true, Some(start), Some((lock, child))).await?;
+    let new = connect_holding(home, true, Some(start), Some((lock, child)), false).await?;
     Ok(Some((status, new.expect("started"))))
 }
 
@@ -670,6 +688,7 @@ async fn connect_holding(
     keep_alive: bool,
     start: Option<&'static Launcher>,
     started: Option<(fs::File, Child)>,
+    older: bool,
 ) -> Result<Option<Connection>, LinkError> {
     let home = match start {
         Some(_) => prepare_home(home)?,
@@ -683,7 +702,7 @@ async fn connect_holding(
     let (mut lock, mut child) = started.unzip();
     let mut patience = GREETING;
     loop {
-        let probed = probe(&home, keep_alive, patience).await?;
+        let probed = probe(&home, keep_alive, patience, older).await?;
         // A daemon that is only slow is not asked over and over.
         patience = START_TIMEOUT;
         match probed {

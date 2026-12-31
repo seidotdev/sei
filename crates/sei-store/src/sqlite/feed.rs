@@ -164,7 +164,7 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             title,
             project_id,
             work_item_id: task,
-            session_id: agent,
+            session_id: agent.as_deref().and_then(session::named),
             lead,
             options,
             details,
@@ -402,7 +402,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             title: row.title,
             project_id: row.project,
             work_item_id: Some(row.id),
-            session_id: row.session,
+            session_id: row.session.as_deref().and_then(session::named),
             lead: row.lead,
             options,
             details: json!({ "objective": row.objective, "done_when": row.done_when, "inputs": inputs, "how": how, "delegated": by,
@@ -433,18 +433,21 @@ fn sessions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             r.get(5)?,
         ))
     };
-    const OF: &str = "coalesce(a.title,a.id),k.project_id,CASE a.kind WHEN 'bot' THEN a.id ELSE a.parent_agent_id END";
+    let of = format!(
+        "coalesce(a.title,a.id),k.project_id,{}",
+        super::forest::lead("a")
+    );
     let paused: Vec<Row> = db
         .prepare(&format!(
-            "SELECT a.id,{OF},min(q.created_at),json_object('inputs',json_group_array(q.id ORDER BY q.position))
+            "SELECT a.id,{of},min(q.created_at),json_object('inputs',json_group_array(q.id ORDER BY q.position))
              FROM agent_queue_items q JOIN agents a ON a.id=q.agent_id LEFT JOIN workspaces k ON k.id=a.workspace_id
-             WHERE q.status='paused' AND a.deleted_at IS NULL GROUP BY a.id"
+             WHERE q.status='paused' AND q.urgency='queued' AND a.deleted_at IS NULL GROUP BY a.id"
         ))?
         .query_map([], read)?
         .collect::<rusqlite::Result<_>>()?;
     let endless: Vec<Row> = db
         .prepare(&format!(
-            "SELECT a.id,{OF},min(e.occurred_at),json_object('tool_calls',json_group_array({OBSERVED}->>'$.tool_call_id'))
+            "SELECT a.id,{of},min(e.occurred_at),json_object('tool_calls',json_group_array({OBSERVED}->>'$.tool_call_id'))
              FROM agents a JOIN timeline_events e ON e.physical_session_id=a.active_physical_session_id
              LEFT JOIN workspaces k ON k.id=a.workspace_id
              WHERE a.deleted_at IS NULL AND e.kind='execution.observed' AND e.codec=0
@@ -461,6 +464,7 @@ fn sessions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
     let both = (paused.into_iter().map(|row| (row, true)))
         .chain(endless.into_iter().map(|row| (row, false)));
     for ((id, title, project_id, lead, created_at, details), queue) in both {
+        let session = session::of(&id)?;
         let (kind, options) = if queue {
             let unseen = dispatch::has_unconfirmed(db, &id)?.then_some(
                 "nobody saw how the last input ended; check it with `sei session queue list`",
@@ -472,9 +476,9 @@ fn sessions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         cards.push(versioned(FeedCard {
             // A Session can have both.
             card_id: if queue {
-                id.clone()
+                session.to_string()
             } else {
-                format!("{id}:background")
+                format!("{session}:background")
             },
             kind: kind.into(),
             version: String::new(),
@@ -482,7 +486,7 @@ fn sessions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             title,
             project_id,
             work_item_id: None,
-            session_id: Some(id),
+            session_id: Some(session),
             lead,
             options,
             details: serde_json::from_str(&details)?,
@@ -512,7 +516,7 @@ fn held(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             title: r.get(1)?,
             project_id: r.get(2)?,
             work_item_id: r.get(3)?,
-            session_id: r.get(4)?,
+            session_id: session::named(&r.get::<_, String>(4)?),
             lead: r.get(5)?,
             options: vec![option("hand_back", "Give it back to its Bot", None)],
             details: json!({}),

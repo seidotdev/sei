@@ -446,7 +446,7 @@ fn note(tx: &Transaction<'_>, call: &PluginCall, refused: Option<&str>) -> Resul
             call.plugin.map(|(_, generation)| generation),
             &call.capability,
             call.version,
-            call.session.map(|id| id.to_string()),
+            call.session.map(|id| id.agent().to_string()),
             refused,
             refused.map(|_| "refused"),
         ),
@@ -782,7 +782,7 @@ impl PluginStore for StorePool {
                 let id = |n| row.get::<_, Option<String>>(n);
                 let plugin = id(2)?.map(|id| id.parse()).transpose();
                 let plugin = plugin.map_err(|_| StoreError::Reconcile)?;
-                let session = id(6)?.map(|id| id.parse()).transpose();
+                let session = id(6)?.map(|id| super::session::of(&id)).transpose()?;
                 all.push(PluginCallView {
                     id: row.get(0)?,
                     call: PluginCall {
@@ -791,7 +791,7 @@ impl PluginStore for StorePool {
                         plugin: plugin.zip(row.get(3)?),
                         capability: row.get(4)?,
                         version: row.get(5)?,
-                        session: session.map_err(|_| StoreError::Reconcile)?,
+                        session,
                     },
                     began_at: row.get(7)?,
                     ended_at: row.get(8)?,
