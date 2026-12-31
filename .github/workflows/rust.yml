@@ -56,6 +56,16 @@ jobs:
           curl -fsSL -o jars/coroutines.jar $maven/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar
           KOTLIN_JARS=jars bash scripts/check-kotlin.sh
 
+  telemetry:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node --test
+        working-directory: services/telemetry
+
   # What an application on Windows is built with, and a Space there. Agents still need WSL 2.
   windows:
     strategy:

@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "The tool that runs and deploys the service that takes product telemetry",
+  "scripts": { "test": "node --test" },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}

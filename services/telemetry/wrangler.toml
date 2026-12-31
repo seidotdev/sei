@@ -1,0 +1,46 @@
+# The service that takes product telemetry. README.md says how to set it up.
+name = "sei-telemetry"
+main = "index.js"
+compatibility_date = "2026-12-01"
+
+# Only under its own name.
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "ingest.sei.dev", custom_domain = true }]
+
+# Off, because a log of requests would hold addresses.
+[observability]
+enabled = false
+
+# Removes registrations that nobody used for two years.
+[triggers]
+crons = ["17 4 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sei-telemetry"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# New registrations of one address in a minute. A whole company can be behind it.
+[[ratelimits]]
+name = "REGISTER"
+namespace_id = "7301"
+simple = { limit = 300, period = 60 }
+
+# Requests of one Space in a minute, with 50 events each.
+[[ratelimits]]
+name = "EVENTS"
+namespace_id = "7302"
+simple = { limit = 60, period = 60 }
+
+[vars]
+ANALYSIS_URL = "https://us.i.posthog.com"
+# The day of the month, from 1 to 28, on which the billing period of the analysis begins, and how many
+# events it may have. The limit that is set over there has to be higher.
+BILLING_DAY = "1"
+MONTH_EVENTS = "900000"
+# How much of that runs can take. The rest is for what people did and the totals of days.
+RUNS_SHARE = "0.6"
+
+[secrets]
+required = ["ALIAS_KEY", "ANALYSIS_TOKEN"]
