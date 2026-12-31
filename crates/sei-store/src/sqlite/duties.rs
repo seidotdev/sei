@@ -173,7 +173,8 @@ pub(super) fn ended(tx: &Transaction<'_>, run: &str, outcome: &str) -> Result<()
 
 /// A Task was delivered or given up, so nobody waits for a run of it any more.
 pub(super) fn closed(tx: &Transaction<'_>, task: &str) -> Result<()> {
-    let member = "EXISTS(SELECT 1 FROM json_each(d.members_json) WHERE value=?1)";
+    let member = "d.id IN (SELECT o.id FROM coordination_duties o,json_each(o.members_json) m
+        WHERE o.status='watching_batch' AND o.duty_kind='batch_fanin' AND m.value=?1)";
     settle(tx, member, task)
 }
 
