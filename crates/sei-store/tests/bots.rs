@@ -18437,6 +18437,11 @@ mod talk {
         s.utters(&own, &asks(t.leads[2], "and for me?")).unwrap();
         let next = s.to_answer().remove(0);
         assert_eq!((next.to, before(&next)), (t.leads[2], 0));
+        // Nor does what that Bot asked for itself go to whoever it asks for later.
+        s.replies(&next, "an okapi", &[]);
+        s.news(&own);
+        let (_, next) = t.passes("once more?");
+        assert!(!next.material.to_string().contains("okapi"));
     }
 
     #[test]
