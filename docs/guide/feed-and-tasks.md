@@ -330,6 +330,8 @@ To be in the same Space, project or Goal is not enough: without this, no agent r
 
 `sei talk list` shows all of it. `sei talk end <number>` takes it back at once: what was not read is not told any more, and open questions end, unless something else that you allowed covers them.
 
+**What a harness starts by itself is no other agent for Sei.** Claude Code and Codex can use subagents of their own in a turn. To Sei they are part of that one Session: they have its sandbox and its permissions, cannot message anybody, and take no place of their own. What they use counts as far as the harness reports it. The Session is not done while one of them still works, and `sei stop` ends them too. Pi and OpenCode report none, so Sei shows none there. It does not imitate them, nor change to another harness for them. For somebody with a Task, a check and a budget of its own, make it a Task.
+
 Work that has to be judged independently is never part of this: [several that look into the same](#look-into-something-without-changing-it), the candidates of a [race](#give-one-task-to-several-at-once), and what somebody outside of the Space asked for. Nor does a result of one candidate of a race show for the others before you pick one.
 
 ### Let another model look at it
