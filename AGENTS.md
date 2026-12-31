@@ -24,7 +24,7 @@ Sei is an Agent Development Environment for running and steering coding agents a
 - **Strict lock order and hot-path discipline.** Acquire locks in one order: per-agent `AdmissionGate` -> per-checkout mutation lock -> single-writer store channel. Keep hot scheduler queries on explicit indexed columns (no `json_each` scans), and never run callbacks or external I/O under a write lock.
 - **Dedicated keys and owner-only permissions.** Generate dedicated `0600` X25519/Ed25519 identities inside `$SEI_HOME`; never read or reuse `~/.ssh` keys. Enforce `0600` permissions on `sei.db`, `sei.db-wal`, `sei.db-shm`, and local UDS sockets.
 - **Zero secret leakage.** Strip secret-shaped environment variables (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`, `AWS_*`, `GH_TOKEN`, `GITHUB_TOKEN`) from child processes by default unless explicitly allowlisted per project. Scrub secrets from tool outputs, provider error bodies, logs, and remote base URLs before persistence.
-- **Wire compatibility.** Maintain `N` and `N-1` major wire compatibility in `sei-types`, enforced by the schema breaking-change check in CI.
+- **Wire compatibility.** Maintain `N` and `N-1` major wire compatibility in `sei-types`, enforced by the schema breaking-change check in CI. One exception: protocol 2 does not take protocol 1, because the IDs of Sessions changed. Both sides then say which one to upgrade.
 
 ## Build & Test Discipline
 
