@@ -15,7 +15,7 @@ npm ci && npx wrangler d1 migrations apply DB --local && npx wrangler dev
 
 ## Set it up
 
-1. At PostHog, in its US region: make one project for this alone, on a plan that keeps events for 24 months. In its settings, turn off person profiles, session replay, autocapture and heatmaps, and turn on *Discard client IP data*. Set a billing limit for product analytics, and let its warnings arrive at an address that somebody reads.
+1. At PostHog, in its US region: make one project for this alone, on a paid plan, and set its events retention to 2 years. The free plan keeps them for one year. Set its time zone to UTC. In its settings, turn off person profiles, session replay, autocapture and heatmaps, and turn on *Discard client IP data*. Set a billing limit for product analytics, and let its warnings arrive at an address that somebody reads.
 2. Set `BILLING_DAY` and `MONTH_EVENTS` in `wrangler.toml`. `MONTH_EVENTS` has to be lower than what the billing limit allows, because counting there lags and what goes over it is lost.
 3. `npx wrangler d1 create sei-telemetry`, put its ID in `wrangler.toml`, then `npx wrangler d1 migrations apply DB --remote`.
 4. `npx wrangler secret put ALIAS_KEY` with 32 random bytes, and `ANALYSIS_TOKEN` with the project token. Keep a copy of `ALIAS_KEY`: without it, all Spaces look new from then on.
@@ -32,6 +32,23 @@ npm ci && npx wrangler d1 migrations apply DB --local && npx wrangler dev
 | Go on after the analysis said that it is full | Raise the limit there and `MONTH_EVENTS` here, then `UPDATE budget SET closed=0`. |
 | Change the analysis | Another `forward` in `index.js`. No Space notices. |
 | Change `ALIAS_KEY` | Do not, unless it got out. Every Space and its work gets new numbers, so nothing is linked across that day. Delete `registrations` too, and note the day at the analysis. |
+
+## Ask it
+
+[`analysis`](analysis) has one question in each file. Save each as an SQL insight and put them on one dashboard. The time zone of the project has to be UTC, as the days of the totals are.
+
+| Question | Read it like this |
+|---|---|
+| [`funnel.sql`](analysis/funnel.sql) | How far one Task of each Space came. A step that few Spaces reach is where to look. |
+| [`retention.sql`](analysis/retention.sql) | Who came back after 1, 7 and 30 days. Divide by `old_enough`, and not by all. |
+| [`health.sql`](analysis/health.sql) | How many Spaces had a fault, by version and harness, and how runs ended. |
+| [`adoption.sql`](analysis/adoption.sql) | What Spaces use, and how they take suggestions. |
+| [`updates.sql`](analysis/updates.sql) | Which version Spaces went back from. |
+| [`coverage.sql`](analysis/coverage.sql) | What is missing. **Look here first**: a gap is not a zero. Look at `counts` of the service too. |
+
+A Space is not a person, and one person can have several. Only Spaces that share something are in it, and an installation that never starts is not. So this shows where to look. It decides nothing: no release goes further, and nobody is charged or allowed anything, because of it.
+
+`CLICKHOUSE="docker run -i --rm clickhouse/clickhouse-server:26.8 clickhouse local" node --test` asks each question of a sample with known answers.
 
 ## How much it takes
 

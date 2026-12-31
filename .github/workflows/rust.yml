@@ -65,6 +65,8 @@ jobs:
           node-version: 24
       - run: node --test
         working-directory: services/telemetry
+        env:
+          CLICKHOUSE: docker run -i --rm clickhouse/clickhouse-server:26.8 clickhouse local
 
   # What an application on Windows is built with, and a Space there. Agents still need WSL 2.
   windows:
