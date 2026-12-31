@@ -31,6 +31,8 @@ CREATE TABLE talk_messages (
     state        TEXT NOT NULL CHECK (state IN ('sent','open','answered','cannot','no_budget','expired','revoked','cancelled')),
     -- The question that this one was asked for, and the agent and the work that all of it is paid for by.
     parent       TEXT REFERENCES talk_messages(id) ON DELETE CASCADE,
+    -- Of one that was passed on: each of those that wait for it, with the grant by which that one could ask itself.
+    relies_json  TEXT,
     root_agent   TEXT NOT NULL,
     for_work     TEXT,
     -- The run that rests until this is settled, or whether whoever asked is woken then.

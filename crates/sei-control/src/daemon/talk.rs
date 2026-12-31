@@ -103,8 +103,8 @@ async fn said(shared: &Arc<Shared>, asked: &ToAnswer) -> Result<Answered, SeiErr
         "<material>\n{}\n</material>\n\n",
         checks::closed(&asked.material)
     );
-    if let Some(of) = asked.record {
-        let record = aside::record(&shared.store, of, RECORD, &None).await?;
+    if let Some((of, until)) = asked.record {
+        let record = aside::record(&shared.store, of, RECORD, &None, Some(until)).await?;
         let record = checks::closed(&json!(record));
         prompt.push_str(&format!("<record>\n{record}\n</record>\n\n"));
     }

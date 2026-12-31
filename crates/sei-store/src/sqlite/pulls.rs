@@ -473,6 +473,8 @@ fn moved(tx: &Transaction<'_>, channel: &ChannelView, new: &ChannelEvent) -> Res
     for mut link in all {
         link.kept.compare = true;
         link.kept.moves += 1;
+        // Whether they still clash is not known until they were put together again.
+        unclash(&mut link.kept);
         keep(tx, &link)?;
     }
     // Nobody is started for that alone.
@@ -603,14 +605,18 @@ fn compared(
         && !link.kept.done.contains(&mark)
     {
         pending(&mut link.kept).clash = Some(clash);
-    } else if let Some(why) = &mut link.kept.pending {
-        // The other branch moved on, and they fit again.
-        why.clash = None;
-        if why.checks.is_empty() && why.said.is_empty() {
-            link.kept.pending = None;
-        }
     }
     keep(tx, &link)
+}
+
+/// Nobody is started for a clash of commits that are not the newest. What else waits stays.
+fn unclash(kept: &mut Kept) {
+    if let Some(why) = &mut kept.pending {
+        why.clash = None;
+        if why.checks.is_empty() && why.said.is_empty() {
+            kept.pending = None;
+        }
+    }
 }
 
 /// For the model, of the run that now starts for the pull request `id`. It is not told twice.

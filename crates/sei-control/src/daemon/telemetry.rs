@@ -8,7 +8,7 @@ use sei_store::sqlite::telemetry::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where Sei's own service takes it. Without one nobody is told, and nothing is counted or sent.
 const OFFICIAL: Option<&str> = None;
@@ -93,6 +93,8 @@ pub(super) struct Telemetry {
     file: Mutex<Result<Option<File>, String>>,
     /// Rises when what is being sent has to stop.
     halt: tokio::sync::watch::Sender<u64>,
+    /// How many are being purged. Meanwhile nothing is counted from what is here, and nothing is sent.
+    purging: AtomicUsize,
     /// Why it does not arrive, if it does not.
     failing: Mutex<Option<String>>,
 }
@@ -137,6 +139,7 @@ impl Telemetry {
             off: AtomicBool::new(off(store) || !asked && copied.iter().any(off)),
             file: Mutex::new(file),
             halt: tokio::sync::watch::channel(0).0,
+            purging: AtomicUsize::new(0),
             failing: Mutex::new(None),
         }
     }
@@ -213,7 +216,7 @@ impl Telemetry {
             // Not one that was there before anybody could have been told.
             let born = shared.store.telemetry_born().ok().flatten();
             if born.is_some_and(|born| born >= self.begun_ms) {
-                self.keep("space", "space_created", now, json!({}));
+                self.keep("space", "space_created", now + 1, json!({}));
             }
         }
         Ok(())
@@ -340,9 +343,13 @@ fn look(shared: &Shared, first: bool) {
     if !telemetry.counts(shared) {
         return;
     }
+    // Held throughout, so none that is being purged is found here and kept after it was forgotten.
+    let mut file = telemetry.file.lock().unwrap();
+    if telemetry.purging.load(Ordering::SeqCst) > 0 {
+        return;
+    }
     let (now, version) = (now_ms(), env!("CARGO_PKG_VERSION"));
     let today = now / DAY_MS;
-    let mut file = telemetry.file.lock().unwrap();
     let Ok(Some(file)) = &mut *file else { return };
     let Some(was) = logged(file.state()) else {
         return;
@@ -561,6 +568,23 @@ async fn send_all(shared: &Shared) -> Result<(), Lost> {
     }
 }
 
+/// As long as this is there, nothing is sent. What is on its way stops.
+pub(super) struct Purging<'a>(&'a Telemetry);
+
+impl Telemetry {
+    pub fn purging(&self) -> Purging<'_> {
+        self.purging.fetch_add(1, Ordering::SeqCst);
+        self.halt.send_modify(|halt| *halt += 1);
+        Purging(self)
+    }
+}
+
+impl Drop for Purging<'_> {
+    fn drop(&mut self) {
+        self.0.purging.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Before a Session is erased here: send nothing about it any more.
 pub(super) fn forget(shared: &Shared, session: AgentId) -> Result<(), SeiError> {
     if let Ok(Some(file)) = &mut *shared.telemetry.file.lock().unwrap() {
@@ -574,6 +598,9 @@ impl Telemetry {
     /// What to send now, and who as. Nothing, if nothing waits.
     fn batch(&self) -> Option<(TelemetryState, Vec<Value>)> {
         let mut file = self.file.lock().unwrap();
+        if self.purging.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
         let Ok(Some(file)) = &mut *file else {
             return None;
         };
@@ -741,10 +768,11 @@ pub(super) fn saw(
 ) {
     let telemetry = &shared.telemetry;
     let Some(action) = action(method) else { return };
+    // Before it is asked whether it counts: turned off and on after that, it is of before.
+    let now = now_ms();
     if telemetry.to.is_none() || !telemetry.counts(shared) {
         return;
     }
-    let now = now_ms();
     let (surface, from) = match caller {
         Caller::Local(_) => ("local", String::new()),
         Caller::Device(device) => ("device", device.to_string()),
@@ -916,5 +944,31 @@ pub(super) fn saw(
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nothing_is_taken_to_be_sent_while_something_is_purged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StorePool::open(&dir.path().join("space")).unwrap();
+        store.init_space().await.unwrap();
+        let mut file = File::begin(dir.path(), Some("key".into()), false, 0, "0.2.0").unwrap();
+        let (name, at_ms, props) = ("task_created", now_ms(), json!({ "task": "one" }));
+        let new = Happened { name, at_ms, props };
+        assert!(file.keep("one", new).unwrap());
+        drop(file);
+        let telemetry = Telemetry::new(dir.path(), &store, &[], &HashMap::new(), 0);
+        let mut halt = telemetry.halt.subscribe();
+        let (one, other) = (telemetry.purging(), telemetry.purging());
+        assert!(halt.has_changed().unwrap(), "what is on its way stops");
+        halt.borrow_and_update();
+        drop(one);
+        assert!(telemetry.batch().is_none(), "the other is not over");
+        drop(other);
+        assert_eq!(telemetry.batch().unwrap().1.len(), 1);
     }
 }

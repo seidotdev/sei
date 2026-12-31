@@ -11611,8 +11611,15 @@ fn those_who_are_asked_the_same_see_nothing_of_each_other_until_each_is_done() {
     for turn in [&second.session, &beside.session] {
         s.open(turn, &found).unwrap_err();
     }
+    // Nor is what one hands in that still works, when the others are done.
+    let own = s
+        .finds(&second.session, &noted("the other"))
+        .unwrap()
+        .result;
+    s.open(&beside.session, &own).unwrap_err();
     s.says(&second.session, "It is the other lock.");
     s.ran(second, Outcome::Succeeded);
+    assert!(s.open(&beside.session, &own).is_ok());
     assert!(s.open(&beside.session, &found).is_ok());
     // Whoever weighs them is given what each of them said.
     let weighs = How {
@@ -11719,6 +11726,10 @@ fn candidates_know_nothing_of_each_other_until_one_is_picked() {
     s.ran(first, Outcome::Succeeded);
     assert!(!knows());
     assert!(why(notes("early")).contains("find the same by themselves"));
+    // Nor of what one hands in that still works, when the others are done.
+    s.finds(&second.session, &noted("another way")).unwrap();
+    let all = block_on(s.pool.reports(lead)).unwrap();
+    assert!(all.values().all(|of| of.found.is_empty()));
     for turn in [&second.session, &beside.session] {
         s.open(turn, &found).unwrap_err();
     }
@@ -16281,6 +16292,13 @@ mod pulls {
         assert!(matches!(due[..], [PullDue::Compare { .. }]), "{due:?}");
         p.compared(FIRST, "b2", &[]);
         assert_eq!(p.due(), [] as [String; 0]);
+        // Whether it still clashes is not known while they cannot be compared.
+        push("b2a");
+        p.compared(FIRST, "b2a", &["src/a.rs"]);
+        push("b2b");
+        let (id, no) = (p.view().id, Err("no network".to_owned()));
+        block_on((p.s.pool).pull_compared(&id, FIRST, p.moves(), "b2b", no)).unwrap();
+        assert_eq!(p.due(), [] as [String; 0]);
         // What else there is to do stays.
         push("b3");
         p.compared(FIRST, "b3", &["src/a.rs"]);
@@ -17346,7 +17364,7 @@ mod talk {
         assert_eq!(s.due(), 0, "it waits");
         let asked = s.to_answer().remove(0);
         assert_eq!(asked.for_work, Some(a), "its own Task pays");
-        assert_eq!(asked.record, Some(asked.to));
+        assert_eq!(asked.record.map(|(of, _)| of), Some(asked.to));
         // Whoever answers already is not asked twice.
         assert_eq!(block_on(s.pool.to_answer(vec![asked.to])).unwrap(), []);
         // It is tried again after a usage limit, and three times when it fails.
@@ -17429,7 +17447,15 @@ mod talk {
             let asked = s.to_answer().remove(0);
             let off = s.pool.call_off(one.physical_session_id, &question.id);
             block_on(off).unwrap();
-            asked.record.is_some()
+            asked.record.map(|(_, until)| until)
+        };
+        let newest = |turn: &DelegatedSession| -> i64 {
+            let sql = "SELECT max(seq) FROM timeline_events WHERE agent_id=?";
+            let id = turn.session_id.to_string();
+            s.db().query_row(sql, [id], |r| r.get(0)).unwrap()
+        };
+        let hears = |turn: &DelegatedSession, text: &str| {
+            s.adds(turn, json!({ "kind": "message.user", "payload_json": { "text": text, "content_blocks": [] } }));
         };
         let calls = |turn: &DelegatedSession, tool: &str| {
             let call = json!({ "kind": "tool.call", "payload_json": {
@@ -17440,14 +17466,21 @@ mod talk {
         let (plain, turn) = s.helps(goal, "plain");
         calls(&turn, "shell");
         calls(&turn, "mcp__sei__sei_team");
-        assert!(reads(plain, "plain"));
+        // Only until where that was looked at: what comes while it is answered is not in it.
+        assert_eq!(reads(plain, "plain"), Some(newest(&turn)));
         calls(&turn, "mcp__sei__sei_library");
-        assert!(!reads(plain, "looked up"));
+        assert_eq!(reads(plain, "looked up"), None);
         let (told, turn) = s.helps(goal, "told");
-        assert!(reads(told, "before"));
+        assert!(reads(told, "before").is_some());
         s.stops(&turn, "t1", Outcome::Succeeded);
         s.say(turn.session_id, "between us", true).unwrap();
-        assert!(!reads(told, "after"));
+        assert_eq!(reads(told, "after"), None);
+        // What its run was started with besides its own words can be from anywhere.
+        let (more, turn) = s.helps(goal, "more");
+        hears(&turn, "more");
+        assert!(reads(more, "its words").is_some());
+        hears(&turn, "more\n\nann wrote: between us");
+        assert_eq!(reads(more, "a comment"), None);
     }
 
     #[test]
@@ -17497,9 +17530,8 @@ mod talk {
         let s = space();
         let c = project(&s.pool, "gamma");
         let [one, two, three] = [s.a, s.b, c].map(|of| s.coordinates(of));
-        for (a, b) in [(s.a, s.b), (s.a, c)] {
-            s.lets(TalkBetween::Projects(a, b));
-        }
+        s.lets(TalkBetween::Projects(s.a, s.b));
+        let mut far = s.lets(TalkBetween::Projects(s.a, c));
         let asker = s.turn(one, "one", true);
         let hears = |key: &str| {
             let question = s.utters(&asker, &asks(two, key)).unwrap();
@@ -17534,6 +17566,31 @@ mod talk {
         let news = s.news(&asker);
         assert!(!news.to_string().contains("zebra"), "{news}");
         assert!(news["answers"][0]["gone"].is_string());
+        // Nor when who asked first could not ask the last one any more, although each on the way could.
+        s.lets(TalkBetween::Projects(s.b, c));
+        for late in [false, true] {
+            let (question, asked) = hears(&format!("late {late}"));
+            if late {
+                s.replies(&asked, "it has a zebra", &[]);
+                assert_eq!(s.state(&question), "answered");
+            }
+            s.takes_back(&far);
+            if !late {
+                s.replies(&asked, "it has a zebra", &[]);
+            }
+            let news = s.news(&asker);
+            assert!(!news.to_string().contains("zebra"), "{news}");
+            block_on(s.pool.call_off(asker.physical_session_id, &question.id)).ok();
+            far = s.lets(TalkBetween::Projects(s.a, c));
+        }
+        // Or is not one of those any more that the grant is for.
+        let (_, asked) = hears("moved");
+        s.replies(&asked, "it has a zebra", &[]);
+        let moved =
+            "UPDATE talk_grants SET projects_json=json_array('other',projects_json->>1) WHERE id=?";
+        force(&s, moved, &far.id);
+        let news = s.news(&asker);
+        assert!(!news.to_string().contains("zebra"), "{news}");
         let left =
             "SELECT count(*) FROM talk_messages WHERE parent IS NULL AND answer LIKE '%zebra%'";
         let left: i64 = s.db().query_row(left, [], |r| r.get(0)).unwrap();
@@ -17587,12 +17644,27 @@ mod talk {
         assert_eq!(passed, 0);
         s.replies(&due[0], "the zebra still does", &[]);
         assert_eq!(s.state(&last), "open");
-        force(
-            &s,
-            "UPDATE talk_messages SET again_at=NULL WHERE id=?",
-            &last.id,
-        );
-        assert_eq!(before(&s.to_answer()), 0);
+        let again = "UPDATE talk_messages SET again_at=NULL WHERE id=?";
+        force(&s, again, &last.id);
+        due = s.to_answer();
+        assert_eq!(before(&due), 0);
+
+        // It counts what it was shown, also when it does not say that it used it.
+        let shown = results(&due[0]);
+        assert_eq!(shown.len(), 1);
+        let best = |title: &str, of: &str| NewFinding {
+            replaces: Some(of.to_owned()),
+            ..noted(title)
+        };
+        let next = s.finds(&two, &best("best", shown[0])).unwrap().result;
+        s.replies(&due[0], "a lion", &[]);
+        assert_eq!(s.state(&last), "open");
+        force(&s, again, &last.id);
+        s.replies(&s.to_answer()[0], "a lion", &[]);
+        assert_eq!(s.state(&last), "answered");
+        s.finds(&two, &best("last", &next)).unwrap();
+        let news = s.news(&three);
+        assert!(news["answers"][0]["newer"].is_array(), "{news}");
 
         // The second repeats the first. Whoever erases what that was an answer to erases both.
         let target = PurgeTarget::Session {
@@ -17658,7 +17730,7 @@ mod talk {
         passes(&s.to_answer()[0], three, "once more?");
         s.takes_back(&grant);
         let on: Vec<_> = s.to_answer().iter().map(|one| one.to).collect();
-        assert_eq!(on, [three], "the second may still ask the third by itself");
+        assert_eq!(on, [two], "what it asked for the first is over");
     }
 
     #[test]

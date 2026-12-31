@@ -97,7 +97,7 @@ async fn asked(shared: &Arc<Shared>, look: &Beside) -> Result<Vec<String>, SeiEr
         work.push_str(&checks::closed(one));
         work.push('\n');
     }
-    let talk = aside::record(&shared.store, look.lead, TALK, &look.within).await?;
+    let talk = aside::record(&shared.store, look.lead, TALK, &look.within, None).await?;
     let prompt = format!(
         "<waiting>\n{lines}</waiting>\n\n<board>\n{work}</board>\n\n<talk>\n{}\n</talk>",
         checks::closed(&json!(talk))

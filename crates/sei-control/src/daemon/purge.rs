@@ -151,6 +151,7 @@ async fn run(
         PurgeTarget::Session { session, .. } => telemetry::forget(shared, session),
         _ => Ok(()),
     };
+    let quiet = shared.telemetry.purging();
     untold()?;
     let done = shared.store.purge(caller, &request).await;
     drop(held);
@@ -161,6 +162,7 @@ async fn run(
     let cleared = finish_purges(&shared.path, &shared.store).await;
     // Again, for what was counted until it was purged.
     untold()?;
+    drop(quiet);
     let indexed = shared.derived.catch_up().await;
     let finished = indexed && matches!(cleared, Ok(true));
     let workers = match request.vendor_copies {

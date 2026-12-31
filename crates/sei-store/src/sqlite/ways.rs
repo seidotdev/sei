@@ -285,12 +285,12 @@ pub(super) fn hidden(db: &Connection, of: &str) -> Result<BTreeSet<String>> {
     let mut query = db.prepare_cached(&format!(
         "SELECT o.id FROM work_items o WHERE o.apart IS NOT NULL AND o.id<>?1 AND (
            o.apart=(SELECT v.apart FROM work_items v WHERE v.id=?1 AND {})
-           OR EXISTS(SELECT 1 FROM work_items m WHERE m.apart=o.apart AND m.id<>o.id AND {} AND m.plan_status<>'rejected'))
+           OR EXISTS(SELECT 1 FROM work_items m WHERE m.apart=o.apart AND {} AND m.plan_status<>'rejected'))
          -- The same for the candidates of a race, who do not know of each other until one is picked.
          UNION SELECT o.id FROM work_items o JOIN work_items p ON p.id=o.parent_id AND p.lifecycle='open'
            WHERE o.id<>?1 AND json_type(p.plan_artifact_json,'$.race') IS 'object' AND p.plan_artifact_json->>'$.race.picks[#-1].task' IS NULL
              AND (p.id=(SELECT v.parent_id FROM work_items v WHERE v.id=?1) OR EXISTS(SELECT 1 FROM work_items m WHERE m.parent_id=p.id
-               AND m.id<>o.id AND m.lifecycle='open' AND NOT EXISTS(SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id
+               AND m.lifecycle='open' AND NOT EXISTS(SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id
                  WHERE r.task_id=m.id AND r.outcome IS NOT NULL AND s.result_json->>'$.outcome'='succeeded')))",
         going("v"),
         going("m"),

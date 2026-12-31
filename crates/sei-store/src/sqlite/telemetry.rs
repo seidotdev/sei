@@ -270,7 +270,7 @@ impl Telemetry {
         let tx = self.db.transaction()?;
         let state = read(&tx)?;
         // It was turned off since, and maybe on again. This is of before.
-        if !state.on || event.at_ms < state.since_ms {
+        if !state.on || event.at_ms <= state.since_ms {
             return Ok(false);
         }
         let new = tx.execute(
@@ -837,8 +837,8 @@ mod tests {
             file.keep(&n.to_string(), Happened { name, at_ms, props })
                 .unwrap()
         };
-        assert!(keeps(true, 100));
-        assert!(!keeps(true, 99), "it is of before");
+        assert!(keeps(true, 101));
+        assert!(!keeps(true, 100), "it is of before");
         assert!(!keeps(false, 200), "it is off");
     }
 
