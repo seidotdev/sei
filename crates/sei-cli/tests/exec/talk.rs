@@ -176,7 +176,7 @@ fn two_halves_that_each_pass_are_not_the_whole_until_something_tried_them_togeth
         ]);
         fs::read_to_string(&diary).unwrap()
     };
-    let finds = |by: &[&str], missing: &[&str]| {
+    let checked = |by: &[&str], missing: &[&str]| {
         let board = says("sei_board", json!({ "task": goal }));
         let board: Value = serde_json::from_str(board.lines().last().unwrap()).unwrap();
         let board = board["contentItems"][0]["text"].as_str().unwrap();
@@ -187,11 +187,11 @@ fn two_halves_that_each_pass_are_not_the_whole_until_something_tried_them_togeth
         let what = json!({ "work": goal, "version": version, "done": missing.is_empty(), "shown_by": by,
             "missing": missing });
         let said = says("sei_check_whole", what);
-        let last = said.lines().last().unwrap().to_owned();
-        assert!(
-            last.contains("Only the user completes a Goal"),
-            "{board} {said}"
-        );
+        said.lines().last().unwrap().to_owned()
+    };
+    let finds = |by: &[&str], missing: &[&str]| {
+        let last = checked(by, missing);
+        assert!(last.contains("Only the user completes a Goal"), "{last}");
     };
 
     for id in [&of_old, &of_new] {
@@ -215,6 +215,13 @@ fn two_halves_that_each_pass_are_not_the_whole_until_something_tried_them_togeth
     assert_eq!(run(home, &together, &[]).0, 0);
     let (code, why) = complete();
     assert!(code != 0 && why.contains("did not say yet"), "{why}");
+    finds(&[&together], &[]);
+    // What it only sees handed in for the Goal shows it too. All else gets the same answer.
+    let aside = create(home, &new, &["Something else"]);
+    good(&["bot", "set", "porter", "--unbind", &new, "--reads", &new]);
+    let no = checked(&["art_nothing@1"], &[]);
+    assert!(no.contains("name in `shown_by` only"), "{no}");
+    assert_eq!(checked(&[&aside], &[]), no);
     finds(&[&together], &[]);
     let (_, board, _) = tasks(home, &["board", "--json"]);
     let one = |id: &str| {

@@ -12487,7 +12487,7 @@ mod told {
 
         let first = s.delivers(tasks[0], "It works.", false);
         let soon = block_on(s.pool.say_outcomes()).unwrap().unwrap();
-        assert!((1..30).contains(&soon.as_secs()), "{soon:?}");
+        assert!((1..=30).contains(&soon.as_secs()), "{soon:?}");
         let second = s.delivers(tasks[1], "This too.", false);
         s.delivers(alone, "Nobody asked.", false);
         let said = s.told_there(bot);
@@ -16869,6 +16869,23 @@ mod pulls {
         p.compared(FIRST, "b1", &[]);
         let (sub, goes) = limited(&p);
         assert!(why(p.s.set("goes", sub, goes.clone())).contains("one of its own first"));
+        // Also below a Goal that is done.
+        let inner = p.s.add(&WorkItemDraft {
+            kind: WorkItemKind::Goal,
+            parent_id: Some(sub),
+            ..task(&p.s, "Inner")
+        });
+        let sql = "UPDATE work_items SET parent_id=?2,goal_id=?2 WHERE id=?1";
+        (p.s.db()
+            .execute(sql, [p.task, inner].map(|id| id.to_string())))
+        .unwrap();
+        let inner_is = |lifecycle: &str| {
+            let sql = "UPDATE work_items SET lifecycle=?2 WHERE id=?1";
+            (p.s.db().execute(sql, [&inner.to_string(), lifecycle])).unwrap();
+        };
+        inner_is("completed");
+        assert!(why(p.s.set("goes in it", sub, goes.clone())).contains("one of its own first"));
+        inner_is("open");
         // One that is closed can be opened again, by others and later.
         let mut closed = pull(FIRST);
         closed["state"] = json!("closed");

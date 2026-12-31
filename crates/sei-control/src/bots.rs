@@ -552,13 +552,14 @@ pub fn not_yours() -> SeiError {
 }
 
 /// What of a request can be the ID of something. The project is looked at where it is used, because
-/// it can also be named in other ways.
+/// it can also be named in other ways. So is what shows that work is done: a Bot can name what it may
+/// only see handed in, and all else gets one answer.
 fn ids(asked: &Value) -> Vec<String> {
     match asked {
         Value::String(text) if text.len() <= 200 => vec![text.trim().to_owned()],
         Value::Array(all) => all.iter().flat_map(ids).collect(),
         Value::Object(all) => (all.iter())
-            .filter(|(name, _)| *name != "project")
+            .filter(|(name, _)| !["project", "shown_by"].contains(&name.as_str()))
             .flat_map(|(_, one)| ids(one))
             .collect(),
         _ => Vec::new(),
