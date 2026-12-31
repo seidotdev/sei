@@ -16843,34 +16843,63 @@ mod pulls {
 
     #[test]
     fn what_is_done_and_can_still_start_for_a_pull_request_takes_a_limit_along() {
+        // The Task is done, in a Goal in one with a budget. Each can go to one that has none.
+        let limited = |p: &Pulls| {
+            let (top, to) = (p.s.goal("Top"), p.s.goal("To"));
+            let sub = p.s.add(&WorkItemDraft {
+                kind: WorkItemKind::Goal,
+                parent_id: Some(top),
+                ..task(&p.s, "Sub")
+            });
+            let goes = |goal| graph::update(vec![], Some(goal), None);
+            p.s.set("in", p.task, goes(sub)).unwrap();
+            p.s.set("done", p.task, WorkItemChange::Complete).unwrap();
+            let few = sei_types::policy::Budget {
+                max_tokens_per_task: Some(1000),
+                ..Default::default()
+            };
+            p.s.set("few", top, graph::update(vec![], None, Some(few)))
+                .unwrap();
+            (sub, goes(to))
+        };
+        let is = |p: &Pulls| view_of(&p.s, p.task).lifecycle;
         let p = Pulls::new();
         p.follow(true);
         p.is("opened", pull(FIRST));
         p.compared(FIRST, "b1", &[]);
-        let (top, to) = (p.s.goal("Top"), p.s.goal("To"));
-        let sub = p.s.add(&WorkItemDraft {
-            kind: WorkItemKind::Goal,
-            parent_id: Some(top),
-            ..task(&p.s, "Sub")
-        });
-        let goes = |goal| graph::update(vec![], Some(goal), None);
-        p.s.set("in", p.task, goes(sub)).unwrap();
-        p.s.set("done", p.task, WorkItemChange::Complete).unwrap();
-        let few = sei_types::policy::Budget {
-            max_tokens_per_task: Some(1000),
-            ..Default::default()
-        };
-        p.s.set("few", top, graph::update(vec![], None, Some(few)))
-            .unwrap();
-        assert!(why(p.s.set("goes", sub, goes(to))).contains("one of its own first"));
-        p.follow(false);
-        p.s.set("goes now", sub, goes(to)).unwrap();
-        // That is why: a check that fails opens it again.
+        let (sub, goes) = limited(&p);
+        assert!(why(p.s.set("goes", sub, goes.clone())).contains("one of its own first"));
+        // One that is closed can be opened again, by others and later.
+        let mut closed = pull(FIRST);
+        closed["state"] = json!("closed");
+        p.is("closed", closed.clone());
+        assert!(p.view().follows);
+        p.s.set("goes now", sub, goes).unwrap();
+        p.is("reopened", pull(FIRST));
+        p.check(FIRST, "failure");
+        assert!(!p.view().follows && p.due().is_empty());
+        // A person can say so again. That is why: a check that fails opens it again.
         p.follow(true);
         p.check(FIRST, "failure");
-        assert_eq!(view_of(&p.s, p.task).lifecycle, "completed");
+        assert_eq!(is(&p), "completed");
         p.goes_on().unwrap();
-        assert_eq!(view_of(&p.s, p.task).lifecycle, "open");
+        assert_eq!(is(&p), "open");
+        // Nor does it go on if a person ended it while that was closed.
+        p.is("closed", closed);
+        p.follow(false);
+        p.is("reopened", pull(FIRST));
+        assert!(!p.view().follows);
+
+        // Of this one nobody knew yet.
+        let p = Pulls::new();
+        p.follow(true);
+        let (sub, goes) = limited(&p);
+        p.s.set("goes", sub, goes).unwrap();
+        p.is("opened", pull(FIRST));
+        p.compared(FIRST, "b1", &[]);
+        p.check(FIRST, "failure");
+        assert!(!p.view().follows && p.due().is_empty());
+        assert_eq!(is(&p), "completed");
     }
 
     #[test]
@@ -19466,7 +19495,32 @@ mod graph {
         let seen = s.plans(g, a, &[]).unwrap().seen;
         s.takes(g, a, &[], &seen).unwrap();
         assert!(asks(a).iter().all(|said| said.contains("SECRET LOSS")));
+        // What it names to show that all is done is looked at with the same rights.
+        let all = of(a).into_iter().flat_map(|part| part.results);
+        let result = all.map(|one| one.result).next().unwrap();
+        let shows = |result: &str| {
+            let turn = s.turn(a, &ulid::Ulid::generate().to_string(), true);
+            let id = turn.physical_session_id;
+            let version = block_on(s.pool.ask_review(id, g)).unwrap().version;
+            let found = sei_types::store::Whole {
+                version: version.unwrap(),
+                done: true,
+                shown_by: vec![result.to_owned()],
+                missing: vec![],
+                by: String::new(),
+                turn: String::new(),
+                duties: vec![],
+                at: String::new(),
+            };
+            let noted = block_on(s.pool.check_whole(id, g, &found)).map(|_| ());
+            s.end(&turn, Outcome::Succeeded);
+            noted
+        };
+        shows(&result).unwrap();
         its(vec![], vec![s.b]);
+        let no = why(shows(&result));
+        assert!(no.contains("name in `shown_by` only"), "{no}");
+        assert_eq!(no, why(shows("art_nothing@1")));
         for said in asks(a) {
             assert!(!said.contains("SECRET"), "{said}");
         }

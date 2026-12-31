@@ -167,13 +167,15 @@ fn whole(db: &Connection, id: &str) -> Result<Option<Whole>> {
         Err(StoreError::CannotRun(_)) => false,
         Err(e) => return Err(e),
     };
-    let still = same && lead(db, id)?.as_ref() == Some(&whole.by) && show(db, id, &whole.shown_by)?;
+    let still =
+        same && lead(db, id)?.as_ref() == Some(&whole.by) && show(db, id, &whole.shown_by, None)?;
     Ok(still.then_some(whole))
 }
 
 /// Whether each of these is a part of `id` that is done and passed its own check, or the newest
-/// version of a result of one that nothing speaks against.
-fn show(db: &Connection, id: &str, named: &[String]) -> Result<bool> {
+/// version of a result of one that nothing speaks against. `by`: only of those that this Bot gets
+/// anything of in such a context now, so that it learns nothing of the others.
+fn show(db: &Connection, id: &str, named: &[String], by: Option<(&str, &Within)>) -> Result<bool> {
     if named.is_empty() {
         return Ok(true);
     }
@@ -187,6 +189,11 @@ fn show(db: &Connection, id: &str, named: &[String]) -> Result<bool> {
         .collect::<rusqlite::Result<_>>()?;
     let mut left: Vec<&String> = named.iter().collect();
     for task in done {
+        if let Some((bot, within)) = by
+            && !scope::sees_work(db, bot, within, &task)?
+        {
+            continue;
+        }
         let its = results::sound(db, &task)?;
         let passed = left.contains(&&task)
             && evidence::of(db, &task)?.is_some_and(|shown| shown.check == evidence::Check::Passed);
@@ -229,7 +236,7 @@ fn check_whole(tx: &Transaction<'_>, turn: &str, id: &str, found: Whole) -> Resu
         }
         _ => {}
     }
-    if !show(tx, id, &found.shown_by)? {
+    if !show(tx, id, &found.shown_by, Some((&by, &within)))? {
         return Err(StoreError::CannotRun(
             "name in `shown_by` only the newest versions of results that nobody doubts, and the IDs of Tasks whose own check \
              passed, all from parts of this that are done",

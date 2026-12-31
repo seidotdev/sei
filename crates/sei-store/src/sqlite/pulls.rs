@@ -756,7 +756,7 @@ fn follow(tx: &Transaction<'_>, task: WorkItemId, on: bool) -> Result<()> {
     }
     for mut link in links(
         tx,
-        "l.meta_json->>'$.task'=? AND l.state IN ('open','draft')",
+        "l.meta_json->>'$.task'=? AND l.state IS NOT 'merged'",
         &[&task],
     )? {
         link.follows = on;
@@ -767,6 +767,23 @@ fn follow(tx: &Transaction<'_>, task: WorkItemId, on: bool) -> Result<()> {
         (link.kept.rounds, link.kept.stuck) = (0, None);
         link.kept.compare |= link.kept.clash.take().is_some();
         keep(tx, &link)?;
+    }
+    Ok(())
+}
+
+/// `root` leaves a budget. What is done there and has none of its own starts for no pull request any more,
+/// also not for one that is opened again or that nobody knows of yet, until a person says so again.
+pub(super) fn rest(tx: &Transaction<'_>, root: &str) -> Result<()> {
+    let done: Vec<String> = tx
+        .prepare_cached(
+            "WITH RECURSIVE tree(id) AS (SELECT id FROM work_items WHERE id=? AND budget_json IS NULL UNION
+               SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id WHERE c.budget_json IS NULL)
+             SELECT w.id FROM tree JOIN work_items w ON w.id=tree.id WHERE w.lifecycle='completed' AND w.execution_mode<>'wake_bot'",
+        )?
+        .query_map([root], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for task in done {
+        follow(tx, task.parse().map_err(|_| StoreError::Reconcile)?, false)?;
     }
     Ok(())
 }

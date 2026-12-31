@@ -645,6 +645,9 @@ pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()>
             ),
         ],
     )?)?;
+    if against(tx, root, &[(&left("p.budget_json IS NOT NULL"), "")])?.is_some() {
+        super::pulls::rest(tx, root)?;
+    }
     let closed = left("p.visibility<>'project_shared'");
     if against(tx, root, &[(&closed, "")])?.is_some() {
         results::set_open(tx, root, false)?;
