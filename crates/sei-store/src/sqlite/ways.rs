@@ -363,6 +363,13 @@ pub(super) fn needs(db: &Connection, task: &str) -> Result<Vec<Need>> {
 pub(super) fn handed(db: &Connection, task: &str, project: &str) -> Result<Value> {
     let mut all = Vec::new();
     for need in needs(db, task)? {
+        // Of another project it hears no more than that there is something.
+        if need.project_id.as_deref().is_some_and(|of| of != project) {
+            all.push(
+                json!({ "task": need.work_item_id, "needed": need.needed, "state": "elsewhere" }),
+            );
+            continue;
+        }
         let mut one = json!({ "task": need.work_item_id, "needed": need.needed, "state": need.state,
             "title": need.title });
         if need.state == "done" {
@@ -388,8 +395,13 @@ pub(super) fn handed(db: &Connection, task: &str, project: &str) -> Result<Value
 /// What an agent is told of these.
 pub(super) fn tell(db: &Connection, project: &str, handed: &Value) -> Result<Option<String>> {
     let (mut here, mut missing) = (String::new(), String::new());
+    let mut elsewhere = false;
     for one in handed.as_array().into_iter().flatten() {
         let text = |name: &str| one[name].as_str().unwrap_or_default();
+        if one["state"] == "elsewhere" {
+            elsewhere = true;
+            continue;
+        }
         if let Some(result) = one["result"].as_str() {
             let (title, summary) = results::said(db, project, result, text("digest"))?
                 .ok_or(StoreError::CannotRun(inputs::FALLEN))?;
@@ -413,6 +425,9 @@ pub(super) fn tell(db: &Connection, project: &str, handed: &Value) -> Result<Opt
                 text("state").replace('_', " ")
             ));
         }
+    }
+    if elsewhere {
+        missing.push_str("\n- work in another project, which you cannot read");
     }
     let mut parts = Vec::new();
     if !here.is_empty() {

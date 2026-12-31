@@ -19,7 +19,7 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     store::{
         Beside, BesideEnd, DutyStore, DutyWait, DutyWake, GoOn, Heard, LookLater, Looking,
-        StoreCaller, StoreResult, WaitOrigin, Woken,
+        StoreCaller, StoreResult, WaitOrigin, Within, Woken,
     },
 };
 use serde_json::json;
@@ -409,15 +409,17 @@ fn beside(tx: &Transaction<'_>, busy: &[AgentId], accounts: &Accounts) -> Result
             "UPDATE coordination_duties SET read_at=? WHERE id IN (SELECT value FROM json_each(?))",
             (&at, &ids),
         )?;
+        let within = scope::read(within.as_deref())?;
         looks.push(Beside {
             duties: told_of(
                 tx,
                 "d.lead_agent_id=?1 AND d.id IN (SELECT value FROM json_each(?2))",
                 (&lead, &ids),
+                &within,
             )?,
             lead: lead.parse().map_err(|_| StoreError::Reconcile)?,
             at,
-            within: scope::read(within.as_deref())?,
+            within,
         });
     }
     Ok(looks)
@@ -776,7 +778,7 @@ fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
     let lead = bots::speaking(tx, turn)?;
     let within = scope::of_turn(tx, turn)?;
     let mut its = Vec::new();
-    for one in told_of(tx, OF_TURN, (&lead, turn))? {
+    for one in told_of(tx, OF_TURN, (&lead, turn), &scope::read(within.as_deref())?)? {
         // Its Goal can have got another project since. The Bot is woken for it again, with that.
         if scope::shows(tx, within.as_deref(), &one.work_item_id)? {
             its.push(one);
@@ -785,7 +787,13 @@ fn woken_for(tx: &Transaction<'_>, turn: &str) -> Result<Vec<Woken>> {
     Ok(its)
 }
 
-fn told_of(tx: &Transaction<'_>, which: &str, of: (&str, &str)) -> Result<Vec<Woken>> {
+/// A context of `within` gets no more of the parts than that holds.
+fn told_of(
+    tx: &Transaction<'_>,
+    which: &str,
+    of: (&str, &str),
+    within: &Within,
+) -> Result<Vec<Woken>> {
     let mut all: Vec<(Woken, Option<String>, Option<i64>)> = tx
         .prepare_cached(&format!(
             "SELECT w.id,{},CASE WHEN d.duty_kind='follow_up' THEN json_object('reason',d.wake_reason,'watch',json(d.watch_json),'matched_at',d.matched_at,
@@ -813,6 +821,13 @@ fn told_of(tx: &Transaction<'_>, which: &str, of: (&str, &str)) -> Result<Vec<Wo
         })?
         .collect::<rusqlite::Result<_>>()?;
     for (woken, session, since) in &mut all {
+        let mut parts = Vec::new();
+        for part in std::mem::take(&mut woken.parts) {
+            if scope::sees_work(tx, of.0, within, &part.to_string())? {
+                parts.push(part);
+            }
+        }
+        woken.parts = parts;
         if let (Some(session), Some(since)) = (session, since) {
             (woken.since, woken.more) = said_since(tx, session, *since)?;
         }

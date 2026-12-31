@@ -206,6 +206,19 @@ pub(super) fn sees(
     })
 }
 
+/// Whether the Bot gets anything of this work in a context of `within` now.
+pub(super) fn sees_work(db: &Connection, bot: &str, within: &Within, item: &str) -> Result<bool> {
+    let project: Option<String> = db
+        .prepare_cached("SELECT project_id FROM work_items WHERE id=?")?
+        .query_row([item], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(match project {
+        Some(project) => sees(db, bot, within, &project)?.is_some(),
+        None => true,
+    })
+}
+
 /// Each still as much as it was.
 fn bound(db: &Connection, bot: &str, all: &BTreeSet<Held>) -> Result<bool> {
     for held in all {

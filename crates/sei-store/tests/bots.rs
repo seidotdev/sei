@@ -19001,6 +19001,18 @@ mod graph {
         assert!(why(s.set("part", low, goes(from))).len() > 1);
         // `from` itself can go into the other one, but not into what is in it.
         s.hands(from, x);
+        // What it watches goes along, so that has to have a limit too.
+        let root = s.goal("Root");
+        s.hands(root, x);
+        s.set("root few", root, few(1000)).unwrap();
+        let sub = s.inner(root, "sub");
+        let leaf = s.piece(sub, "leaf");
+        s.set("leaf few", leaf, few(100)).unwrap();
+        let eye = s.check(sub, "Eye", &["svc:repo:/eye"]);
+        assert!(why(s.set("sub goes", sub, goes(to))).contains("one of its own first"));
+        s.set("eye few", eye, few(100)).unwrap();
+        s.set("sub goes too", sub, goes(to)).unwrap();
+        s.set("sub is over", leaf, WorkItemChange::Cancel).unwrap();
         s.set("nest", from, goes(to)).unwrap();
         assert!(why(s.set("round", to, goes(from))).contains("part of itself"));
         // Its Tasks have places there of their own, and what it waits for cannot be what it is in.
@@ -19362,6 +19374,35 @@ mod graph {
             said.contains("SECRET LOSS") && !said.contains("WORDS"),
             "{said}"
         );
+        // Nor does it get more by asking for a review or saying what is missing.
+        let asks = |bot: AgentId| {
+            let turn = match bot == x {
+                true => s.about(bot, "is it done?", &About::Goal(g)),
+                false => s.turn(bot, &ulid::Ulid::generate().to_string(), true),
+            };
+            let id = turn.physical_session_id;
+            let asked = block_on(s.pool.ask_review(id, g)).unwrap();
+            let found = sei_types::store::Whole {
+                version: asked.version.clone().unwrap(),
+                done: false,
+                shown_by: vec![],
+                missing: vec!["the last part".into()],
+                by: String::new(),
+                turn: String::new(),
+                duties: vec![],
+                at: String::new(),
+            };
+            let noted = block_on(s.pool.check_whole(id, g, &found)).unwrap();
+            s.end(&turn, Outcome::Succeeded);
+            assert_eq!(asked.current.as_ref().unwrap().verdict, Verdict::Continue);
+            [asked, noted].map(|view| serde_json::to_string(&view).unwrap())
+        };
+        for said in asks(x) {
+            assert!(
+                said.contains("SECRET LOSS") && !said.contains("WORDS"),
+                "{said}"
+            );
+        }
         assert!(!hears(Some(vec![a_all])).contains("SECRET"));
         works(vec![s.b], vec![]);
         assert!(hears(None).contains("WORDS"));
@@ -19371,6 +19412,82 @@ mod graph {
         assert!(!hears(None).contains("SECRET"));
         assert!(of(x).is_empty());
         assert!(mail(&About::Goal(g)).is_err());
+        // The coordinator of a project hears of all in it, and still nothing of the others.
+        let its = |add: Vec<ProjectId>, remove: Vec<ProjectId>| {
+            let key = ulid::Ulid::generate().to_string();
+            s.change(&key, a, BotChange::Evidence { add, remove })
+                .unwrap();
+        };
+        its(vec![s.b], vec![]);
+        let seen = s.plans(g, a, &[]).unwrap().seen;
+        s.takes(g, a, &[], &seen).unwrap();
+        assert!(asks(a).iter().all(|said| said.contains("SECRET LOSS")));
+        its(vec![], vec![s.b]);
+        for said in asks(a) {
+            assert!(!said.contains("SECRET"), "{said}");
+        }
+    }
+
+    #[test]
+    fn of_work_in_a_project_that_a_bot_does_not_read_it_hears_only_that_there_is_some() {
+        let s = space();
+        let a = s.coordinator();
+        let g = s.goal("G");
+        let (t, last) = (s.piece(g, "T"), s.piece(g, "last"));
+        let there = s.add(&WorkItemDraft {
+            project_id: s.b,
+            parent_id: Some(g),
+            no_review: true,
+            ..task(&s, "SECRET NAME")
+        });
+        s.needs("t", last, t).unwrap();
+        s.needs("there", last, there).unwrap();
+        let unseen = |bot: AgentId, within: Within| {
+            let mut all = block_on(s.pool.reports(bot, within)).unwrap();
+            all.remove(&last.to_string()).unwrap_or_default().unseen
+        };
+        assert_eq!(unseen(a, None), [there.to_string()]);
+        assert!(view_of(&s, last).held_back.is_some());
+        let its = |add: Vec<ProjectId>, remove: Vec<ProjectId>| {
+            let key = ulid::Ulid::generate().to_string();
+            s.change(&key, a, BotChange::Evidence { add, remove })
+                .unwrap();
+        };
+        its(vec![s.b], vec![]);
+        assert_eq!(unseen(a, None), [""; 0]);
+        assert_eq!(
+            unseen(a, Some(vec![Held::All(s.a)])),
+            [there.to_string()],
+            "a turn from before"
+        );
+        // It is woken for all of them together, and told of those that it reads.
+        block_on(s.pool.watch_batch("both", g, &[t, there])).unwrap();
+        s.runs(t, "t1", Outcome::Succeeded);
+        let run = s.run_in(there, "b1", s.sandbox_of(s.b)).unwrap();
+        s.ran(run, Outcome::Succeeded);
+        s.wakes().unwrap();
+        let waits = block_on(s.pool.queue(a)).unwrap();
+        let turn = block_on(s.pool.dispatch(waits[0].queue_item_id));
+        let turn = turn.unwrap().unwrap().0;
+        let parts = || {
+            let all = block_on(s.pool.woken_for(turn.physical_session_id)).unwrap();
+            let all = all.into_iter().find(|one| !one.parts.is_empty()).unwrap();
+            all.parts
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parts(), [t, there].map(|id| id.to_string()));
+        its(vec![], vec![s.b]);
+        assert_eq!(parts(), [t.to_string()]);
+        // The agent that does it knows that something is there which it does not have.
+        let run = s.run(last, "l1").unwrap();
+        assert!(
+            run.prompt.contains("work in another project"),
+            "{}",
+            run.prompt
+        );
+        assert!(!run.prompt.contains("SECRET") && !run.prompt.contains(&there.to_string()));
     }
 
     #[test]
@@ -19401,6 +19518,22 @@ mod graph {
         s.set("few", top, few(1000)).unwrap();
         assert!(why(out("limited")).contains("one of its own first"));
         s.set("own", endless, few(100)).unwrap();
+        // So can a Task that was split up be what limits it.
+        let task = s.add(&task(&s, "Task"));
+        s.set("a Task", task, few(1000)).unwrap();
+        let inner = s.piece(task, "inner");
+        s.set("a Goal", inner, WorkItemChange::Promote).unwrap();
+        let endless_too = Wording {
+            ongoing: Some(true),
+            ..Wording::default()
+        };
+        s.set("no end", inner, WorkItemChange::Edit(endless_too))
+            .unwrap();
+        let alone = |key: &str| s.set(key, inner, WorkItemChange::Alone);
+        let no = why(alone("inner stays"));
+        assert!(no.contains("one of its own first"), "{no}");
+        s.set("inner has", inner, few(100)).unwrap();
+        alone("inner goes").unwrap();
         let stop = StopScope::Goal { goal_id: top };
         block_on(s.pool.stop(&StoreCaller::Host, "stop", stop)).unwrap();
         assert!(why(out("stopped")).contains("stopped"));

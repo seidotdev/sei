@@ -599,14 +599,15 @@ mod tests {
         let why = install_schema(&mut db, 60).unwrap_err().to_string();
         assert!(why.contains("a Goal that somebody outside wrote"), "{why}");
         assert_eq!(all(&db, PARENTS), parents);
-        assert!(why.contains(": wrk_a, wrk_b. With"), "{why}");
+        assert!(why.contains(": wrk_a. With"), "{why}");
         // Done as it says, the upgrade goes through, and these stay where they were.
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("copy.db");
         db.execute("VACUUM INTO ?", [copy.to_str().unwrap()])
             .unwrap();
         let mut ended = Connection::open(&copy).unwrap();
-        let end = "UPDATE work_items SET lifecycle='archived' WHERE id IN ('wrk_a','wrk_b')";
+        // The other one was turned down, and nobody could cancel it any more.
+        let end = "UPDATE work_items SET lifecycle='archived' WHERE id='wrk_a'";
         ended.execute_batch(end).unwrap();
         install_schema(&mut ended, 60).unwrap();
         let theirs = "SELECT parent_id||' '||origin_role FROM work_items WHERE id='wrk_a'";
@@ -696,14 +697,25 @@ mod tests {
                 "INSERT INTO work_items(id,kind,origin_role,owner_agent_id,bound_agent_id,title,created_at,updated_at)
                    VALUES('wrk_{n}','task','owner','{two}','{0}','t','now','now');
                  INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,admitted_at)
-                   VALUES('{run}','wrk_{n}',1,'{{}}','k','{0}','owner','d','2026-01-01');",
+                   VALUES('{run}','wrk_{n}',1,'{{\"goal_id\":null}}','k','{0}','owner','d','2026-01-01');",
                 agt(n)
             ))
             .unwrap();
         }
         db.execute_batch(
-            "INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at) VALUES('wrk_5','task','owner','t','now','now');
-             UPDATE work_items SET parent_id='wrk_5' WHERE id='wrk_4';",
+            "INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at)
+               VALUES('wrk_whole','task','owner','t','now','now'),('wrk_goal','goal','owner','g','now','now');
+             UPDATE work_items SET parent_id='wrk_whole' WHERE id='wrk_4';
+             INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,admitted_at,outcome,ended_at)
+               SELECT 'run_6',task_id,1,'{\"goal_id\":\"wrk_was\"}','k2',agent_id,'owner','d','2026-01-02','completed','2026-01-02' FROM runs WHERE id='run_3'
+               UNION ALL SELECT 'run_5',task_id,1,'{\"purged\":true}','k3',agent_id,'owner','d','2026-01-02','completed','2026-01-02' FROM runs WHERE id='run_3';
+             -- These joined the Goal after they ran, with their Sessions.
+             BEGIN;
+             UPDATE work_items SET parent_id=NULL WHERE id='wrk_4';
+             UPDATE work_items SET goal_id='wrk_goal' WHERE id IN ('wrk_3','wrk_4','wrk_whole');
+             UPDATE work_items SET parent_id='wrk_whole' WHERE id='wrk_4';
+             UPDATE agents SET goal_id='wrk_goal' WHERE id IN (SELECT bound_agent_id FROM work_items WHERE goal_id='wrk_goal');
+             COMMIT;",
         )
         .unwrap();
         let receipt = serde_json::json!({ "run_id": "run_3",
@@ -767,7 +779,16 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(ran_for, [None, Some("a part of wrk_5".into())]);
+        let is = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            ran_for,
+            [
+                None,
+                is("a part of wrk_whole"),
+                is("unknown"),
+                is("wrk_was")
+            ]
+        );
         let waits: Vec<String> = db
             .prepare("SELECT status FROM agent_queue_items ORDER BY id")
             .unwrap()

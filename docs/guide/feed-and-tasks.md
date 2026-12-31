@@ -219,9 +219,9 @@ Sei checks the whole tree, including access, budget, available slots and Session
 
 - **The same Bot leads both,** or you named a Bot for what moves. Otherwise Sei asks you to [hand it over](./bots-and-sessions.md#hand-work-to-another-bot) first, which shows you all that goes along.
 - **Nothing above it is stopped or set aside,** because it would go on in the other Goal.
-- **If a Goal above it has a budget,** what moves has one of its own, or each of its parts has. You can set it in the same command; what counts is what it has after the move.
+- **If something above it has a budget,** what moves has one of its own, or each of its parts and checks has. You can set it in the same command; what counts is what it has after the move.
 
-In another Goal, or once you made a Goal of it, the next run gets a new Session, because the old one knows what is no matter of that Goal. A Task that stood alone keeps its Session when it joins its first Goal, and trying a failed run again always stays in the same one. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
+In another Goal, or once you made a Goal of it, the next run gets a new Session, because the old one knows what is no matter of that Goal. A Task that stood alone keeps its Session when it joins its first Goal, and trying a failed run again always stays in the same one. After an upgrade from a version that did not note the Goal of a run, a Task whose last run was erased gets a new Session too. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
 
 ### Goals in Goals
 
@@ -234,7 +234,7 @@ In another Goal, or once you made a Goal of it, the next run gets a new Session,
 
 > In the CLI, [`sei feed`](../cli/commands.md#what-waits-for-you) has one card for a draft that others wait for and says how many, and one for each result that you can accept. `sei tasks goals` shows Tasks that wait for each other.
 
-A task can wait for a draft in another Goal in the same Space. Each prerequisite needs a verified result. Linking tasks keeps their permissions, budgets and limits separate. Cancelling a task leaves the other Goal's work intact. If a prerequisite is cancelled or rejected without a usable result, review the blocked task and revise the plan.
+A task can wait for a draft in another Goal in the same Space. Each prerequisite needs a verified result. Linking tasks keeps their permissions, budgets and limits separate: if the other one is in another project, the agent is told only that there is such work, and the Bot too, unless it may read that project. Cancelling a task leaves the other Goal's work intact. If a prerequisite is cancelled or rejected without a usable result, review the blocked task and revise the plan.
 
 Suppose a release needs a security review. If approving the release would take the last slot the review needs and nothing else can finish, Sei keeps the release in draft and shows you the review first.
 

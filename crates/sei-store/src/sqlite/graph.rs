@@ -39,8 +39,12 @@ pub(super) fn groups() -> String {
 pub(super) const UP: &str = "WITH RECURSIVE up(id) AS (SELECT w.id UNION SELECT coalesce(x.parent_id,x.goal_id) FROM work_items x JOIN up ON x.id=up.id WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL)";
 /// A Goal above `w` takes nothing new, or is closed.
 pub(super) fn above_is(how: &str) -> String {
+    over_is(&format!("p.kind='goal' AND {how}"))
+}
+/// The same of all above it: a Task that was split up can hold for its parts too.
+pub(super) fn over_is(how: &str) -> String {
     format!(
-        "EXISTS({UP} SELECT 1 FROM up JOIN work_items p ON p.id=up.id WHERE p.id<>w.id AND p.kind='goal' AND {how})"
+        "EXISTS({UP} SELECT 1 FROM up JOIN work_items p ON p.id=up.id WHERE p.id<>w.id AND {how})"
     )
 }
 
@@ -609,15 +613,15 @@ pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
 pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
     // `goal` was read as an id.
     let left = |is: &str| {
-        above_is(&format!(
+        over_is(&format!(
             "{is} AND p.id NOT IN (WITH RECURSIVE over(id) AS (SELECT '{goal}' UNION SELECT x.parent_id FROM work_items x
                JOIN over ON x.id=over.id WHERE x.parent_id IS NOT NULL) SELECT id FROM over)"
         ))
     };
     let stopped = left("(p.estop_at IS NOT NULL OR p.lifecycle='parked')");
-    // What is split up has no budget itself, but each of its parts can.
+    // What is split up has no budget itself, but each of its parts can, and each check of a Goal.
     let limited = format!(
-        "{} AND EXISTS(WITH RECURSIVE tree(id) AS (SELECT w.id WHERE w.budget_json IS NULL UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id
+        "{} AND EXISTS(WITH RECURSIVE tree(id) AS (SELECT w.id WHERE w.budget_json IS NULL UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id OR (c.goal_id=tree.id AND c.execution_mode='wake_bot')
            WHERE c.budget_json IS NULL AND c.lifecycle IN ('open','completing','parked') AND c.plan_status<>'rejected')
            SELECT 1 FROM tree WHERE NOT {})",
         left("p.budget_json IS NOT NULL"),

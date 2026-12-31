@@ -194,10 +194,10 @@ pub(super) fn hand_over(
 /// now on, and stays the same work: its checks, what they saw last and what was turned down go on.
 pub(super) fn alone(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let ongoing = format!("NOT (w.kind='goal' AND {})", graph::ONGOING);
-    let stopped = graph::above_is("(p.estop_at IS NOT NULL OR p.lifecycle='parked')");
+    let stopped = graph::over_is("(p.estop_at IS NOT NULL OR p.lifecycle='parked')");
     let limited = format!(
         "w.budget_json IS NULL AND {}",
-        graph::above_is("p.budget_json IS NOT NULL")
+        graph::over_is("p.budget_json IS NOT NULL")
     );
     let reasons = [
         (

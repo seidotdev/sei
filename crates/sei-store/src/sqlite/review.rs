@@ -198,6 +198,7 @@ fn show(db: &Connection, id: &str, named: &[String]) -> Result<bool> {
 /// Keep what whoever leads it found about all of it together.
 fn check_whole(tx: &Transaction<'_>, turn: &str, id: &str, found: Whole) -> Result<ReviewView> {
     let by = leads(tx, turn, id)?;
+    let within = scope::read(scope::of_turn(tx, turn)?.as_deref())?;
     let of = of(tx, id)?;
     if !of.split {
         return Err(StoreError::CannotRun(
@@ -238,14 +239,14 @@ fn check_whole(tx: &Transaction<'_>, turn: &str, id: &str, found: Whole) -> Resu
     kept.whole = Some(Whole {
         version: now,
         duties: duties::read_about(tx, &by, turn, id)?,
-        by,
+        by: by.clone(),
         turn: turn.into(),
         at: tx.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?,
         ..found
     });
     race::store(tx, id, &kept)?;
     graph::settle(tx, id)?;
-    view(tx, id)
+    told(tx, &by, &within, id)
 }
 
 /// Whether its lead still has to say what all of it is together.
@@ -464,7 +465,8 @@ fn leads(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<String> {
 /// Whoever leads it wants somebody else to look at what there is now. Nobody looks twice at the same.
 fn ask(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<ReviewView> {
     estop::refuse_new(tx, None)?;
-    leads(tx, turn, id)?;
+    let bot = leads(tx, turn, id)?;
+    let within = scope::read(scope::of_turn(tx, turn)?.as_deref())?;
     let version = version(tx, id)?;
     if let Some(why) = budget::used_up(tx, id)? {
         return Err(StoreError::OverBudget(why));
@@ -474,7 +476,7 @@ fn ask(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<ReviewView> {
         kept.wanted = Some(version);
         race::store(tx, id, &kept)?;
     }
-    view(tx, id)
+    told(tx, &bot, &within, id)
 }
 
 /// What the last run of the Task said at its end, or its parts did.
@@ -672,19 +674,25 @@ pub(super) fn led(
         .collect::<rusqlite::Result<_>>()?;
     let mut led = Vec::new();
     for id in all {
-        let mut view = view(db, &id)?;
-        let mut all = true;
-        for project in scope::of_work(db, &id)? {
-            all &= scope::sees(db, bot, within, &project)? == Some(true);
-        }
-        if !all {
-            limit(db, bot, within, &mut view)?;
-        }
+        let view = told(db, bot, within, &id)?;
         if view.required || view.current.is_some() || view.over {
             led.push((id, view));
         }
     }
     Ok(led)
+}
+
+/// What the Bot that leads it is told, in a context of `within`. Only a person gets the whole [`view`].
+fn told(db: &Connection, bot: &str, within: &Within, id: &str) -> Result<ReviewView> {
+    let mut view = view(db, id)?;
+    let mut all = true;
+    for project in scope::of_work(db, id)? {
+        all &= scope::sees(db, bot, within, &project)? == Some(true);
+    }
+    if !all {
+        limit(db, bot, within, &mut view)?;
+    }
+    Ok(view)
 }
 
 /// Take out what is about a project that the Bot gets nothing of, and all words of somebody who saw every
@@ -693,12 +701,7 @@ fn limit(db: &Connection, bot: &str, within: &Within, view: &mut ReviewView) -> 
     let mut gaps = Vec::new();
     for mut gap in std::mem::take(&mut view.gaps) {
         if let Some(task) = &gap.task_id {
-            let project: Option<String> = db
-                .prepare_cached("SELECT project_id FROM work_items WHERE id=?")?
-                .query_row([task], |r| r.get(0))?;
-            if let Some(project) = project
-                && scope::sees(db, bot, within, &project)?.is_none()
-            {
+            if !scope::sees_work(db, bot, within, task)? {
                 continue;
             }
         } else if gap.why.starts_with(LEAD_FOUND) {
