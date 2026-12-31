@@ -37,7 +37,8 @@ pub use sei_client_core::rpc::PROTOCOL_VERSION;
 const POLL: Duration = Duration::from_millis(25);
 // Measured cold start: 31 ms median, 271 ms worst over 20 launches including first-time
 // migration. The bound leaves room for slow disks and large upgrades.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+// A busy Windows computer whose virus scanner sees the program for the first time takes more than ten.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a daemon may take to greet before it is asked over another connection. macOS can
 /// leave one open that nobody holds, when the daemon is killed as the client connects.
 const GREETING: Duration = Duration::from_secs(1);

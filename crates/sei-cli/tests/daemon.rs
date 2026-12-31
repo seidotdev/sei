@@ -26,6 +26,10 @@ fn sei(home: Option<&Path>, env_home: &Path, args: &[&str]) -> Output {
     command.args(args).output().unwrap()
 }
 
+fn good(out: &Output) {
+    assert!(out.status.success(), "{out:?}");
+}
+
 fn launch(home: &Path) -> Result<Child, LinkError> {
     let mut command = Command::new(SEI);
     command.arg("--home").arg(home).args(["daemon", "run"]);
@@ -101,7 +105,7 @@ fn cli_help_and_version_never_start_or_probe_daemon() {
     let listener = blocking::UnixListener::bind(space.join(uds::SOCKET)).unwrap();
     listener.set_nonblocking(true).unwrap();
     for args in [["-h"], ["--version"]] {
-        assert!(sei(None, &space, &args).status.success());
+        good(&sei(None, &space, &args));
     }
     assert!(listener.accept().is_err(), "no connection was made");
     // A version query mixed with a command is a usage error, not a silent success.
@@ -242,15 +246,15 @@ fn home_flag_wins_and_two_spaces_run_side_by_side() {
     let dir = tempfile::tempdir().unwrap();
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));
     // --home overrides SEI_HOME.
-    assert!(sei(Some(&one), &two, &["daemon", "start"]).status.success());
+    good(&sei(Some(&one), &two, &["daemon", "start"]));
     assert!(running(&one));
     assert!(!two.exists());
-    assert!(sei(None, &two, &["daemon", "start"]).status.success());
+    good(&sei(None, &two, &["daemon", "start"]));
     assert!(running(&two));
-    assert!(sei(Some(&one), &two, &["daemon", "stop"]).status.success());
+    good(&sei(Some(&one), &two, &["daemon", "stop"]));
     wait_exit(&one);
     assert!(running(&two), "stopping one Space leaves the other running");
-    assert!(sei(None, &two, &["daemon", "stop"]).status.success());
+    good(&sei(None, &two, &["daemon", "stop"]));
     wait_exit(&two);
 }
 
@@ -334,7 +338,7 @@ fn after_a_crash_or_an_upgrade_there_is_one_daemon_again() {
     last = now;
 
     let run = |args: &[&str]| sei(Some(&home), &home, args);
-    assert!(run(&["daemon", "start"]).status.success());
+    good(&run(&["daemon", "start"]));
     drop(clients);
     for _ in 0..3 {
         let out = run(&["daemon", "upgrade"]);
@@ -346,8 +350,8 @@ fn after_a_crash_or_an_upgrade_there_is_one_daemon_again() {
         last = now;
         assert!(!run(&["daemon", "run"]).status.success());
     }
-    assert!(run(&["daemon", "db", "verify"]).status.success());
-    assert!(run(&["daemon", "stop"]).status.success());
+    good(&run(&["daemon", "db", "verify"]));
+    good(&run(&["daemon", "stop"]));
     wait_exit(&home);
 }
 
@@ -399,7 +403,7 @@ fn whoever_holds_the_service_leaves_after_it_and_does_not_end_it() {
             .spawn()
             .unwrap()
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(40);
     while uds::is_dead(&home.join(uds::SOCKET)).unwrap_or(true) {
         assert!(Instant::now() < deadline, "no service");
         std::thread::sleep(Duration::from_millis(25));
@@ -429,7 +433,7 @@ fn whoever_holds_the_service_leaves_after_it_and_does_not_end_it() {
 fn a_socket_that_leads_to_another_space_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));
-    assert!(sei(Some(&one), &one, &["daemon", "start"]).status.success());
+    good(&sei(Some(&one), &one, &["daemon", "start"]));
     local::prepare_home(&two).unwrap();
     // Space two's endpoint name points at Space one's live socket.
     fs::hard_link(one.join(uds::SOCKET), two.join(uds::SOCKET)).unwrap();
@@ -437,7 +441,7 @@ fn a_socket_that_leads_to_another_space_is_refused() {
     assert!(matches!(result, Err(LinkError::WrongSpace)));
     let out = sei(Some(&two), &two, &["daemon", "status"]);
     assert_eq!(out.status.code(), Some(4));
-    assert!(sei(Some(&one), &one, &["daemon", "stop"]).status.success());
+    good(&sei(Some(&one), &one, &["daemon", "stop"]));
     wait_exit(&one);
 }
 
@@ -452,7 +456,7 @@ fn nothing_outside_of_a_space_is_removed_through_a_link_in_it() {
         );
         let start = || sei(Some(&home), dir.path(), &["daemon", "start"]);
         let stop = || sei(Some(&home), dir.path(), &["daemon", "stop"]);
-        assert!(start().status.success());
+        good(&start());
         assert!(stop().status.success());
         wait_exit(&home);
         for kept in ["old", "tmp/old", "w"] {
@@ -515,7 +519,7 @@ fn a_space_from_a_newer_version_is_refused_with_a_reason_and_left_alone() {
     let run = |args: &[&str]| sei(Some(&home), &home, args);
     let out = run(&["daemon", "upgrade"]);
     assert!(out.status.success(), "no daemon runs yet");
-    assert!(run(&["agents"]).status.success());
+    good(&run(&["agents"]));
     wait_exit(&home);
     let path = home.join("sei.db");
     // The newer version went without merging its log into the database.
@@ -556,8 +560,7 @@ fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
     let home = dir.path().join("space");
     let run = |args: &[&str]| sei(None, &home, args);
     let said = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
-    let started = run(&["daemon", "start"]);
-    assert!(started.status.success(), "{started:?}");
+    good(&run(&["daemon", "start"]));
     let copy = dir.path().join("copy.db");
     let backup = ["daemon", "db", "backup", copy.to_str().unwrap()];
     let made = run(&backup);
@@ -577,7 +580,7 @@ fn the_database_can_be_copied_and_checked_while_the_daemon_runs() {
     assert_eq!(broken.status.code(), Some(1), "{broken:?}");
     assert!(said(&broken).contains("backup: DAMAGED"), "{broken:?}");
     assert!(said(&run(&["daemon", "status"])).contains("\"storage\":[]"));
-    assert!(run(&["daemon", "stop"]).status.success());
+    good(&run(&["daemon", "stop"]));
     wait_exit(&home);
 }
 

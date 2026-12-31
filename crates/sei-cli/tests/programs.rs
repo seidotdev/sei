@@ -93,7 +93,12 @@ impl Here {
 const NAME: &str = if cfg!(windows) { "sei.exe" } else { "sei" };
 
 fn other(at: &Path) {
-    fs::copy(OWN, at).unwrap();
+    // Windows holds on to a program for a moment after it ran.
+    let until = Instant::now() + Duration::from_secs(10);
+    while let Err(e) = fs::copy(OWN, at) {
+        assert!(cfg!(windows) && Instant::now() < until, "{e}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let file = fs::OpenOptions::new().append(true).open(at).unwrap();
     std::io::Write::write_all(&mut &file, b"another build").unwrap();
 }
