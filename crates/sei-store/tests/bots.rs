@@ -11636,7 +11636,23 @@ fn an_answer_shows_once_the_others_answered_or_somebody_ended_them() {
     let found = s.finds(&first.session, &noted("a lock")).unwrap().result;
     s.ran(first, Outcome::Succeeded);
     s.open(&beside.session, &found).unwrap_err();
+    // What whoever leads them notes is told to all of the project.
+    let lead = s.coordinator();
+    let notes = |key: &str| {
+        let turn = s.turn(lead, key, true);
+        let wanted = Wanted {
+            text: format!("It is the lock ({key})."),
+            project: Some(s.a),
+            from: Some(found.clone()),
+            ..Wanted::default()
+        };
+        let noted = s.wants_noted(&turn, wanted);
+        s.end(&turn, Outcome::Succeeded);
+        noted
+    };
+    assert!(why(notes("early")).contains("find the same by themselves"));
     s.set("ends", two, WorkItemChange::Cancel).unwrap();
+    notes("later").unwrap();
     assert!(s.open(&beside.session, &found).is_ok());
 }
 
@@ -11678,7 +11694,31 @@ fn candidates_know_nothing_of_each_other_until_one_is_picked() {
     assert_eq!((may(b), may(c)), (grants[1..].to_vec(), grants.clone()));
 
     let found = s.finds(&first.session, &noted("a way")).unwrap().result;
+    s.says(&first.session, "I took a way");
+    // Nor through whoever leads them: what that one notes is told to all of the project.
+    let lead = s.coordinator();
+    assert_eq!(view_of(&s, one).bot_id, Some(lead));
+    let knows = || {
+        let all = block_on(s.pool.reports(lead)).unwrap();
+        let of = all.get(&one.to_string());
+        of.is_some_and(|of| of.said.is_some() || !of.found.is_empty())
+    };
+    let notes = |key: &str| {
+        let turn = s.turn(lead, key, true);
+        let wanted = Wanted {
+            text: format!("They take a way ({key})."),
+            project: Some(s.a),
+            from: Some(found.clone()),
+            ..Wanted::default()
+        };
+        let noted = s.wants_noted(&turn, wanted);
+        s.end(&turn, Outcome::Succeeded);
+        noted
+    };
+    assert!(!knows());
     s.ran(first, Outcome::Succeeded);
+    assert!(!knows());
+    assert!(why(notes("early")).contains("find the same by themselves"));
     for turn in [&second.session, &beside.session] {
         s.open(turn, &found).unwrap_err();
     }
@@ -11691,13 +11731,16 @@ fn candidates_know_nothing_of_each_other_until_one_is_picked() {
     let again = s.run_in(two, "r3", place("0123456789abcde1")).unwrap();
     s.ran(again, Outcome::Succeeded);
     s.open(&beside.session, &found).unwrap();
+    assert!(knows());
     let again = s.run_in(two, "r4", place("0123456789abcde1")).unwrap();
     s.open(&again.session, &found).unwrap_err();
+    assert!(notes("while one goes on").is_err());
     s.ran(again, Outcome::Succeeded);
     let pick = |seen: &str| block_on(s.pool.race_pick("host", "p", one, seen, false));
     pick(&seen).unwrap_err();
     let seen = block_on(s.pool.race(race)).unwrap().unwrap().version;
     pick(&seen).unwrap();
+    notes("picked").unwrap();
     assert!(!seat(two).alone);
     assert!(s.open(&beside.session, &found).is_ok());
 
@@ -13353,6 +13396,10 @@ mod handed {
         let limit = of.budget.unwrap().limit_microusd;
         assert_eq!(limit, Some(2_000_000));
 
+        // Given anew, it is no other place for another one.
+        s.lets_others(bot, 1, 3.0);
+        assert!(!s.asks_for(&run.session, "third").unwrap().approved);
+
         s.stops(&run.session, "a1", Outcome::Succeeded);
         let second = s.run_in(b, "b", s.sandbox()).unwrap();
         s.lets_others(bot, 9, 2.0);
@@ -13753,6 +13800,46 @@ mod routes {
         s.change("unbind", bot, gone).unwrap();
         assert!(s.view(bot).dispatch[0].revoked_reason.is_some());
         assert!(goes(&s, &two.session, &usual()).is_some());
+    }
+
+    #[test]
+    fn what_goes_on_by_itself_goes_by_what_its_lead_may_now() {
+        let s = space();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let heir = s.create(&draft("heir", &[s.a])).unwrap().id;
+        allows(&s, bot, "lets", &[]).unwrap();
+        let task = wants(&s, bot, "one", None).granted[0];
+        let run = begins(&s, task, "one", Some(codex()), true);
+        let may = || goes(&s, &run.session, &usual()).is_none();
+        assert!(may());
+        (s.db())
+            .execute_batch("DROP TRIGGER trg_standing_grants_row_immutable")
+            .unwrap();
+        for (stop, back) in [
+            (
+                "suspended_at='2026-01-01T00:00:00.000Z'",
+                "suspended_at=NULL",
+            ),
+            (
+                "expires_at='2026-01-01T00:00:00.000Z'",
+                "expires_at='2999-01-01T00:00:00.000Z'",
+            ),
+        ] {
+            for (set, is) in [(stop, false), (back, true)] {
+                let sql = format!(
+                    "UPDATE standing_grants SET {set} WHERE bot_id=? AND revoked_at IS NULL"
+                );
+                s.db().execute(&sql, [bot.to_string()]).unwrap();
+                assert_eq!(may(), is, "{set}");
+            }
+        }
+        // Whoever leads it now was not let do that, until that one is.
+        let seen = block_on(s.pool.led_by(task, heir)).unwrap().seen;
+        s.set("heir", task, WorkItemChange::Lead { to: heir, seen })
+            .unwrap();
+        assert!(!may());
+        allows(&s, heir, "lets the heir", &[]).unwrap();
+        assert!(may());
     }
 
     fn next(s: &Space, session: AgentId) -> SessionSummary {
@@ -15963,8 +16050,20 @@ mod pulls {
         }
 
         fn compared(&self, head: &str, base: &str, files: &[&str]) {
+            self.compared_at(self.moves(), head, base, files);
+        }
+
+        fn moves(&self) -> u32 {
+            let sql = "SELECT meta_json->>'$.moves' FROM external_links WHERE id=?";
+            (self.s.db())
+                .query_row(sql, [self.view().id], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn compared_at(&self, moves: u32, head: &str, base: &str, files: &[&str]) {
             let files = files.iter().map(|file| (*file).to_owned()).collect();
-            block_on((self.s.pool).pull_compared(&self.view().id, head, base, Ok(files))).unwrap();
+            let id = self.view().id;
+            block_on((self.s.pool).pull_compared(&id, head, moves, base, Ok(files))).unwrap();
         }
 
         /// Those that a Session is started for now, once it was quiet for long enough.
@@ -16154,11 +16253,42 @@ mod pulls {
         // What nobody could find out is said, and tried again with the next commit.
         p.tells("push", "bob", None, json!({ "ref": "refs/heads/main" }));
         let failed = Err("no network".to_owned());
-        block_on(p.s.pool.pull_compared(&p.view().id, "aaa2", "", failed)).unwrap();
+        let id = p.view().id;
+        block_on((p.s.pool).pull_compared(&id, "aaa2", p.moves(), "", failed)).unwrap();
         assert_eq!(p.view().not_compared.as_deref(), Some("no network"));
         assert!(!compares());
         p.is("synchronize", pull("aaa3"));
         assert!(compares());
+    }
+
+    #[test]
+    fn a_clash_that_is_gone_before_anybody_was_told_starts_nobody() {
+        let p = Pulls::new();
+        p.follow(true);
+        p.is("opened", pull(FIRST));
+        let push = |to: &str| {
+            let push = json!({ "ref": "refs/heads/main", "after": to });
+            p.tells("push", "bob", None, push);
+        };
+        push("b1");
+        p.compared(FIRST, "b1", &["src/a.rs"]);
+        // It was compared with what is not the newest any more.
+        let before = p.moves();
+        push("b2");
+        p.compared_at(before, FIRST, "b1", &["src/b.rs"]);
+        assert_eq!(p.view().clashes, ["src/a.rs"]);
+        let due = block_on(p.s.pool.pulls_due()).unwrap();
+        assert!(matches!(due[..], [PullDue::Compare { .. }]), "{due:?}");
+        p.compared(FIRST, "b2", &[]);
+        assert_eq!(p.due(), [] as [String; 0]);
+        // What else there is to do stays.
+        push("b3");
+        p.compared(FIRST, "b3", &["src/a.rs"]);
+        p.check(FIRST, "failure");
+        push("b4");
+        p.compared(FIRST, "b4", &[]);
+        let run = p.goes_on().unwrap();
+        assert!(!run.prompt.contains("src/a.rs"), "{}", run.prompt);
     }
 
     #[test]
@@ -16377,6 +16507,41 @@ mod totals {
 
         // Nothing happens on a day that nobody was here.
         assert_eq!(s.pool.telemetry_day(two, cut(), false).unwrap(), []);
+    }
+
+    #[test]
+    fn a_delivery_of_work_that_was_purged_is_not_told_any_more() {
+        let s = space();
+        let zero = cut();
+        let delivers = |title: &str| {
+            let work = s.add(&task(&s, title));
+            let run = s.run(work, title).unwrap();
+            let session = run.session.clone();
+            s.ran(run, Outcome::Succeeded);
+            s.db()
+                .execute(
+                    "INSERT INTO effect_receipts(id,operation_id,work_item_id,action,destination,request_sha256,payload_json,state,created_at,updated_at)
+                     VALUES('eff_'||?2,?2,?1,'line','main',?3,'{}','sent',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                    (work.to_string(), title, "0".repeat(64)),
+                )
+                .unwrap();
+            session
+        };
+        let gone = delivers("gone");
+        delivers("stays");
+        let told = || -> Vec<String> {
+            let all = s.pool.telemetry_since(zero).unwrap();
+            let keys = all.into_iter().map(|(key, _)| key);
+            keys.filter(|key| key.starts_with("delivery:")).collect()
+        };
+        assert_eq!(told().len(), 2);
+        let session = gone.session_id;
+        let target = PurgeTarget::Session {
+            session,
+            shared: false,
+        };
+        s.erases(session, target);
+        assert_eq!(told(), ["delivery:stays"]);
     }
 
     #[test]
@@ -17172,7 +17337,7 @@ mod talk {
     fn a_question_ends_in_one_way_and_only_whoever_waits_goes_on() {
         let s = space();
         let goal = s.goal("goal");
-        let (_, one) = s.helps(goal, "a");
+        let (a, one) = s.helps(goal, "a");
         let (b, _two) = s.helps(goal, "b");
         s.lets(TalkBetween::Goal(goal));
         let first = s.utters(&one, &waits(b, "how long?")).unwrap();
@@ -17180,7 +17345,8 @@ mod talk {
         assert_eq!(state.outcome, None);
         assert_eq!(s.due(), 0, "it waits");
         let asked = s.to_answer().remove(0);
-        assert_eq!((asked.for_work, asked.record), (Some(goal), Some(asked.to)));
+        assert_eq!(asked.for_work, Some(a), "its own Task pays");
+        assert_eq!(asked.record, Some(asked.to));
         // Whoever answers already is not asked twice.
         assert_eq!(block_on(s.pool.to_answer(vec![asked.to])).unwrap(), []);
         // It is tried again after a usage limit, and three times when it fails.
@@ -17208,6 +17374,14 @@ mod talk {
         let (turn, told) = s.goes_on(one.session_id);
         assert!(told.contains("what you waited for"), "{told}");
         assert_eq!(s.news(&turn)["answers"][0]["answer"], "two hours");
+        // It is over, so it cannot be called off.
+        let off = |one: &Uttered| block_on(s.pool.call_off(turn.physical_session_id, &one.id));
+        assert_eq!(off(&first).unwrap(), "answered");
+        let wanted = |one: &Uttered| block_on(s.pool.still_asked(&one.id)).unwrap();
+        let other = s.utters(&turn, &asks(b, "which one?")).unwrap();
+        assert!(wanted(&other));
+        assert_eq!(off(&other).unwrap(), "cancelled");
+        assert!(!wanted(&other));
 
         // The time is up. What comes later is told, and wakes nobody.
         let second = s.utters(&turn, &waits(b, "how much?")).unwrap();
@@ -17227,6 +17401,143 @@ mod talk {
         let (_, all) = block_on(s.pool.talks(None)).unwrap();
         let late = all.iter().find(|one| one["id"] == second.id).unwrap();
         assert_eq!(late["answer"], "ten");
+
+        // The same if nobody saw yet that the time was up.
+        let (_, four) = s.helps(goal, "d");
+        let third = s.utters(&four, &asks(b, "how far?")).unwrap();
+        let asked = s.to_answer().remove(0);
+        force(
+            &s,
+            "UPDATE talk_messages SET deadline_at='2026-01-01T00:00:00.000Z' WHERE id=?",
+            &third.id,
+        );
+        s.replies(&asked, "a mile", &[]);
+        assert_eq!(s.state(&third), "expired");
+        let news = s.news(&four);
+        assert_eq!(news["answers"][0]["answer"], "a mile");
+        assert!(news["answers"][0]["late"].is_string());
+    }
+
+    #[test]
+    fn what_a_session_was_told_or_looked_up_besides_is_not_what_others_are_answered_from() {
+        let s = space();
+        let goal = s.goal("goal");
+        let (_, one) = s.helps(goal, "asks");
+        s.lets(TalkBetween::Goal(goal));
+        let reads = |to: WorkItemId, key: &str| {
+            let question = s.utters(&one, &asks(to, key)).unwrap();
+            let asked = s.to_answer().remove(0);
+            let off = s.pool.call_off(one.physical_session_id, &question.id);
+            block_on(off).unwrap();
+            asked.record.is_some()
+        };
+        let calls = |turn: &DelegatedSession, tool: &str| {
+            let call = json!({ "kind": "tool.call", "payload_json": {
+                "tool_call_id": format!("c {tool}"), "tool_name": tool, "input_is_raw_string": false, "input": {},
+                "producer": { "provider": null, "api": null, "model": null } } });
+            s.adds(turn, call);
+        };
+        let (plain, turn) = s.helps(goal, "plain");
+        calls(&turn, "shell");
+        calls(&turn, "mcp__sei__sei_team");
+        assert!(reads(plain, "plain"));
+        calls(&turn, "mcp__sei__sei_library");
+        assert!(!reads(plain, "looked up"));
+        let (told, turn) = s.helps(goal, "told");
+        assert!(reads(told, "before"));
+        s.stops(&turn, "t1", Outcome::Succeeded);
+        s.say(turn.session_id, "between us", true).unwrap();
+        assert!(!reads(told, "after"));
+    }
+
+    #[test]
+    fn a_goal_lets_only_those_of_the_projects_that_the_user_saw() {
+        let s = space();
+        let [one, two] = [s.a, s.b].map(|of| s.coordinates(of));
+        let goal = s.goal("goal");
+        let (_, asker) = s.helps(goal, "a");
+        s.lets(TalkBetween::Goal(goal));
+        let joins = s.add(&WorkItemDraft {
+            project_id: s.b,
+            goal_id: Some(goal),
+            ..task(&s, "joins")
+        });
+        assert_eq!(view_of(&s, joins).bot_id, Some(two));
+        s.utters(&asker, &tells(one, "hello")).unwrap();
+        assert!(s.utters(&asker, &tells(two, "hello")).is_err());
+    }
+
+    #[test]
+    fn an_answer_goes_with_the_right_that_it_was_made_by() {
+        let s = space();
+        let [one, two] = [s.a, s.b].map(|of| s.coordinates(of));
+        let goal = s.goal("both");
+        for (key, project) in [("in a", s.a), ("in b", s.b)] {
+            s.add(&WorkItemDraft {
+                project_id: project,
+                goal_id: Some(goal),
+                ..task(&s, key)
+            });
+        }
+        let both = s.lets(TalkBetween::Goal(goal));
+        let asker = s.turn(two, "two", true);
+        let question = s.utters(&asker, &asks(one, "ready?")).unwrap();
+        let word = s.utters(&asker, &tells(one, "nearly")).unwrap();
+        let asked = s.to_answer().remove(0);
+        assert_eq!(asked.grant, both.id);
+        s.replies(&asked, "the zebra is", &[]);
+        s.lets(TalkBetween::Projects(s.a, s.b));
+        s.takes_back(&both);
+        assert_eq!([s.state(&question), s.state(&word)], ["revoked", "sent"]);
+        assert!(!s.news(&asker).to_string().contains("zebra"));
+    }
+
+    #[test]
+    fn an_answer_falls_with_whatever_it_was_passed_on_from() {
+        let s = space();
+        let c = project(&s.pool, "gamma");
+        let [one, two, three] = [s.a, s.b, c].map(|of| s.coordinates(of));
+        for (a, b) in [(s.a, s.b), (s.a, c)] {
+            s.lets(TalkBetween::Projects(a, b));
+        }
+        let asker = s.turn(one, "one", true);
+        let hears = |key: &str| {
+            let question = s.utters(&asker, &asks(two, key)).unwrap();
+            let said = Answered {
+                pass_on: Some((three.to_string(), key.into())),
+                ..Answered::default()
+            };
+            let asked = s.to_answer().remove(0);
+            block_on(s.pool.answered(&asked, AnswerEnd::Said(said))).unwrap();
+            s.replies(&s.to_answer()[0], "a zebra", &[]);
+            (question, s.to_answer().remove(0))
+        };
+        let link = s.lets(TalkBetween::Projects(s.b, c));
+        let (first, asked) = hears("first");
+        // Erased while somebody thought about it.
+        let erase = "UPDATE talk_messages SET answer=NULL WHERE parent=?";
+        force(&s, erase, &first.id);
+        s.replies(&asked, "it has a zebra", &[]);
+        assert_eq!(s.state(&first), "open");
+        block_on(s.pool.call_off(asker.physical_session_id, &first.id)).unwrap();
+        // Erased, or taken back, before it was told.
+        let (second, asked) = hears("second");
+        s.replies(&asked, "it has a zebra", &[]);
+        assert_eq!(s.state(&second), "answered");
+        force(&s, erase, &second.id);
+        let news = s.news(&asker);
+        assert!(!news.to_string().contains("zebra"), "{news}");
+        assert!(news["answers"][0]["gone"].is_string());
+        let (_, asked) = hears("third");
+        s.replies(&asked, "it has a zebra", &[]);
+        s.takes_back(&link);
+        let news = s.news(&asker);
+        assert!(!news.to_string().contains("zebra"), "{news}");
+        assert!(news["answers"][0]["gone"].is_string());
+        let left =
+            "SELECT count(*) FROM talk_messages WHERE parent IS NULL AND answer LIKE '%zebra%'";
+        let left: i64 = s.db().query_row(left, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     fn force(s: &Space, sql: &str, id: &str) {
@@ -17252,19 +17563,38 @@ mod talk {
             |due: &[ToAnswer]| due[0].material["answered_before"].as_array().unwrap().len();
         assert_eq!(due[0].question.text, "how much time?");
         assert_eq!(before(&due), 1);
-        // What it was from is not the newest any more, so it is no answer to anybody else.
+        s.replies(&due[0], "the zebra needs two hours too", &[]);
+        assert_eq!(s.state(&same), "answered");
+        s.news(&one);
+        s.news(&three);
+        // What both were from is not the newest any more, so neither is an answer to anybody else, nor
+        // is what somebody makes of them now.
+        let last = s.utters(&three, &asks(b, "still?")).unwrap();
+        due = s.to_answer();
+        assert_eq!(before(&due), 2);
         let better = NewFinding {
             replaces: Some(base),
             ..noted("better")
         };
         s.finds(&two, &better).unwrap();
+        let passes = Answered {
+            pass_on: Some((one.session_id.to_string(), "does the zebra?".into())),
+            ..Answered::default()
+        };
+        block_on(s.pool.answered(&due[0], AnswerEnd::Said(passes))).unwrap();
+        let passed = "SELECT count(*) FROM talk_messages WHERE text LIKE '%zebra%'";
+        let passed: i64 = s.db().query_row(passed, [], |r| r.get(0)).unwrap();
+        assert_eq!(passed, 0);
+        s.replies(&due[0], "the zebra still does", &[]);
+        assert_eq!(s.state(&last), "open");
+        force(
+            &s,
+            "UPDATE talk_messages SET again_at=NULL WHERE id=?",
+            &last.id,
+        );
         assert_eq!(before(&s.to_answer()), 0);
 
-        // It repeats the first answer. Whoever erases what that was an answer to erases both.
-        s.replies(&due[0], "the zebra needs two hours too", &[]);
-        assert_eq!(s.state(&same), "answered");
-        s.news(&one);
-        s.news(&three);
+        // The second repeats the first. Whoever erases what that was an answer to erases both.
         let target = PurgeTarget::Session {
             session: one.session_id,
             shared: false,

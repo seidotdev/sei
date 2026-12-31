@@ -268,12 +268,17 @@ impl Telemetry {
     /// already. One that has more in it than the contract allows is not kept, and `false` is said of both.
     pub fn keep(&mut self, key: &str, event: Happened) -> Result<bool> {
         let tx = self.db.transaction()?;
+        let state = read(&tx)?;
+        // It was turned off since, and maybe on again. This is of before.
+        if !state.on || event.at_ms < state.since_ms {
+            return Ok(false);
+        }
         let new = tx.execute(
             "INSERT OR IGNORE INTO done(key,at_ms) VALUES(?,?)",
             (key, event.at_ms),
         )?;
         let version = env!("CARGO_PKG_VERSION");
-        let kept = new == 1 && put(&tx, &read(&tx)?, event, version)?;
+        let kept = new == 1 && put(&tx, &state, event, version)?;
         tx.commit()?;
         Ok(kept)
     }
@@ -557,7 +562,9 @@ impl StorePool {
                  UNION ALL SELECT 'worker:'||id,'worker_connected',{},json_object('os',platform_json->>'$.os') FROM hosts
                   WHERE kind<>'local' AND last_seen_at IS NOT NULL
                  UNION ALL SELECT 'delivery:'||e.operation_id,'delivery_completed',{},json_object('task',w.id,'goal',w.goal_id)
-                  FROM effect_receipts e JOIN work_items w ON w.id=e.work_item_id WHERE e.action='{}' AND e.state='sent')
+                  FROM effect_receipts e JOIN work_items w ON w.id=e.work_item_id WHERE e.action='{}' AND e.state='sent'
+                    -- One that was purged since is not told of any more.
+                    AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.definition_snapshot_json->>'$.purged'=1))
                  WHERE at_ms>=?",
                 ms("created_at"), ms("created_at"), ms("e.updated_at"), super::deliveries::ACTION
             );
@@ -815,6 +822,24 @@ mod tests {
         let mut less = event.clone();
         less.as_object_mut().unwrap().remove("os");
         assert!(!allowed(&less));
+    }
+
+    #[test]
+    fn what_was_before_it_was_turned_on_is_not_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let mut n = 0;
+        let mut keeps = |on: bool, at_ms: i64| {
+            n += 1;
+            let key = on.then(|| "key".into());
+            let mut file = Telemetry::begin(home.path(), key, true, 100, "0.2.0").unwrap();
+            let props = json!({ "task": "one" });
+            let name = "task_created";
+            file.keep(&n.to_string(), Happened { name, at_ms, props })
+                .unwrap()
+        };
+        assert!(keeps(true, 100));
+        assert!(!keeps(true, 99), "it is of before");
+        assert!(!keeps(false, 200), "it is off");
     }
 
     #[test]

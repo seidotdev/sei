@@ -603,7 +603,9 @@ for line in sys.stdin:
                 f.write(mode + "\n")
         sys.stderr.write("log line on stderr only\n")
         sys.stderr.flush()
-        if aside and not prompt.endswith("fake:hang"):
+        if aside and os.path.exists("holds"):
+            hang()
+        elif aside and not prompt.endswith("fake:hang"):
             used({"total": [40, 0, 5], "last": [40, 0, 5]})
             kept = {"<pages": "facts", "<facts>": "tasks", "<asked>": "review.codex", "<wanted>": "guess", "<notes>": "tidy", "<material>": "answers"}.get(prompt.splitlines()[0].split("-")[0])
             answer = "Between us: " + prompt.splitlines()[-1]

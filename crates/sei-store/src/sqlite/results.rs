@@ -163,10 +163,14 @@ pub(super) fn found(db: &Connection, bot: &str) -> Result<Vec<(String, (String, 
         "SELECT w.id,w.artifacts_json FROM work_items w WHERE w.owner_agent_id=? AND w.lifecycle='open'
            AND w.artifacts_json IS NOT NULL AND NOT {OUTSIDE}"
     ))?;
+    let hidden = ways::hidden(db, "")?;
     let rows = query.query_map([bot], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
     let mut found = Vec::new();
     for row in rows {
         let (task, kept) = row?;
+        if hidden.contains(&task) {
+            continue;
+        }
         let all = parse(kept)?;
         let newer = |e: &Entry| {
             (all.iter()).any(|o| o.artifact_id == e.artifact_id && o.version > e.version)
@@ -614,18 +618,22 @@ pub(super) fn shows(
 ) -> Result<Its> {
     let none = StoreError::CannotRun(
         "no open or finished Task of yours has that result, or it was rejected, erased or doubted, or \
-         somebody outside wrote a part of it",
+         somebody outside wrote a part of it, or others still have to find the same by themselves",
     );
     let found: Option<(String, String)> = db
         .prepare_cached(&format!(
-            "SELECT w.id,w.project_id FROM work_items w,json_each(w.artifacts_json) e WHERE w.owner_agent_id=?1 AND NOT {OUTSIDE}
-               AND w.project_id IS NOT NULL AND e.value->>'$.artifact_id'||'@'||(e.value->>'$.version')=?2 LIMIT 1"
+            "SELECT w.id,w.project_id FROM work_items w,json_each(w.artifacts_json) e WHERE w.owner_agent_id=?1 AND NOT {OUTSIDE} AND NOT {}
+               AND w.project_id IS NOT NULL AND e.value->>'$.artifact_id'||'@'||(e.value->>'$.version')=?2 LIMIT 1",
+            super::race::UNDECIDED
         ))?
         .query_row((bot, result), |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((task, project)) = found else {
         return Err(none);
     };
+    if ways::hidden(db, "")?.contains(&task) {
+        return Err(none);
+    }
     let all = load(db, &task)?;
     let entry = all
         .iter()

@@ -156,14 +156,16 @@ pub(super) fn by(tx: &Transaction<'_>, task: &str, grant: Option<&str>) -> Resul
 }
 
 /// What the Task that this Session works on may run on without a person. `None` if a person said
-/// what it does. A permission that was renewed counts as it is now.
+/// what it does. What counts is what the Bot that leads it now has: a permission that was renewed as it
+/// is now, and none that is over or suspended.
 fn bound(db: &Connection, session: &str) -> Result<Option<Vec<Route>>> {
     let policy: Option<Option<String>> = db
         .query_row(
-            "SELECT (SELECT iif(n.revoked_at IS NOT NULL AND n.revoked_reason NOT IN ('model_changed','replaced'),NULL,n.policy_json)
-                 FROM standing_grants n WHERE n.bot_id=g.bot_id AND n.project_id=g.project_id AND n.scope=g.scope ORDER BY n.rowid DESC LIMIT 1)
+            &format!("SELECT (SELECT iif(n.revoked_at IS NOT NULL AND n.revoked_reason NOT IN ('model_changed','replaced')
+                   OR n.suspended_at IS NOT NULL OR n.expires_at<={NOW},NULL,n.policy_json)
+                 FROM standing_grants n WHERE n.bot_id=w.owner_agent_id AND n.project_id=g.project_id AND n.scope=g.scope ORDER BY n.rowid DESC LIMIT 1)
              FROM runs r JOIN work_items w ON w.id=r.task_id JOIN standing_grants g ON g.id=w.granted_by
-             WHERE r.agent_id=? AND r.outcome IS NULL",
+             WHERE r.agent_id=? AND r.outcome IS NULL"),
             [session],
             |r| r.get(0),
         )

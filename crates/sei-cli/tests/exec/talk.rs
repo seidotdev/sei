@@ -89,8 +89,19 @@ fn who_asks_another_one_and_waits_goes_on_with_what_that_one_may_tell() {
         .find(|one| one["id"] == json!(first));
     assert_eq!(first.unwrap()["runs"].as_array().unwrap().len(), 1);
 
+    // Nobody waits for an answer any more once it may not be given, so what makes it stops.
+    fs::write(room.join("holds"), "").unwrap();
+    let last = asks("Fix it, too");
+    assert_eq!(run(dir, &last, &["--no-wait"]).0, 0);
+    let pids = room.join("turns.log.pids");
+    wait_for("it to be answered", || pids.exists());
+    let pids: Value = serde_json::from_str(&fs::read_to_string(pids).unwrap()).unwrap();
+    assert!(alive(pids["codex"].as_i64().unwrap()));
     assert!(good(&["talk", "end", grant]).contains("Nothing was changed"));
     good(&["talk", "end", grant, "--yes"]);
+    for one in ["codex", "tool"] {
+        wait_for("it to stop", || !alive(pids[one].as_i64().unwrap()));
+    }
     assert!(
         !sei(dir, "hang", &["talk", "end", grant, "--yes"])
             .status

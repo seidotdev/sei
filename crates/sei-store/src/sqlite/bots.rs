@@ -1089,8 +1089,13 @@ impl BotStore for StorePool {
                 Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?))
             })?;
             let mut reports = std::collections::HashMap::new();
+            // Whoever leads it could tell the others, who still have to find it by themselves.
+            let hidden = super::ways::hidden(db, "")?;
             for row in rows {
-                let (task, said, check): (_, Option<String>, _) = row?;
+                let (task, said, check): (String, Option<String>, _) = row?;
+                if hidden.contains(&task) {
+                    continue;
+                }
                 let check: Option<Value> = check.map(|c| serde_json::from_str(&c)).transpose()?;
                 let check = check.map(|c| {
                     json!({ "command": c["command"], "status": c["status"], "exit_code": c["exit_code"] })

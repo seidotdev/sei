@@ -221,7 +221,8 @@ fn granted(
 ) -> Result<Option<(String, Budget)>> {
     let and = format!(
         "(g.policy_json->>'$.tries'=1 OR NOT {tries}) AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.work_item_id='{}')
-         AND (SELECT count(*) FROM delegations d JOIN work_items o ON o.id=d.work_item_id WHERE d.grant_id=g.id AND {})
+         AND (SELECT count(*) FROM delegations d JOIN work_items o ON o.id=d.work_item_id JOIN standing_grants b ON b.id=d.grant_id
+             WHERE b.bot_id=g.bot_id AND b.project_id=g.project_id AND b.scope=g.scope AND {})
            <g.policy_json->>'$.max_open'",
         task.replace('\'', "''"),
         graph::UNDONE.replace("w.", "o.")

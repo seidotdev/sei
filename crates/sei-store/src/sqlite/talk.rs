@@ -74,7 +74,8 @@ fn seats() -> String {
             FROM talk_grants g JOIN work_items o ON o.id=g.goal_id AND o.lifecycle='open'
             JOIN work_items w ON (w.goal_id=o.id OR w.id=o.id) AND w.lifecycle='open'
             JOIN agents b ON b.id=w.owner_agent_id AND b.deleted_at IS NULL AND b.status<>'archived'
-            WHERE g.ended_at IS NULL)",
+            WHERE g.ended_at IS NULL AND (w.id=o.id AND w.project_id IS NULL OR w.project_id IN (SELECT value FROM json_each(g.projects_json)))
+              AND (b.project_id IS NULL OR b.project_id IN (SELECT value FROM json_each(g.projects_json))))",
         race::IN,
         results::OUTSIDE,
         results::HEARD
@@ -339,7 +340,22 @@ fn end(tx: &Transaction<'_>, grant: &str) -> Result<Vec<Value>> {
     let mut all = Vec::new();
     for one in messages(tx, &of, [grant])? {
         let from = one.from_work.as_deref();
-        let other = seat(tx, &one.from_agent, &one.to_agent, from)?;
+        let mut other = seat(tx, &one.from_agent, &one.to_agent, from)?;
+        // An answer was made from all that the other right let it be made from, and nobody can tell any
+        // more what of that is in it.
+        if one.answer.is_some() {
+            other = None;
+        }
+        for result in &one.results {
+            other = match other {
+                Some(seat)
+                    if results::told(tx, &seat.of(), result, one.to_work.as_deref())?.is_some() =>
+                {
+                    Some(seat)
+                }
+                _ => None,
+            };
+        }
         all.push(json!({ "id": one.id, "kind": one.kind, "from": name(tx, &one.from_agent)?, "to": name(tx, &one.to_agent)?,
             "text": one.text, "stays": other.is_some() }));
         match other {
@@ -372,6 +388,15 @@ fn revoke(tx: &Transaction<'_>, one: &Message) -> Result<()> {
     }
     tx.execute(
         "UPDATE talk_messages SET state='revoked',answer=NULL,made_of_json=NULL WHERE id=?",
+        [&one.id],
+    )?;
+    // Nor is it told on by whoever asked for it to answer somebody else.
+    tx.execute(
+        &format!(
+            "UPDATE talk_messages AS m SET answer=NULL,made_of_json=NULL WHERE m.answer IS NOT NULL AND {UNTOLD}
+               AND m.id IN (WITH RECURSIVE up(id) AS (SELECT ? UNION SELECT p.parent FROM up JOIN talk_messages p ON p.id=up.id WHERE p.parent IS NOT NULL)
+                 SELECT id FROM up)"
+        ),
         [&one.id],
     )?;
     Ok(())
@@ -527,8 +552,8 @@ fn say(tx: &Transaction<'_>, turn: &str, key: &str, what: &Say) -> Result<Uttere
     }
     let id = format!("msg_{}", ulid::Ulid::generate());
     let state = if what.ask { "open" } else { "sent" };
-    // Without a Goal of both, whoever asks pays for it from its own work.
-    let for_work = seat.goal.as_ref().or(me.work.as_ref());
+    // Its own Task pays, within all that limits that, and for a lead the Goal of both.
+    let for_work = me.work.as_ref().or(seat.goal.as_ref());
     tx.execute(
         &format!(
             "INSERT INTO talk_messages(id,kind,grant_id,from_agent,from_project,from_work,to_agent,to_project,to_work,turn,request_key,
@@ -573,8 +598,8 @@ impl Seat {
     }
 }
 
-/// Who asked does not want to know any more.
-fn call_off(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<()> {
+/// Who asked does not want to know any more. Returns how it ended, which can have been before.
+fn call_off(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<String> {
     let me = me(tx, turn)?.ok_or(ALONE)?;
     let one = one(tx, id)?;
     if one.from_agent != me.agent || one.kind != "question" || one.parent.is_some() {
@@ -587,7 +612,7 @@ fn call_off(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<()> {
         "UPDATE talk_messages SET told_in=? WHERE id=? AND state='cancelled'",
         (turn, id),
     )?;
-    Ok(())
+    Ok(self::one(tx, id)?.state)
 }
 
 /// What there is for this turn that it was not told: what others said or answered, and what they found.
@@ -647,7 +672,13 @@ fn news(tx: &Transaction<'_>, turn: &str, tell: bool) -> Result<Option<Value>> {
         match one.kind == "notice" {
             true => messages.push(json!({ "id": one.id, "from": one.from_agent, "name": name(tx, &one.from_agent)?,
                 "work": one.from_work, "at": one.created_at, "text": one.text, "results": one.results })),
-            false => answers.push(settled(tx, one)?),
+            false => {
+                let how = settled(tx, one)?;
+                if tell && one.answer.is_some() && how["answer"].is_null() {
+                    tx.execute("UPDATE talk_messages SET answer=NULL WHERE id=?", [&one.id])?;
+                }
+                answers.push(how);
+            }
         }
     }
     if tell {
@@ -668,9 +699,40 @@ fn news(tx: &Transaction<'_>, turn: &str, tell: bool) -> Result<Option<Value>> {
 fn settled(db: &Connection, one: &Message) -> Result<Value> {
     let mut all = json!({ "id": one.id, "asked": one.to_agent, "name": name(db, &one.to_agent)?, "question": one.text,
         "state": one.state, "at": one.settled_at });
-    if let Some(answer) = &one.answer {
-        all["answer"] = json!(answer);
+    let gone = "what this was answered from does not count any more, or is not for you; ask again";
+    let Some(answer) = &one.answer else {
+        if one.state == "answered" {
+            all["gone"] = json!(gone);
+        }
+        return Ok(all);
+    };
+    for other in messages(db, "m.parent=? AND m.state='answered'", [&one.id])? {
+        if settled(db, &other)?["answer"].is_null() {
+            all["gone"] = json!(gone);
+            return Ok(all);
+        }
     }
+    let goal = db
+        .prepare_cached("SELECT goal_id FROM talk_grants WHERE id=?")?
+        .query_row([&one.grant], |r| r.get(0))?;
+    let of = results::Between {
+        goal,
+        grant: one.grant.clone(),
+        project: one.to_project.clone(),
+    };
+    let mut newer = Vec::new();
+    for result in one.made_of["results"].as_array().into_iter().flatten() {
+        let result = result.as_str().unwrap_or_default();
+        let Some((_, shown)) = results::told(db, &of, result, one.from_work.as_deref())? else {
+            all["gone"] = json!(gone);
+            return Ok(all);
+        };
+        newer.extend(shown.get("newer").cloned());
+    }
+    if !newer.is_empty() {
+        all["newer"] = json!(newer);
+    }
+    all["answer"] = json!(answer);
     if one.late {
         all["late"] = json!("it came after the time was up, so it only adds to what you did since");
     }
@@ -926,10 +988,14 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
         {
             choice = bots::choice(tx, &lead)?;
         }
+        let material = material(tx, &seat, &one)?;
         // To erase something of what it reads takes this away, and what is said from it does not count.
         tx.execute(
             "UPDATE talk_messages SET made_of_json=? WHERE id=?",
-            (json!({ "agents": [one.to_agent] }).to_string(), &one.id),
+            (
+                json!({ "agents": behind(tx, &one, &material)? }).to_string(),
+                &one.id,
+            ),
         )?;
         all.push(ToAnswer {
             to,
@@ -939,7 +1005,7 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
             payer: parsed(&one.root_agent)?,
             for_work: one.for_work.as_deref().map(parsed).transpose()?,
             question,
-            material: material(tx, &seat, &one)?,
+            material,
             record: record.then_some(to),
             others: passes_to(tx, &one)?,
             choice,
@@ -958,14 +1024,47 @@ fn heard(db: &Connection, parent: &str) -> Result<Vec<Value>> {
     all.iter().map(|one| settled(db, one)).collect()
 }
 
-/// Whether all that this Session ever did was for this Goal, and nobody told it anything else.
+fn strings(of: &Value) -> impl Iterator<Item = String> {
+    let all = of.as_array().into_iter().flatten();
+    all.filter_map(|one| one.as_str().map(str::to_owned))
+}
+
+/// Whose words can be in what this is answered from.
+fn behind(db: &Connection, one: &Message, material: &Value) -> Result<BTreeSet<String>> {
+    let mut agents = BTreeSet::from([one.to_agent.clone()]);
+    let mut others = messages(db, "m.parent=?", [&one.id])?;
+    for earlier in material["answered_before"].as_array().into_iter().flatten() {
+        let earlier = self::one(db, earlier["id"].as_str().unwrap_or_default())?;
+        agents.insert(earlier.from_agent.clone());
+        others.push(earlier);
+    }
+    for other in others {
+        agents.extend(strings(&other.made_of["agents"]));
+    }
+    for result in material["results"].as_array().into_iter().flatten() {
+        agents.extend(results::by(
+            db,
+            result["result"].as_str().unwrap_or_default(),
+        )?);
+    }
+    Ok(agents)
+}
+
+/// Whether all that is in the history of this Session is known to be of its Tasks for this Goal:
+/// nobody told it anything else, none of it is from another conversation, and it looked nothing up
+/// that whoever asks might not see.
 fn may_read(db: &Connection, agent: &str, goal: &str, grant: &str) -> Result<bool> {
     Ok(!db
         .prepare_cached(&format!(
-            "SELECT 1 FROM work_items w WHERE w.bound_agent_id=?1 AND (w.goal_id IS NOT ?2 OR {})
-             UNION ALL SELECT 1 FROM agent_queue_items WHERE agent_id=?1 AND origin_host=1
-             UNION ALL SELECT 1 FROM talk_messages WHERE to_agent=?1 AND grant_id<>?3
-             UNION ALL SELECT 1 FROM agents WHERE id=?1 AND kind<>'session'",
+            "SELECT 1 FROM work_items w WHERE w.bound_agent_id=?1 AND (w.goal_id IS NOT ?2 OR w.held_ref IS NOT NULL OR {}
+               OR EXISTS(SELECT 1 FROM work_origins o WHERE o.work_item_id=w.id AND o.quote IS NOT NULL)
+               OR EXISTS(SELECT 1 FROM work_inputs i WHERE i.work_item_id=w.id))
+             UNION ALL SELECT 1 FROM agent_queue_items WHERE agent_id=?1
+             UNION ALL SELECT 1 FROM talk_messages WHERE (to_agent=?1 OR from_agent=?1) AND grant_id<>?3
+             UNION ALL SELECT 1 FROM agents WHERE id=?1 AND (kind<>'session' OR status='archived')
+             UNION ALL SELECT 1 FROM physical_sessions p WHERE p.agent_id=?1 AND NOT EXISTS(SELECT 1 FROM run_attempts t WHERE t.physical_session_id=p.id)
+             UNION ALL SELECT 1 FROM timeline_events WHERE agent_id=?1 AND kind='tool.call' AND (codec<>0 OR payload_json->>'$.tool_name' GLOB '*sei_*'
+               AND payload_json->>'$.tool_name' NOT GLOB '*sei_team' AND payload_json->>'$.tool_name' NOT GLOB '*sei_share_finding')",
             results::OUTSIDE
         ))?
         .exists((agent, goal, grant))?)
@@ -1012,11 +1111,10 @@ fn before(db: &Connection, seat: &Seat, one: &Message) -> Result<Vec<Message>> {
          AND (m.from_agent=?5 OR NOT EXISTS(SELECT 1 FROM talk_messages c WHERE c.parent=m.id)) ORDER BY m.settled_at DESC,m.id DESC LIMIT 50",
         (&one.to_agent, &seat.grant, &seat.from_project, &one.id, &one.from_agent),
     )?;
+    let asker = one.from_work.as_deref();
     let mut holds = Vec::new();
     for one in all.drain(..) {
-        if holds.len() < BEFORE
-            && fresh(db, seat, &one.made_of["results"], one.from_work.as_deref())?
-        {
+        if holds.len() < BEFORE && fresh(db, seat, &one.made_of["results"], asker)? {
             holds.push(one);
         }
     }
@@ -1085,8 +1183,13 @@ fn passes_to(db: &Connection, one: &Message) -> Result<Vec<(String, String)>> {
 
 /// Keep what came of it, if that is still for whoever asked.
 fn answered(tx: &Transaction<'_>, asked: &ToAnswer, end: &AnswerEnd) -> Result<()> {
-    let one = one(tx, &asked.question.id)?;
-    // The time was up while somebody thought about it.
+    let mut one = one(tx, &asked.question.id)?;
+    // The time was up while somebody thought about it, whether or not anybody saw that yet.
+    let now: String = tx.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
+    if one.state == "open" && one.deadline.as_ref().is_some_and(|until| *until <= now) {
+        settle(tx, &one, "expired", None)?;
+        one = self::one(tx, &one.id)?;
+    }
     let late = one.state == "expired" && one.answer.is_none();
     if one.state != "open" && !late {
         return Ok(());
@@ -1099,20 +1202,19 @@ fn answered(tx: &Transaction<'_>, asked: &ToAnswer, end: &AnswerEnd) -> Result<(
         Some(other) if other.grant != asked.grant => return Ok(()),
         Some(seat) => seat,
     };
-    // Something that it was made from was erased or taken back meanwhile, and what was said can repeat it.
+    // Something that it was made from was erased, taken back or changed meanwhile, and what was said can
+    // repeat it.
     let shown = |of: &str| asked.material[of].as_array().cloned().unwrap_or_default();
-    let mut gone = one.made_of["agents"].is_null();
+    let mut inherited = BTreeSet::new();
+    let mut gone = one.made_of["agents"].is_null() || heard(tx, &one.id)? != asked.question.heard;
     for result in shown("results") {
         let result = result["result"].as_str().unwrap_or_default();
         gone |= results::told(tx, &seat.of_other(), result, from)?.is_none();
     }
-    let mut agents = BTreeSet::from([one.to_agent.clone()]);
     for earlier in shown("answered_before") {
         let earlier = self::one(tx, earlier["id"].as_str().unwrap_or_default())?;
-        gone |= earlier.answer.is_none();
-        let of = earlier.made_of["agents"].as_array().into_iter().flatten();
-        agents.extend(of.filter_map(|id| id.as_str().map(str::to_owned)));
-        agents.insert(earlier.from_agent);
+        gone |= earlier.answer.is_none() || !fresh(tx, &seat, &earlier.made_of["results"], from)?;
+        inherited.extend(strings(&earlier.made_of["results"]));
     }
     let end = if gone { &AnswerEnd::NotNow } else { end };
     let wait = |more: i64| {
@@ -1155,23 +1257,16 @@ fn answered(tx: &Transaction<'_>, asked: &ToAnswer, end: &AnswerEnd) -> Result<(
     let results: BTreeSet<&str> = (results.iter())
         .filter_map(|one| one["result"].as_str())
         .collect();
-    let used: Vec<&String> = (answer.used.iter())
-        .filter(|one| results.contains(one.as_str()))
-        .collect();
-    for child in messages(tx, "m.parent=?", [&one.id])? {
-        let of = child.made_of["agents"].as_array().into_iter().flatten();
-        agents.extend(of.filter_map(|id| id.as_str().map(str::to_owned)));
-    }
-    // Whose results are used is in here too: to erase those is to erase what was said from them.
-    for result in &used {
-        agents.extend(results::by(tx, result)?);
+    let used = (answer.used.iter()).filter(|one| results.contains(one.as_str()));
+    // It can repeat an earlier answer, and does not say so.
+    let used: BTreeSet<String> = used.cloned().chain(inherited).collect();
+    if !fresh(tx, &seat, &json!(used), from)? {
+        wait(0)?;
+        return Ok(());
     }
     tx.execute(
-        "UPDATE talk_messages SET made_of_json=? WHERE id=?",
-        (
-            json!({ "agents": agents, "results": used }).to_string(),
-            &one.id,
-        ),
+        "UPDATE talk_messages SET made_of_json=json_set(made_of_json,'$.results',json(?)) WHERE id=?",
+        (json!(used).to_string(), &one.id),
     )?;
     if late {
         if state == "answered" {
@@ -1317,10 +1412,22 @@ impl TalkStore for StorePool {
             .await
     }
 
-    async fn call_off(&self, turn: PhysicalSessionId, question: &str) -> StoreResult<()> {
+    async fn call_off(&self, turn: PhysicalSessionId, question: &str) -> StoreResult<String> {
         let question = question.to_owned();
         self.queued(move |tx| call_off(tx, &turn.to_string(), &question))
             .await
+    }
+
+    async fn still_asked(&self, question: &str) -> StoreResult<bool> {
+        let question = question.to_owned();
+        self.reading(move |db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT 1 FROM talk_messages WHERE id=? AND state IN ('open','expired')",
+                )?
+                .exists([question])?)
+        })
+        .await
     }
 
     async fn open_result(&self, turn: PhysicalSessionId, result: &str) -> StoreResult<Value> {

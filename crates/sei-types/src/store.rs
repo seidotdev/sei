@@ -3479,6 +3479,8 @@ pub enum PullDue {
         branch: String,
         head: String,
         base: String,
+        /// How often `base` had moved then.
+        moves: u32,
     },
     /// Start its Session again.
     Start {
@@ -3509,6 +3511,7 @@ pub trait PullStore {
         &self,
         id: &str,
         head: &str,
+        moves: u32,
         base: &str,
         files: Result<Vec<String>, String>,
     ) -> StoreResult<()>;
@@ -6448,8 +6451,14 @@ pub trait TalkStore {
         key: &str,
         what: &Say,
     ) -> StoreResult<Uttered>;
-    async fn call_off(&self, turn: crate::id::PhysicalSessionId, question: &str)
-    -> StoreResult<()>;
+    /// Returns how the question ended.
+    async fn call_off(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        question: &str,
+    ) -> StoreResult<String>;
+    /// Whether an answer to it is still of use, if only as a late one.
+    async fn still_asked(&self, question: &str) -> StoreResult<bool>;
     async fn open_result(
         &self,
         turn: crate::id::PhysicalSessionId,

@@ -575,7 +575,7 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
                  OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL) OR {}
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
              WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT {})
-               OR (?1 AND s.phase='pending')) 
+               OR (?1 AND s.phase='pending'))
              ORDER BY NOT EXISTS(SELECT 1 FROM delegations d WHERE d.by_run=r.id OR d.work_item_id=w.id),s.next_wake_at,s.agent_id LIMIT ?2",
             super::estop::PAUSED.0,
             held()

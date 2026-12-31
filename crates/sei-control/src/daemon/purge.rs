@@ -147,9 +147,11 @@ async fn run(
         }
     }
     let there = hosts::held_by(shared, review.scope.readers()).await?;
-    if let PurgeTarget::Session { session, .. } = request.target {
-        telemetry::forget(shared, session);
-    }
+    let untold = || match request.target {
+        PurgeTarget::Session { session, .. } => telemetry::forget(shared, session),
+        _ => Ok(()),
+    };
+    untold()?;
     let done = shared.store.purge(caller, &request).await;
     drop(held);
     // Runs and inputs that would have been told it are over.
@@ -157,6 +159,8 @@ async fn run(
     shared.alarm.notify_one();
     let done = done?;
     let cleared = finish_purges(&shared.path, &shared.store).await;
+    // Again, for what was counted until it was purged.
+    untold()?;
     let indexed = shared.derived.catch_up().await;
     let finished = indexed && matches!(cleared, Ok(true));
     let workers = match request.vendor_copies {

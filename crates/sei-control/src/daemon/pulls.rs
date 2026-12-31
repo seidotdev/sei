@@ -60,6 +60,7 @@ async fn tried(shared: &Arc<Shared>, due: PullDue) -> Result<(), SeiError> {
         branch,
         head,
         base,
+        moves,
     } = due
     else {
         return Ok(());
@@ -74,13 +75,24 @@ async fn tried(shared: &Arc<Shared>, due: PullDue) -> Result<(), SeiError> {
     });
     match found.await {
         Ok((now, onto, files)) if now == head => {
-            (shared.store.pull_compared(&id, &head, &onto, Ok(files))).await
+            (shared
+                .store
+                .pull_compared(&id, &head, moves, &onto, Ok(files)))
+            .await
         }
         Ok(_) => {
             let why = "the branch has another commit than the service told of";
-            (shared.store.pull_compared(&id, &head, "", Err(why.into()))).await
+            (shared
+                .store
+                .pull_compared(&id, &head, moves, "", Err(why.into())))
+            .await
         }
-        Err(e) => (shared.store.pull_compared(&id, &head, "", Err(e.message))).await,
+        Err(e) => {
+            (shared
+                .store
+                .pull_compared(&id, &head, moves, "", Err(e.message)))
+            .await
+        }
     }
 }
 

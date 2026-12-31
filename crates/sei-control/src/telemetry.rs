@@ -48,8 +48,14 @@ pub(crate) fn sign(key: &Signer, purpose: &str, text: String) -> Value {
     json!({ "key": HEXLOWER.encode(&key.public()), "body": text, "signature": signature })
 }
 
+/// The service reads no longer proof than of so many moves. After those it is another Space there.
+const MOVES: usize = 32;
+
 /// All that says how the key `to` goes on for the one that the Space has now.
 fn goes_on(state: &TelemetryState, to: &str) -> Option<Vec<Value>> {
+    if state.after.len() >= MOVES {
+        return None;
+    }
     let key = signer(&state.key)?;
     let says = json!({ "space": state.space, "to": to }).to_string();
     let mut after = state.after.clone();
@@ -119,10 +125,18 @@ pub(crate) fn recovered(home: &Path) -> Result<(), SeiError> {
     let state = file.state().map_err(failed)?;
     let key = new_key()?;
     let to = public(&key).ok_or_else(|| failed("it is not one"))?;
-    let after = goes_on(&state, &to);
+    let Some(after) = goes_on(&state, &to).or((!state.on).then(Vec::new)) else {
+        drop(file);
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let version = env!("CARGO_PKG_VERSION");
+        return Telemetry::begin(home, Some(key), state.asked, now_ms, version)
+            .and_then(|mut file| file.change(|state| state.recovered = true))
+            .map(drop)
+            .map_err(failed);
+    };
     file.change(|state| {
         state.recovered = true;
-        if let Some(after) = after {
+        if state.on {
             state.after = after;
             state.key = key;
             state.registered = false;
@@ -131,4 +145,37 @@ pub(crate) fn recovered(home: &Path) -> Result<(), SeiError> {
     })
     .map(drop)
     .map_err(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_more_moves_than_the_service_follows_it_is_another_space_there() {
+        let home = tempfile::tempdir().unwrap();
+        let state = || {
+            Telemetry::open(home.path())
+                .unwrap()
+                .unwrap()
+                .state()
+                .unwrap()
+        };
+        Telemetry::begin(home.path(), Some(new_key().unwrap()), true, 0, "0.2.0").unwrap();
+        let first = state();
+        for n in 1..=MOVES {
+            recovered(home.path()).unwrap();
+            assert_eq!(
+                (state().after.len(), state().space),
+                (n, first.space.clone())
+            );
+        }
+        assert!(pass(home.path(), Some("another")).is_none());
+        let last = state();
+        recovered(home.path()).unwrap();
+        let is = state();
+        assert!(is.on && is.asked && is.recovered && !is.registered);
+        assert_eq!(is.after, [] as [Value; 0]);
+        assert!(is.space != last.space && is.key != last.key);
+    }
 }

@@ -562,11 +562,12 @@ async fn send_all(shared: &Shared) -> Result<(), Lost> {
 }
 
 /// Before a Session is erased here: send nothing about it any more.
-pub(super) fn forget(shared: &Shared, session: AgentId) {
-    let work = logged(shared.store.telemetry_work(&session.to_string()));
-    if let (Some(work), Ok(Some(file))) = (work, &mut *shared.telemetry.file.lock().unwrap()) {
-        logged(file.forget(&work));
+pub(super) fn forget(shared: &Shared, session: AgentId) -> Result<(), SeiError> {
+    if let Ok(Some(file)) = &mut *shared.telemetry.file.lock().unwrap() {
+        let work = shared.store.telemetry_work(&session.to_string())?;
+        file.forget(&work)?;
     }
+    Ok(())
 }
 
 impl Telemetry {

@@ -45,6 +45,8 @@ struct Kept {
     clash: Option<Clash>,
     /// Nobody tried yet whether it still goes together with `base`.
     compare: bool,
+    /// How often something new came to `base`.
+    moves: u32,
     /// Why nobody knows whether they go together.
     #[serde(skip_serializing_if = "Option::is_none")]
     unknown: Option<String>,
@@ -470,6 +472,7 @@ fn moved(tx: &Transaction<'_>, channel: &ChannelView, new: &ChannelEvent) -> Res
     )?;
     for mut link in all {
         link.kept.compare = true;
+        link.kept.moves += 1;
         keep(tx, &link)?;
     }
     // Nobody is started for that alone.
@@ -499,6 +502,7 @@ fn due(db: &Connection) -> Result<Vec<PullDue>> {
                 branch: branch.clone(),
                 head: head.clone(),
                 base: base.clone(),
+                moves: link.kept.moves,
             });
             continue;
         }
@@ -571,26 +575,25 @@ fn quiet_since(db: &Connection, link: &Link) -> Result<Option<Timestamp>> {
 fn compared(
     tx: &Transaction<'_>,
     id: &str,
-    head: &str,
+    (head, moves): (&str, u32),
     base: &str,
     files: std::result::Result<Vec<String>, String>,
 ) -> Result<()> {
     let mut link = one(tx, id)?;
+    // Something newer is there already, which is compared by itself.
+    if link.kept.head != head || link.kept.moves != moves {
+        return Ok(());
+    }
+    link.kept.compare = false;
     let files = match files {
         Ok(files) => files,
         Err(why) => {
             // The next change of either branch has it tried again.
-            link.kept.compare = false;
             link.kept.unknown = Some(short(&why, 300).into());
             return keep(tx, &link);
         }
     };
     link.kept.unknown = None;
-    // Something newer is there already, which is compared by itself.
-    if link.kept.head != head {
-        return Ok(());
-    }
-    link.kept.compare = false;
     link.kept.clash = (!files.is_empty()).then(|| Clash {
         base: base.into(),
         files: files.into_iter().take(LISTED).collect(),
@@ -600,6 +603,12 @@ fn compared(
         && !link.kept.done.contains(&mark)
     {
         pending(&mut link.kept).clash = Some(clash);
+    } else if let Some(why) = &mut link.kept.pending {
+        // The other branch moved on, and they fit again.
+        why.clash = None;
+        if why.checks.is_empty() && why.said.is_empty() {
+            link.kept.pending = None;
+        }
     }
     keep(tx, &link)
 }
@@ -954,11 +963,12 @@ impl crate::PullStore for StorePool {
         &self,
         id: &str,
         head: &str,
+        moves: u32,
         base: &str,
         files: std::result::Result<Vec<String>, String>,
     ) -> StoreResult<()> {
         let (id, head, base) = (id.to_owned(), head.to_owned(), base.to_owned());
-        self.queued(move |tx| compared(tx, &id, &head, &base, files))
+        self.queued(move |tx| compared(tx, &id, (&head, moves), &base, files))
             .await
     }
 

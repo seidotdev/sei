@@ -136,7 +136,15 @@ async fn said(shared: &Arc<Shared>, asked: &ToAnswer) -> Result<Answered, SeiErr
         limits,
     };
     let unusable = || error(ErrorCode::Conflict, checks::UNUSABLE);
-    let answer = aside::alone(shared, of, std::future::pending()).await;
+    let gone = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(false) = shared.store.still_asked(&one.id).await {
+                return;
+            }
+        }
+    };
+    let answer = aside::alone(shared, of, gone).await;
     let said: Said = checks::parsed(&answer.ok_or_else(unusable)??).ok_or_else(unusable)?;
     let clean = |text: &str| redactor.all(text).text;
     Ok(Answered {

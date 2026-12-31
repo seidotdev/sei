@@ -34,8 +34,7 @@ pub async fn answer(
         return store.open_result(turn, result).await;
     }
     if let Some(question) = given("cancel") {
-        store.call_off(turn, question).await?;
-        return Ok(json!({ "state": "cancelled" }));
+        return Ok(json!({ "state": store.call_off(turn, question).await? }));
     }
     let Some(to) = given("to") else {
         return store.team(turn).await;
