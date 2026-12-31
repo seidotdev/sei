@@ -19001,6 +19001,24 @@ mod graph {
             })
         }
 
+        fn retry(&self, task_id: WorkItemId, run: String) -> RunRequest {
+            RunRequest {
+                idempotency_key: "retry".into(),
+                request: json!({}),
+                task_id,
+                revision: view_of(self, task_id).revision,
+                workspace_id: None,
+                choice: None,
+                fresh_context: None,
+                reviewed: false,
+                retry: Some(run),
+                batch: None,
+                for_lead: false,
+                scheduled_at: None,
+                launch: json!({ "place": "here" }),
+            }
+        }
+
         fn starts_until(&self, check: WorkItemId) -> Option<String> {
             view_of(self, check).check.unwrap().starts_until
         }
@@ -19111,6 +19129,17 @@ mod graph {
         stale("it asks something");
         s.ran(run, Outcome::Failed);
         stale("it ran");
+        // The same run is under way as before, but it ended in between.
+        let answered = "UPDATE gates SET status='expired' WHERE id='gat_1'";
+        s.db().execute(answered, []).unwrap();
+        let run = s.run(t, "r2").unwrap();
+        stale("it runs once more");
+        let again = s.retry(t, run.run_id.clone());
+        s.ran(run, Outcome::Failed);
+        let run = block_on(s.pool.run_task(&StoreCaller::Host, &again)).unwrap();
+        stale("it is tried again");
+        s.ran(run, Outcome::Failed);
+        stale("and that is over");
         // The Bot of a part that was to go along is another one now.
         let part = s.piece(g, "named");
         s.hands(part, b);
@@ -19472,21 +19501,7 @@ mod graph {
         s.ran(run, Outcome::Failed);
         s.set("promote", up, WorkItemChange::Promote).unwrap();
         // The same run goes on where it was.
-        let again = RunRequest {
-            idempotency_key: "retry".into(),
-            request: json!({}),
-            task_id: part,
-            revision: view_of(&s, part).revision,
-            workspace_id: None,
-            choice: None,
-            fresh_context: None,
-            reviewed: false,
-            retry: Some(id),
-            batch: None,
-            for_lead: false,
-            scheduled_at: None,
-            launch: json!({ "place": "here" }),
-        };
+        let again = s.retry(part, id);
         let run = block_on(s.pool.run_task(&StoreCaller::Host, &again)).unwrap();
         assert_eq!(run.session.session_id, old);
         s.ran(run, Outcome::Failed);
@@ -19563,7 +19578,13 @@ mod graph {
             let sql = "UPDATE gates SET work_item_id=? WHERE id=?";
             s.db().execute(sql, [&task.to_string(), &second]).unwrap();
         };
+        let Permit::Go(go) = asks("op2") else {
+            panic!("it was allowed")
+        };
+        let same = "UPDATE work_items SET revision=(SELECT revision FROM work_items WHERE id=?) WHERE id=?";
+        (s.db().execute(same, [&id.to_string(), &other.to_string()])).unwrap();
         of(other);
+        assert!(why(block_on(s.pool.intend(&go))).contains("nothing allows it"));
         let third = card("op3");
         assert_ne!(third, second);
         assert_eq!(status(&second), "approved");
