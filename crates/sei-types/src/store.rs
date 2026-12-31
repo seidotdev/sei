@@ -2620,7 +2620,12 @@ pub enum WorkItemChange {
     Lead {
         to: crate::id::AgentId,
         seen: String,
+        /// Parts with a Bot of their own that go along, and follow what is above them from then on.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also: Vec<crate::id::WorkItemId>,
     },
+    /// A Goal without an end that is a part of something goes on by itself, as it is.
+    Alone,
     Update {
         depends_on: Vec<crate::id::WorkItemId>,
         not_depends_on: Vec<crate::id::WorkItemId>,
@@ -2669,6 +2674,30 @@ pub struct HandedOver {
     pub running: bool,
     /// It waits for this many answers of the user.
     pub questions: i64,
+    /// It only has its Bot look at something from time to time.
+    pub check: bool,
+    /// So much that came back is not dealt with yet. The new Bot is told.
+    pub duties: i64,
+    /// What was to change something outside and is not settled: allowed and not done yet, or done
+    /// with nobody knowing what came of it.
+    pub actions: Vec<String>,
+}
+
+/// What is a part of a Goal that this Bot leads, but has another Bot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LedElsewhere {
+    pub id: String,
+    /// The Goal of the Bot that it is a part of.
+    pub goal: String,
+    pub kind: String,
+    /// `None`: somebody outside wrote it, so only the user sees it.
+    pub title: Option<String>,
+    pub project_id: Option<String>,
+    pub lead: Option<String>,
+    pub lifecycle: String,
+    /// What it and its own parts handed in at the end, if that still counts: the reference, its title
+    /// and summary.
+    pub results: Vec<(String, String, String)>,
 }
 
 /// Open Tasks wait for a draft that cannot be approved, because they take the places of its Goal.
@@ -4152,6 +4181,7 @@ pub trait TaskStore {
         &self,
         id: crate::id::WorkItemId,
         to: crate::id::AgentId,
+        also: Vec<crate::id::WorkItemId>,
     ) -> StoreResult<HandOver>;
     /// Go on cancelling a Task and its parts, a few at a time and the innermost first, so that
     /// other writes get their turn in between.
@@ -5816,6 +5846,12 @@ pub enum BotChange {
         bind: Vec<crate::id::ProjectId>,
         unbind: Vec<crate::id::ProjectId>,
     },
+    /// It may read what work in these projects handed in, if that is a part of a Goal that it leads.
+    /// Nothing else there: not what was said, nor the code, nor may it suggest anything.
+    Evidence {
+        add: Vec<crate::id::ProjectId>,
+        remove: Vec<crate::id::ProjectId>,
+    },
     /// It may start single Tasks of this project without asking, on any of these, or else on what
     /// it has now. Each holds only for where that sends what it is told now.
     AllowDispatch {
@@ -5942,6 +5978,8 @@ pub struct BotView {
     pub proposals: Vec<crate::id::WorkItemId>,
     /// Tasks whose history it may read.
     pub reads: Vec<crate::id::WorkItemId>,
+    /// Projects where it may only read what was handed in for a Goal that it leads.
+    pub evidence: Vec<crate::id::ProjectId>,
     /// Its model is given only what came after this event of its history, 0 for all.
     pub context_reset_seq: i64,
 }
@@ -6280,6 +6318,8 @@ pub trait BotStore {
         gate: crate::id::GateId,
         answer: Result<String, String>,
     ) -> StoreResult<()>;
+    /// The parts of its Goals that others lead, as far as it may read what they hand in.
+    async fn led_elsewhere(&self, bot: AgentId) -> StoreResult<Vec<LedElsewhere>>;
     /// Sessions of the Bot and its own conversation that still take a turn.
     async fn at_work_for(&self, bot: AgentId) -> StoreResult<Vec<AgentId>>;
     /// Add to a Task of the Bot what the user has just said about it, word for word.

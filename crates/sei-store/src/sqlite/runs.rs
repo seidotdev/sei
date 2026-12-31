@@ -1184,8 +1184,13 @@ impl TaskStore for StorePool {
         self.work_item_changed(caller, key, id, change).await
     }
 
-    async fn led_by(&self, id: WorkItemId, to: AgentId) -> StoreResult<HandOver> {
-        self.handing_over(id, to).await
+    async fn led_by(
+        &self,
+        id: WorkItemId,
+        to: AgentId,
+        also: Vec<WorkItemId>,
+    ) -> StoreResult<HandOver> {
+        self.handing_over(id, to, also).await
     }
 
     async fn cancel_task(&self, id: WorkItemId) -> StoreResult<CancelProgress> {

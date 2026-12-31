@@ -692,6 +692,21 @@ async fn board(
         }
         shown
     });
+    let mut others = store.led_elsewhere(bot.id).await?;
+    if let Some(within) = within {
+        others.retain(|part| {
+            (part.project_id.as_ref()).is_none_or(|of| within.iter().any(|p| p.to_string() == *of))
+        });
+    }
+    let others = others.iter().map(|part| {
+        let handed_in = part.results.iter().map(|(result, title, summary)| {
+            json!({ "result": result, "title": title, "summary": summary })
+        });
+        json!({ "id": part.id, "goal": part.goal, "kind": part.kind, "project": part.project_id,
+            "title": part.title.as_deref().unwrap_or(FROM_OUTSIDE), "led_by": part.lead, "state": part.lifecycle,
+            "handed_in": handed_in.collect::<Vec<_>>() })
+    });
+    let others: Vec<_> = others.collect();
     let mut shown = Vec::new();
     for (p, state) in projects {
         let mut one = json!({ "id": p.project_id, "name": state.name, "source": p.canonical_key,
@@ -709,7 +724,7 @@ async fn board(
     }
     Ok(json!({
         "projects": shown,
-        "tasks": tasks.collect::<Vec<_>>(), "more": more,
+        "tasks": tasks.collect::<Vec<_>>(), "more": more, "parts_led_by_others": others,
         "starts_alone_on": bot.dispatch.iter().filter(|grant| grant.revoked_reason.is_none()
                 && within.as_ref().is_none_or(|of| of.contains(&grant.project_id)))
             .map(|grant| json!({ "project": grant.project_id,

@@ -89,6 +89,14 @@ A page that does not answer, or an answer that makes no sense, is a failed look.
 
 A Goal that you made with `--ongoing` goes on until you end it. One without it ends when all of its Tasks are over and [you complete it](feed-and-tasks.md#complete-a-goal). `sei tasks edit <goal-id> --ongoing on` or `off` changes that later; the Goal keeps its Tasks, its budget and what you rejected.
 
+A Goal that ends cannot be completed while something in it still watches. Decide what becomes of that first:
+
+- **A check:** `sei tasks update <check-id> --goal <other-goal-id>` has it watch for another open Goal, with the Bot of that one. It keeps its times, what it saw last and what is still to be looked at, and what you rejected is not suggested again.
+- **A Goal without an end that is a part of this one:** `sei tasks update <goal-id> --no-goal` lets it go on by itself, with the same ID, Tasks and history. If the Goal around it has a budget, give it one of its own first. While that Goal is stopped, it cannot leave it.
+- **Neither is needed any more:** `sei tasks end <goal-id>`, or `sei tasks cancel <check-id>` for one check.
+
+If a check could start its suggestions without asking, that ends when it moves. Allow it again if you still want it.
+
 `sei tasks end <goal-id>` stops the checks and schedules of a Goal. Open suggestions can no longer be approved. Work that you approved is still finished, and may be split up, but nothing new can be added to the Goal. If something else turns out to be necessary first, change what the Task delivers or cancel it.
 
 ## Supported Trigger Sources

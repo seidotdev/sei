@@ -140,6 +140,7 @@ fn draft(slug: &str, projects: &[ProjectId]) -> BotDraft {
     }
 }
 
+#[track_caller]
 fn why<T: std::fmt::Debug>(answer: Answer<T>) -> String {
     answer.unwrap_err().to_string()
 }
@@ -7928,10 +7929,18 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     let (one, work, session) = led(&s);
     let new = |slug: &str, projects: &[ProjectId]| s.create(&draft(slug, projects)).unwrap().id;
     let (two, far) = (new("two", &[s.a]), new("far", &[s.b]));
-    let plan = |id, bot| block_on(s.pool.led_by(id, bot));
+    let plan = |id, bot| block_on(s.pool.led_by(id, bot, vec![]));
     let lead = |key: &str, id, to, seen: &str| {
         let seen = seen.to_owned();
-        s.set(key, id, WorkItemChange::Lead { to, seen })
+        s.set(
+            key,
+            id,
+            WorkItemChange::Lead {
+                to,
+                seen,
+                also: vec![],
+            },
+        )
     };
     let leads = |id: WorkItemId| -> String {
         let sql = "SELECT owner_agent_id FROM work_items WHERE id=?";
@@ -10985,9 +10994,17 @@ fn what_a_lead_suggests_after_it_was_woken_goes_back_to_the_first_message() {
     assert_eq!(s.work_from(said), sorted(&[task, next]));
     // Another lead changes nothing about where it came from.
     let other = s.create(&draft("other", &[s.a])).unwrap().id;
-    let seen = block_on(s.pool.led_by(next, other)).unwrap().seen;
-    s.set("lead", next, WorkItemChange::Lead { to: other, seen })
-        .unwrap();
+    let seen = block_on(s.pool.led_by(next, other, vec![])).unwrap().seen;
+    s.set(
+        "lead",
+        next,
+        WorkItemChange::Lead {
+            to: other,
+            seen,
+            also: vec![],
+        },
+    )
+    .unwrap();
     assert_eq!(s.work_from(said), sorted(&[task, next]));
 }
 
@@ -13260,9 +13277,17 @@ mod forest {
         assert_eq!((s.listed(bot).made, s.listed(other).made), (None, None));
         s.change("model", bot, BotChange::Choose(codex())).unwrap();
         let led = |id: WorkItemId, to: AgentId| {
-            let seen = block_on(s.pool.led_by(id, to)).unwrap().seen;
-            s.set(&format!("{to} {id}"), id, WorkItemChange::Lead { to, seen })
-                .unwrap();
+            let seen = block_on(s.pool.led_by(id, to, vec![])).unwrap().seen;
+            s.set(
+                &format!("{to} {id}"),
+                id,
+                WorkItemChange::Lead {
+                    to,
+                    seen,
+                    also: vec![],
+                },
+            )
+            .unwrap();
         };
         let whole = s.add(&task(&s, "whole"));
         let parts = ["one", "two", "three"].map(|key| {
@@ -13715,8 +13740,12 @@ mod handed {
         /// A Task of this Bot's, under way.
         fn led(&self, bot: AgentId, key: &str) -> (WorkItemId, RunStarted) {
             let id = self.add(&task(self, key));
-            let seen = block_on(self.pool.led_by(id, bot)).unwrap().seen;
-            let lead = WorkItemChange::Lead { to: bot, seen };
+            let seen = block_on(self.pool.led_by(id, bot, vec![])).unwrap().seen;
+            let lead = WorkItemChange::Lead {
+                to: bot,
+                seen,
+                also: vec![],
+            };
             self.set(&format!("lead {key}"), id, lead).unwrap();
             (id, self.run_in(id, key, self.sandbox()).unwrap())
         }
@@ -14354,9 +14383,17 @@ mod routes {
             }
         }
         // Whoever leads it now was not let do that, until that one is.
-        let seen = block_on(s.pool.led_by(task, heir)).unwrap().seen;
-        s.set("heir", task, WorkItemChange::Lead { to: heir, seen })
-            .unwrap();
+        let seen = block_on(s.pool.led_by(task, heir, vec![])).unwrap().seen;
+        s.set(
+            "heir",
+            task,
+            WorkItemChange::Lead {
+                to: heir,
+                seen,
+                also: vec![],
+            },
+        )
+        .unwrap();
         assert!(!may());
         allows(&s, heir, "lets the heir", &[]).unwrap();
         assert!(may());
@@ -14382,8 +14419,12 @@ mod routes {
         assert!(why(moves(new, claude())).contains("not in charge"));
         let (id, run) = {
             let id = s.add(&task(&s, "led"));
-            let seen = block_on(s.pool.led_by(id, bot)).unwrap().seen;
-            let lead = WorkItemChange::Lead { to: bot, seen };
+            let seen = block_on(s.pool.led_by(id, bot, vec![])).unwrap().seen;
+            let lead = WorkItemChange::Lead {
+                to: bot,
+                seen,
+                also: vec![],
+            };
             s.set("lead", id, lead).unwrap();
             (id, s.run_in(id, "led", s.sandbox()).unwrap())
         };
@@ -15061,7 +15102,7 @@ mod apart {
             block_on(self.pool.within(turn.physical_session_id, Vec::new())).unwrap()
         }
 
-        fn sandbox_of(&self, project_id: ProjectId) -> WorkspaceId {
+        pub fn sandbox_of(&self, project_id: ProjectId) -> WorkspaceId {
             let new = WorkspaceCreate {
                 idempotency_key: format!("sandbox {project_id}"),
                 project_id,
@@ -15093,10 +15134,18 @@ mod apart {
         }
 
         fn leads(&self, id: WorkItemId, to: AgentId) {
-            let seen = block_on(self.pool.led_by(id, to)).unwrap().seen;
+            let seen = block_on(self.pool.led_by(id, to, vec![])).unwrap().seen;
             let key = ulid::Ulid::generate().to_string();
-            self.set(&key, id, WorkItemChange::Lead { to, seen })
-                .unwrap();
+            self.set(
+                &key,
+                id,
+                WorkItemChange::Lead {
+                    to,
+                    seen,
+                    also: vec![],
+                },
+            )
+            .unwrap();
         }
     }
 
@@ -17740,7 +17789,7 @@ mod talk {
                 goal_id: Some(goal),
                 ..task(&s, key)
             });
-            assert!(block_on(s.pool.led_by(id, lead)).is_ok(), "{key}");
+            assert!(block_on(s.pool.led_by(id, lead, vec![])).is_ok(), "{key}");
         }
         let pair = s.lets(TalkBetween::Projects(s.a, s.b));
         let asker = s.turn(two, "two", true);
@@ -18105,16 +18154,18 @@ mod talk {
         let before =
             |due: &[ToAnswer]| due[0].material["answered_before"].as_array().unwrap().len();
         assert_eq!(due[0].question.text, "how much time?");
-        assert_eq!(before(&due), 1);
+        // What somebody else asked may say what is only for them.
+        assert_eq!(before(&due), 0);
+        assert!(!due[0].material.to_string().contains("how long?"));
         s.replies(&due[0], "the zebra needs two hours too", &[]);
         assert_eq!(s.state(&same), "answered");
         s.news(&one);
         s.news(&three);
-        // What both were from is not the newest any more, so neither is an answer to anybody else, nor
-        // is what somebody makes of them now.
+        // What it was from is not the newest any more, so it is no answer any more, nor is what
+        // somebody makes of it now.
         let last = s.utters(&three, &asks(b, "still?")).unwrap();
         due = s.to_answer();
-        assert_eq!(before(&due), 2);
+        assert_eq!(before(&due), 1);
         let better = NewFinding {
             replaces: Some(base),
             ..noted("better")
@@ -18152,7 +18203,7 @@ mod talk {
         let news = s.news(&three);
         assert!(news["answers"][0]["newer"].is_array(), "{news}");
 
-        // The second repeats the first. Whoever erases what that was an answer to erases both.
+        // Whoever erases what somebody asked erases the answer to that, and what others were told stays.
         let target = PurgeTarget::Session {
             session: one.session_id.agent(),
             shared: false,
@@ -18161,11 +18212,10 @@ mod talk {
         for (turn, key) in [(&one, "a1"), (&two, "b1"), (&three, "c1")] {
             s.stops(turn, key, Outcome::Succeeded);
         }
-        assert!(s.erases_of(&all[..2], target.clone()).is_err());
-        s.erases_of(&all, target).unwrap();
-        let left = "SELECT count(*) FROM talk_messages WHERE answer LIKE '%zebra%'";
-        let left: i64 = s.db().query_row(left, [], |r| r.get(0)).unwrap();
-        assert_eq!(left, 0);
+        s.erases_of(&all[..1], target).unwrap();
+        let left = "SELECT json_group_array(answer) FROM talk_messages WHERE answer LIKE '%zebra%'";
+        let left: String = s.db().query_row(left, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, r#"["the zebra needs two hours too"]"#);
     }
 
     #[test]
@@ -18509,10 +18559,18 @@ mod graph {
         }
 
         fn hands(&self, id: WorkItemId, to: AgentId) -> sei_types::store::HandOver {
-            let plan = block_on(self.pool.led_by(id, to)).unwrap();
+            let plan = block_on(self.pool.led_by(id, to, vec![])).unwrap();
             let (key, seen) = (ulid::Ulid::generate().to_string(), plan.seen.clone());
-            self.set(&key, id, WorkItemChange::Lead { to, seen })
-                .unwrap();
+            self.set(
+                &key,
+                id,
+                WorkItemChange::Lead {
+                    to,
+                    seen,
+                    also: vec![],
+                },
+            )
+            .unwrap();
             plan
         }
 
@@ -18828,5 +18886,442 @@ mod graph {
         s.needs("waits-on", waits, to).unwrap();
         assert!(why(s.set("in", waits, goes(to))).contains("could ever finish"));
         assert_eq!(view_of(&s, waits).goal_id, None);
+    }
+
+    impl Space {
+        fn plans(
+            &self,
+            id: WorkItemId,
+            to: AgentId,
+            also: &[WorkItemId],
+        ) -> Answer<sei_types::store::HandOver> {
+            block_on(self.pool.led_by(id, to, also.to_vec()))
+        }
+
+        fn takes(
+            &self,
+            id: WorkItemId,
+            to: AgentId,
+            also: &[WorkItemId],
+            seen: &str,
+        ) -> Answer<()> {
+            let (seen, also) = (seen.to_owned(), also.to_vec());
+            let key = ulid::Ulid::generate().to_string();
+            self.set(&key, id, WorkItemChange::Lead { to, seen, also })
+        }
+
+        fn endless(&self, of: Option<WorkItemId>, key: &str) -> WorkItemId {
+            self.add(&WorkItemDraft {
+                kind: WorkItemKind::Goal,
+                parent_id: of,
+                ongoing: true,
+                ..task(self, key)
+            })
+        }
+
+        fn starts_until(&self, check: WorkItemId) -> Option<String> {
+            view_of(self, check).check.unwrap().starts_until
+        }
+    }
+
+    #[test]
+    fn a_part_with_a_bot_of_its_own_goes_along_only_when_somebody_says_so() {
+        let s = space();
+        let a = s.coordinator();
+        let [b, x, y] = ["bee", "ex", "why"].map(|slug| s.bot(slug));
+        let g = s.goal("G");
+        let (t, h, k) = (s.piece(g, "T"), s.piece(g, "H"), s.piece(g, "K"));
+        s.hands(h, b);
+        s.hands(k, b);
+        let inner = s.piece(h, "inner");
+        s.hands(inner, a);
+
+        for wrong in [t, g, inner] {
+            let no = why(s.plans(g, x, &[wrong]));
+            assert!(no.contains("one of the parts"), "{no}");
+        }
+        let both = s.plans(g, x, &[h, inner]).unwrap();
+        assert_eq!(both.stays, [k.to_string()]);
+        let plain = s.plans(g, x, &[]).unwrap();
+        let plan = s.plans(g, x, &[h]).unwrap();
+        assert_ne!(plan.seen, plain.seen);
+        assert!(plan.moves.iter().any(|one| one.id == h.to_string()));
+        assert_eq!(plan.stays.len(), 2, "{:?}", plan.stays);
+        assert!(why(s.takes(g, x, &[h], &plain.seen)).contains("changed since"));
+        assert_eq!(
+            [g, t, h].map(|id| s.led_by(id)),
+            [a, a, b].map(|id| id.to_string())
+        );
+        s.takes(g, x, &[h], &plan.seen).unwrap();
+        assert_eq!(
+            [g, t, h, inner, k].map(|id| s.led_by(id)),
+            [x, x, x, a, b].map(|id| id.to_string())
+        );
+        // It follows from then on.
+        s.hands(g, y);
+        assert_eq!(
+            [h, k].map(|id| s.led_by(id)),
+            [y, b].map(|id| id.to_string())
+        );
+    }
+
+    #[test]
+    fn what_was_looked_at_holds_until_something_that_matters_is_different() {
+        let s = space();
+        let a = s.coordinator();
+        let (b, x) = (s.bot("bee"), s.bot("ex"));
+        let g = s.goal("G");
+        let t = s.piece(g, "T");
+        let apart = s.add(&task(&s, "apart"));
+        let seen = || s.plans(g, x, &[]).unwrap().seen;
+        let mut last = seen();
+        let mut stale = |what: &str| {
+            let now = seen();
+            assert_ne!(now, last, "{what}");
+            assert!(
+                why(s.takes(g, x, &[], &last)).contains("changed since"),
+                "{what}"
+            );
+            assert_eq!(
+                [g, t].map(|id| s.led_by(id)),
+                [(); 2].map(|()| a.to_string())
+            );
+            last = now;
+        };
+        s.piece(g, "one more");
+        stale("something new");
+        s.hands(t, a);
+        stale("the same Bot, now by name");
+        let back = s.plans(g, a, &[t]).unwrap().seen;
+        s.takes(g, a, &[t], &back).unwrap();
+        stale("and back");
+        let new = Wording {
+            title: Some("T, but better".into()),
+            ..Wording::default()
+        };
+        s.set("words", t, WorkItemChange::Edit(new)).unwrap();
+        stale("its text");
+        let run = s.run(t, "r1").unwrap();
+        stale("it runs");
+        // How far it is changes nothing, nor what happens elsewhere.
+        let before = seen();
+        s.says(&run.session, "half of it is there");
+        s.runs(apart, "a1", Outcome::Failed);
+        s.hands(apart, b);
+        assert_eq!(seen(), before);
+        let gate = "INSERT INTO gates(id,agent_id,work_item_id,kind,triggered_by_role,title,payload_json,created_at)
+            VALUES('gat_1',?1,?2,'approval','owner','push it','{}','now')";
+        let session = run.session.session_id.agent().to_string();
+        (s.db().execute(gate, [&session, &t.to_string()])).unwrap();
+        stale("it asks something");
+        s.ran(run, Outcome::Failed);
+        stale("it ran");
+
+        // Of two that looked at the same, one is in time.
+        s.takes(g, x, &[], &last).unwrap();
+        assert!(why(s.takes(g, b, &[], &last)).contains("changed since"));
+        assert_eq!(
+            [g, t].map(|id| s.led_by(id)),
+            [(); 2].map(|()| x.to_string())
+        );
+    }
+
+    #[test]
+    fn a_goal_goes_to_a_bot_that_sees_what_others_hand_in_and_nothing_else_of_theirs() {
+        let s = space();
+        let a = s.coordinator();
+        let x = s.bot("ex");
+        let other = block_on(s.pool.bots(None)).unwrap();
+        let other = (other.iter())
+            .find(|bot| bot.role == BotRole::ProjectCoordinator && bot.projects == [s.b])
+            .unwrap()
+            .id;
+        s.change("harness b", other, BotChange::Choose(codex()))
+            .unwrap();
+        let g = s.goal("G");
+        let t = s.piece(g, "T");
+        let there = s.add(&WorkItemDraft {
+            project_id: s.b,
+            parent_id: Some(g),
+            no_review: true,
+            ..task(&s, "SECRET NAME")
+        });
+        assert_eq!(s.led_by(there), other.to_string(), "that of its project");
+
+        let no = why(s.plans(g, x, &[]).map(|_| ()));
+        assert!(
+            no.contains("cannot read what a part") && !no.contains("SECRET"),
+            "{no}"
+        );
+        assert!(!no.contains(&s.b.to_string()));
+        let may = |add: &[ProjectId], remove: &[ProjectId]| {
+            let change = BotChange::Evidence {
+                add: add.to_vec(),
+                remove: remove.to_vec(),
+            };
+            s.change(&ulid::Ulid::generate().to_string(), x, change)
+        };
+        assert_eq!(may(&[s.b], &[]).unwrap().evidence, [s.b]);
+        // To do that work, it has to work there.
+        assert!(
+            why(s.plans(g, x, &[there]).map(|_| ())).contains("does not work in every project")
+        );
+        let plan = s.plans(g, x, &[]).unwrap();
+        may(&[], &[s.b]).unwrap();
+        assert!(why(s.takes(g, x, &[], &plan.seen)).contains("cannot read what a part"));
+        assert_eq!(s.led_by(g), a.to_string());
+        may(&[s.b], &[]).unwrap();
+        s.takes(g, x, &[], &plan.seen).unwrap();
+        assert_eq!(
+            [g, t, there].map(|id| s.led_by(id)),
+            [x, x, other].map(|id| id.to_string())
+        );
+
+        // It is told what came of that, and can do nothing there.
+        let of = |bot: AgentId| block_on(s.pool.led_elsewhere(bot)).unwrap();
+        assert_eq!(of(x)[0].results, []);
+        let run = s.run_in(there, "b1", s.sandbox_of(s.b)).unwrap();
+        s.says(&run.session, "The bridge holds.");
+        s.ran(run, Outcome::Succeeded);
+        assert_eq!(s.lifecycle(there), "completed");
+        let part = of(x).remove(0);
+        assert_eq!((part.id, part.goal), (there.to_string(), g.to_string()));
+        assert!(
+            part.results[0].2.contains("The bridge holds."),
+            "{:?}",
+            part.results
+        );
+        assert!(
+            of(a).is_empty() && of(other).is_empty(),
+            "it leads none of the rest"
+        );
+        let mail = |about: &About| s.queues(x, "how is it?", about);
+        assert!(mail(&About::Project(s.b)).is_err());
+        let turn = s.about(x, "how is it?", &About::Goal(g));
+        assert!(s.propose(&turn, "c1", s.b, "mine now").is_err());
+        let goes = |to| block_on((s.pool).go_to_project(turn.physical_session_id, g, to));
+        assert!(goes(s.b).is_err());
+        goes(s.a).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        may(&[], &[s.b]).unwrap();
+        assert!(of(x).is_empty());
+        assert!(mail(&About::Goal(g)).is_err());
+    }
+
+    #[test]
+    fn what_goes_on_without_an_end_goes_on_by_itself_before_its_goal_is_over() {
+        let s = space();
+        let a = s.coordinator();
+        let top = s.goal("Top");
+        let endless = s.endless(Some(top), "Watch");
+        s.runs(s.piece(top, "part"), "p1", Outcome::Succeeded);
+        let check = s.check(endless, "Releases", &["svc:repo:/releases"]);
+        let first = suggests(&s, check, &["a", "b"]);
+        s.set("no", first[0], WorkItemChange::Cancel).unwrap();
+        let allow = WorkItemChange::Allow { days: Some(30) };
+        s.set("allow", check, allow).unwrap();
+        // It looks while all of this happens.
+        s.set("look", check, WorkItemChange::Look).unwrap();
+        let no = why(s.set("top", top, WorkItemChange::Complete));
+        assert!(no.contains("--no-goal"), "{no}");
+
+        let out = |key: &str| s.set(key, endless, WorkItemChange::Alone);
+        let few = |tokens| {
+            let budget = sei_types::policy::Budget {
+                max_tokens_per_task: Some(tokens),
+                ..Default::default()
+            };
+            update(vec![], None, Some(budget))
+        };
+        s.set("few", top, few(1000)).unwrap();
+        assert!(why(out("limited")).contains("one of its own first"));
+        s.set("own", endless, few(100)).unwrap();
+        let stop = StopScope::Goal { goal_id: top };
+        block_on(s.pool.stop(&StoreCaller::Host, "stop", stop)).unwrap();
+        assert!(why(out("stopped")).contains("stopped"));
+        let sql = "UPDATE work_items SET estop_at=NULL WHERE id=?";
+        s.db().execute(sql, [top.to_string()]).unwrap();
+        out("out").unwrap();
+        out("out").unwrap();
+        assert!(why(out("twice")).contains("by itself already"));
+
+        let now = view_of(&s, endless);
+        assert_eq!((now.parent_id, now.goal_id), (None, None));
+        assert_eq!(s.led_by(endless), a.to_string());
+        assert_eq!(
+            s.starts_until(check),
+            None,
+            "that was allowed as a part of the other"
+        );
+        assert_eq!(view_of(&s, check).goal_id, Some(endless.to_string()));
+        // Nobody said about the whole that it is good, so a person looks at that first.
+        let no = why(s.set("over", top, WorkItemChange::Complete));
+        let (_, seen) = no.split_once("--seen ").unwrap();
+        let seen = seen.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        block_on((s.pool).answer_task(None, "over", top, &WorkItemChange::Complete, seen)).unwrap();
+        assert_eq!(
+            [top, endless].map(|id| s.lifecycle(id)),
+            ["completed", "open"]
+        );
+        // What it was looking for is found once, and what was turned down stays that.
+        let same = |name: &str| finding(name, Some([name, "1", "fix"]));
+        assert_eq!(s.found(&[same("a"), same("b"), same("c")]), []);
+        let all = block_on(s.pool.work_items(None)).unwrap();
+        assert_eq!(
+            all.iter()
+                .filter(|one| one.parent_id == Some(endless.to_string()))
+                .count(),
+            3
+        );
+        assert!(block_on(s.pool.rounds()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_check_goes_on_for_another_goal_when_its_own_is_over() {
+        let s = space();
+        let a = s.coordinator();
+        let x = s.bot("ex");
+        let (goal, next) = (s.goal("Release"), s.endless(None, "Watch"));
+        let check = s.check(goal, "Issues", &["svc:repo:/issues"]);
+        let old = suggests(&s, check, &["a", "b"]);
+        s.set("no", old[0], WorkItemChange::Cancel).unwrap();
+        s.set("done", old[1], WorkItemChange::Cancel).unwrap();
+        s.set("allow", check, WorkItemChange::Allow { days: Some(30) })
+            .unwrap();
+        let no = why(s.set("over", goal, WorkItemChange::Complete));
+        // Also when the same Bot leads the other Goal, it was allowed for this one.
+        let other = s.goal("Other");
+        assert!(s.starts_until(check).is_some());
+        for (key, to) in [("elsewhere", other), ("here", goal)] {
+            s.set(key, check, update(vec![], Some(to), None)).unwrap();
+            assert_eq!(s.starts_until(check), None);
+        }
+        assert!(no.contains("still watches"), "{no}");
+        s.set("look", check, WorkItemChange::Look).unwrap();
+        s.hands(next, x);
+        let goes = |key: &str, to| s.set(key, check, update(vec![], Some(to), None));
+        goes("move", next).unwrap();
+        goes("again", next).unwrap();
+        let now = view_of(&s, check);
+        assert_eq!((now.goal_id, now.bot_id), (Some(next.to_string()), Some(x)));
+        assert_eq!(s.starts_until(check), None);
+        // One look was under way, and it counts there, once.
+        let same = |name: &str| finding(name, Some([name, "1", "fix"]));
+        assert_eq!(s.found(&[same("a"), same("c")]), []);
+        assert!(block_on(s.pool.rounds()).unwrap().is_empty());
+        let mut new = s.looked(check).tasks;
+        new.retain(|id| *id != old[0].to_string());
+        assert_eq!(
+            new.len(),
+            1,
+            "what was turned down there is not suggested here"
+        );
+        assert_eq!(
+            view_of(&s, new[0].parse().unwrap()).goal_id,
+            Some(next.to_string())
+        );
+        s.runs(goal, "g1", Outcome::Succeeded);
+        s.set("over", goal, WorkItemChange::Complete).unwrap();
+        assert_eq!(
+            [goal, check].map(|id| s.lifecycle(id)),
+            ["completed", "open"]
+        );
+        assert!(why(goes("back", goal)).contains("no such open Goal"));
+        assert_eq!(s.led_by(goal), a.to_string());
+    }
+
+    #[test]
+    fn the_same_action_is_asked_for_again_when_what_allowed_it_is_gone() {
+        use sei_types::store::{EffectClaim, Permit, Wish};
+        let s = space();
+        s.coordinator();
+        let action = "http:tracker:POST";
+        let lets = |on: bool| {
+            let list = on.then(|| action.to_string().try_into().unwrap());
+            let list = list.into_iter().collect();
+            block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, list)).unwrap();
+        };
+        lets(true);
+        let (id, run) = s.at_work(&task(&s, "tells"));
+        let wish = |op: &str| Wish {
+            project_id: s.a,
+            agent_id: run.session.session_id.agent(),
+            operation_id: op.into(),
+            action: action.into(),
+            destination: "tracker/1".into(),
+            payload: json!({ "text": "hello" }),
+            what: "tell the tracker".into(),
+        };
+        let asks = |op: &str| block_on(s.pool.permit(&wish(op))).unwrap();
+        let go = |op: &str| match asks(op) {
+            Permit::Go(intent) => intent,
+            no => panic!("{no:?}"),
+        };
+        let claim = || block_on(s.pool.claim_effect("op1")).unwrap();
+        let first = go("op1");
+        block_on(s.pool.intend(&first)).unwrap();
+        lets(false);
+        assert!(matches!(claim(), EffectClaim::Withdrawn(_)));
+        // The answer that it had before is no answer now.
+        block_on(s.pool.intend(&first)).unwrap();
+        assert!(matches!(claim(), EffectClaim::Withdrawn(_)));
+        let Permit::Ask(gate) = asks("op2") else {
+            panic!("nobody allowed that");
+        };
+        let approve = "UPDATE gates SET status='approved',resolution_json='{}' WHERE id=?";
+        s.db().execute(approve, [gate.to_string()]).unwrap();
+        let again = go("op3");
+        assert_eq!(again.operation_id, "op1", "it is the same action");
+        assert_eq!(block_on(s.pool.intend(&again)).unwrap().state, "pending");
+        assert!(matches!(claim(), EffectClaim::Send(_)));
+        // Sent, nobody sends it a second time, whatever allows it.
+        lets(true);
+        // One that was approved, and is sent by another permission in the end, is used up as well.
+        let status = |of: &str| -> String {
+            let sql = "SELECT g.status FROM gates g WHERE g.id=?";
+            s.db().query_row(sql, [of], |r| r.get(0)).unwrap()
+        };
+        let by = again.grant_ref.clone();
+        assert_eq!(status(&by), "approved");
+        let undone = "UPDATE effect_receipts SET state=?,attempts=? WHERE operation_id='op1'";
+        s.db().execute(undone, ("withdrawn", 0)).unwrap();
+        block_on(s.pool.intend(&go("op5"))).unwrap();
+        assert_eq!(status(&by), "expired");
+        s.db().execute(undone, ("sending", 1)).unwrap();
+        assert!(matches!(asks("op4"), Permit::No(_)));
+        block_on(s.pool.intend(&first)).unwrap();
+        assert!(matches!(claim(), EffectClaim::Taken(_)));
+        let all: i64 = (s.db())
+            .query_row(
+                "SELECT count(*) FROM effect_receipts WHERE work_item_id=?",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(all, 1);
+    }
+
+    #[test]
+    fn a_session_is_used_again_only_under_the_bot_that_made_it_and_for_the_same_goal() {
+        let s = space();
+        s.coordinator();
+        let x = s.bot("ex");
+        let g = s.goal("G");
+        let t = s.piece(g, "T");
+        s.runs(t, "t1", Outcome::Succeeded);
+        let because = |goal: WorkItemId| {
+            let plan = s
+                .pool
+                .goes_on_from(t.to_string(), Some(goal.to_string()), None, false);
+            block_on(plan).unwrap().because
+        };
+        assert_eq!(because(g), None);
+        // One of its Tasks became a Goal: what is in there is for another one.
+        let up = s.piece(g, "up");
+        s.set("promote", up, WorkItemChange::Promote).unwrap();
+        assert!(because(up).unwrap().contains("the same Goal"));
+        assert_eq!(because(g), None);
+        s.hands(g, x);
+        assert!(because(g).unwrap().contains("did not make it"));
     }
 }

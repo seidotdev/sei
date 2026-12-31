@@ -1,6 +1,9 @@
 //! Another Bot takes over what one has led. The work, its Sessions and what each Bot knows stay as
 //! they are, and no permission of the one before goes along.
-use super::{StoreError, StorePool, bots, duties, patrols, project::NOW, race, session};
+use super::{
+    StoreError, StorePool, bots, duties, graph, patrols, project::NOW, race, results, scope,
+    session,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, WorkItemId},
@@ -8,10 +11,11 @@ use sei_types::{
     store::{HandOver, HandedOver, StoreResult},
 };
 use serde_json::json;
+use std::collections::BTreeSet;
 
 type Result<T> = std::result::Result<T, StoreError>;
 
-fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
+fn plan(db: &Connection, id: &str, to: AgentId, also: &[WorkItemId]) -> Result<HandOver> {
     let bot = to.to_string();
     let is = "SELECT 1 FROM agents WHERE id=? AND kind='bot' AND deleted_at IS NULL AND status<>'archived'";
     if !db.prepare(is)?.exists([&bot])? {
@@ -42,20 +46,39 @@ fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
             ));
         }
     };
-    // What nobody named a Bot for goes along, down to where somebody did.
+    let also: BTreeSet<String> = also.iter().map(ToString::to_string).collect();
+    // What nobody named a Bot for goes along, down to where somebody did. All of what somebody
+    // decides by is in `state`, and nothing of how far it is.
     let mut query = db.prepare(
-        "WITH RECURSIVE down(id,goes) AS (SELECT ?1,1
-           UNION SELECT c.id,c.lead_named=0 FROM work_items c JOIN down ON c.parent_id=down.id WHERE down.goes
-           UNION SELECT c.id,1 FROM work_items c JOIN down ON c.goal_id=down.id
+        "WITH RECURSIVE down(id,goes,deep) AS (SELECT ?1,1,0
+           UNION SELECT c.id,c.lead_named=0 OR c.id IN (SELECT value FROM json_each(?2)),down.deep+1
+             FROM work_items c JOIN down ON c.parent_id=down.id WHERE down.goes
+           UNION SELECT c.id,1,down.deep+1 FROM work_items c JOIN down ON c.goal_id=down.id
              WHERE down.goes AND c.execution_mode='wake_bot')
          SELECT w.id,w.kind,w.title,w.project_id,w.revision,w.bound_agent_id,
            EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL),
-           (SELECT count(*) FROM gates q WHERE q.work_item_id=w.id AND q.status='pending'),down.goes
-         FROM down JOIN work_items w ON w.id=down.id WHERE w.lifecycle IN ('open','completing','parked') AND w.cancel_at IS NULL
-         ORDER BY w.id<>?1,w.id",
+           (SELECT count(*) FROM gates q WHERE q.work_item_id=w.id AND q.status='pending'),down.goes,
+           w.execution_mode='wake_bot',
+           (SELECT count(*) FROM coordination_duties d WHERE d.work_item_id=w.id AND d.status IN ('watching_batch','awaiting_fulfillment','escalated')),
+           (SELECT json_group_array(what) FROM (
+             SELECT iif(e.state='pending','to be sent: ','nobody knows yet what came of it: ')||e.action||' to '||e.destination AS what
+               FROM effect_receipts e WHERE e.work_item_id=w.id AND e.state IN ('pending','sending','unknown')
+             UNION ALL SELECT 'allowed, and not done yet: '||g.title FROM gates g WHERE g.work_item_id=w.id AND g.status='approved'
+               AND g.payload_json->>'$.request_sha256' IS NOT NULL AND NOT EXISTS(SELECT 1 FROM effect_receipts e WHERE e.grant_ref=g.id)
+               AND EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.agent_id=g.agent_id AND r.outcome IS NULL))),
+           json_array(w.lead_named,w.lifecycle,w.trigger_kind,
+             (SELECT json_group_array(r.id) FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL),
+             (SELECT json_group_array(g.id||g.status) FROM (SELECT id,status FROM gates WHERE work_item_id=w.id AND status IN ('pending','approved') ORDER BY id) g),
+             (SELECT json_group_array(e.operation_id||e.state) FROM (SELECT operation_id,state FROM effect_receipts
+                WHERE work_item_id=w.id AND state IN ('pending','sending','unknown') ORDER BY operation_id) e),
+             (SELECT json_group_array(d.id||d.status) FROM (SELECT id,status FROM coordination_duties WHERE work_item_id=w.id
+                AND status IN ('watching_batch','awaiting_fulfillment','escalated') ORDER BY id) d))
+         FROM (SELECT id,max(goes) AS goes,min(deep) AS deep FROM down GROUP BY id) down JOIN work_items w ON w.id=down.id
+         WHERE w.lifecycle IN ('open','completing','parked') AND w.cancel_at IS NULL
+         ORDER BY down.deep,w.id",
     )?;
-    let all: Vec<(HandedOver, bool)> = query
-        .query_map([id], |r| {
+    let all: Vec<(HandedOver, bool, String)> = query
+        .query_map((id, json!(also).to_string()), |r| {
             let one = HandedOver {
                 id: r.get(0)?,
                 kind: r.get(1)?,
@@ -65,31 +88,57 @@ fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
                 session_id: (r.get::<_, Option<String>>(5)?).and_then(|id| session::named(&id)),
                 running: r.get(6)?,
                 questions: r.get(7)?,
+                check: r.get(9)?,
+                duties: r.get(10)?,
+                actions: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
             };
-            Ok((one, r.get(8)?))
+            Ok((one, r.get(8)?, r.get(12)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    // Also in what others lead: whoever leads the Goal looks at all of it.
-    for project in all.iter().filter_map(|(one, ..)| one.project_id.as_ref()) {
-        if !bots::allows(db, &bot, project)? {
+    let goes = |of: &String| (all.iter()).any(|(one, goes, _)| *goes && one.id == *of);
+    let own = "SELECT 1 FROM work_items WHERE id=? AND lead_named=1 AND execution_mode<>'wake_bot'";
+    for one in &also {
+        if one == id || !goes(one) || !db.prepare_cached(own)?.exists([one])? {
             return Err(StoreError::CannotRun(
-                "the Bot does not work in every project of this; `sei bot set <bot> --bind <project-id>` changes that",
+                "one of the parts to go along has no Bot of its own, is closed, or stands below one that stays",
             ));
         }
     }
-    let (mut moves, mut stays) = (Vec::new(), Vec::new());
-    if !named || from.as_ref() != Some(&bot) {
-        for (one, goes) in all {
+    // It has to look at all of it in the end, also at what others did.
+    let mut needed = scope::of_work(db, id)?;
+    for (one, goes, _) in &all {
+        match (goes, &one.project_id) {
+            (true, Some(project)) if !bots::allows(db, &bot, project)? => {
+                return Err(StoreError::CannotRun(
+                    "the Bot does not work in every project of what goes over; `sei bot set <bot> --bind <project-id>` changes \
+                     that, or name another Bot for that part first",
+                ));
+            }
+            (true, _) => {}
+            (false, _) => needed.append(&mut scope::of_work(db, &one.id)?),
+        }
+    }
+    for project in &needed {
+        if !scope::reads(db, &bot, project)? {
+            return Err(StoreError::CannotRun(
+                "the Bot cannot read what a part that stays with another Bot hands in, so it could not tell whether all of it is \
+                 done; `sei bot set <bot> --reads <project-id>` lets it read just that",
+            ));
+        }
+    }
+    let (mut moves, mut stays, mut what) = (Vec::new(), Vec::new(), Vec::new());
+    if !named || from.as_ref() != Some(&bot) || !also.is_empty() {
+        for (one, goes, state) in all {
             match goes {
-                true => moves.push(one),
+                true => {
+                    what.push(json!([one.id, one.revision, one.session_id, state]));
+                    moves.push(one);
+                }
                 false => stays.push(one.id),
             }
         }
     }
-    let what: Vec<_> = (moves.iter())
-        .map(|one| json!([one.id, one.revision, one.session_id]))
-        .collect();
-    let mut seen = canonical_content_sha256(&json!([from, bot, what, stays]))?;
+    let mut seen = canonical_content_sha256(&json!([from, bot, what, stays, also]))?;
     seen.truncate(12);
     Ok(HandOver {
         from: (from.map(|id| id.parse()).transpose()).map_err(|_| StoreError::Reconcile)?,
@@ -100,8 +149,14 @@ fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
     })
 }
 
-pub(super) fn hand_over(tx: &Transaction<'_>, id: &str, to: AgentId, seen: &str) -> Result<()> {
-    let plan = plan(tx, id, to)?;
+pub(super) fn hand_over(
+    tx: &Transaction<'_>,
+    id: &str,
+    to: AgentId,
+    seen: &str,
+    also: &[WorkItemId],
+) -> Result<()> {
+    let plan = plan(tx, id, to, also)?;
     // It was done, and the answer got lost.
     if plan.moves.is_empty() {
         return Ok(());
@@ -112,20 +167,91 @@ pub(super) fn hand_over(tx: &Transaction<'_>, id: &str, to: AgentId, seen: &str)
         ));
     }
     let to = to.to_string();
+    let also = json!(also).to_string();
+    // From above to below, so that what follows finds its new lead there.
     for one in &plan.moves {
         // What came back to the one before and is not settled goes along by itself. The Session stays
         // where it was made.
         tx.execute(
-            &format!("UPDATE work_items SET owner_agent_id=?1,lead_named=max(lead_named,id=?3),updated_at={NOW} WHERE id=?2"),
-            (&to, &one.id, id),
+            &format!("UPDATE work_items SET owner_agent_id=?1,updated_at={NOW},
+               lead_named=CASE WHEN id=?3 THEN 1 WHEN id IN (SELECT value FROM json_each(?4)) THEN 0 ELSE lead_named END WHERE id=?2"),
+            (&to, &one.id, id, &also),
         )?;
         patrols::revoke(tx, &one.id, "another Bot leads it")?;
     }
     duties::changed(tx, id, "which Bot leads it")
 }
 
+/// What goes on without an end does not keep that open which it is a part of. It stands by itself from
+/// now on, and stays the same work: its checks, what they saw last and what was turned down go on.
+pub(super) fn alone(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let ongoing = format!("NOT (w.kind='goal' AND {})", graph::ONGOING);
+    let stopped = graph::above_is("(p.estop_at IS NOT NULL OR p.lifecycle='parked')");
+    let limited = format!(
+        "w.budget_json IS NULL AND {}",
+        graph::above_is("p.budget_json IS NOT NULL")
+    );
+    let reasons = [
+        (
+            "w.lifecycle<>'open' OR w.cancel_at IS NOT NULL",
+            "it is closed",
+        ),
+        (
+            ongoing.as_str(),
+            "only a Goal without an end can go on by itself; `sei tasks edit --ongoing on` makes it one",
+        ),
+        ("w.parent_id IS NULL", "it stands by itself already"),
+        (
+            "w.owner_agent_id IS NULL",
+            "no Bot leads it, so nobody would go on with it; `sei tasks lead` names one",
+        ),
+        (
+            stopped.as_str(),
+            "what it is a part of is stopped or set aside, and by itself it would go on; let that go on first",
+        ),
+        (
+            limited.as_str(),
+            "what it is a part of has a budget, which would hold for it no longer; give it one of its own first, with \
+          `sei tasks update --budget-usd`",
+        ),
+    ];
+    if let Some(why) = super::runs::against(tx, id, &reasons)? {
+        return Err(StoreError::CannotRun(why));
+    }
+    let closed = graph::above_is("p.visibility<>'project_shared'");
+    if super::runs::against(tx, id, &[(&closed, "")])?.is_some() {
+        results::set_open(tx, id, false)?;
+    }
+    let was: String = tx.query_row("SELECT parent_id FROM work_items WHERE id=?", [id], |r| {
+        r.get(0)
+    })?;
+    tx.execute(
+        &format!("UPDATE work_items SET parent_id=NULL,goal_id=NULL,lead_named=1,revision=revision+1,updated_at={NOW},
+           work_refs_json=json_set(coalesce(work_refs_json,'{{}}'),'$.was_in',?2) WHERE id=?1"),
+        (id, &was),
+    )?;
+    // What it was allowed was allowed as a part of that.
+    let checks = "WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id)
+        SELECT c.id FROM work_items c JOIN down ON c.goal_id=down.id WHERE c.execution_mode='wake_bot'";
+    let checks: Vec<String> = tx
+        .prepare(checks)?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for check in checks {
+        patrols::revoke(tx, &check, "its Goal stands by itself now")?;
+    }
+    duties::changed(tx, &was, "a Goal in it goes on by itself now")?;
+    duties::changed(tx, id, "it is no part of another Goal any more")
+}
+
 impl StorePool {
-    pub(super) async fn handing_over(&self, id: WorkItemId, to: AgentId) -> StoreResult<HandOver> {
-        self.reading(move |db| plan(db, &id.to_string(), to)).await
+    pub(super) async fn handing_over(
+        &self,
+        id: WorkItemId,
+        to: AgentId,
+        also: Vec<WorkItemId>,
+    ) -> StoreResult<HandOver> {
+        self.reading(move |db| plan(db, &id.to_string(), to, &also))
+            .await
     }
 }

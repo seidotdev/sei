@@ -89,6 +89,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 |---|---|---|
 | `choose` | `harness`, `model?`, `effort?` | Run it on this coding CLI |
 | `projects` | `bind?`, `unbind?` | The projects that it works for |
+| `evidence` | `add?`, `remove?` | The projects where it may read what was handed in for a Goal that it leads, and nothing else |
 | `allow_dispatch` | `project_id`, `max_open`, `days`, `on?` | Let it start Tasks there by itself, at most so many at a time and for so long. `on` is a list such as `["codex", "claude:opus"]`; without it, this holds for what the Bot runs on now |
 | `allow_plugin_retry` | `project_id`, `days` | Let it have each paused work of a plugin there tried again once, for so long |
 | `allow_delegation` | `project_id`, `max_open`, `budget`, `runs?`, `days`, `on?` | Let the Sessions that work for it there have others look into something while they wait, so many at once and each within this budget. With `runs` these may also run things, in a sandbox |
@@ -124,7 +125,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.goals` | query | `workspace.read` * |  | The Goals that are open, with how far they are |
 | `work_item.create` | command | `automation.manage` * | `project_id`, `title`, … | Make a Task. See [below](#a-new-task) |
 | `work_item.edit` | command | `automation.manage` * | `work_item_id`, `title?`, `objective?`, `done_when?`, `ongoing?`, `review?`, `verify?`, `repair_attempts?` | Change its text, whether it goes on until you end it, or whether it needs a review. A run that is under way keeps the old one |
-| `work_item.update` | command | `automation.manage` * | `work_item_id`, `depends_on?`, `not_depends_on?`, `goal_id?`, `max_open?`, `max_drafts?`, `budget?`, `share_results?` | Change what it waits for, belongs to or may cost |
+| `work_item.update` | command | `automation.manage` * | `work_item_id`, `depends_on?`, `not_depends_on?`, `goal_id?`, `max_open?`, `max_drafts?`, `budget?`, `share_results?`, `no_goal?` | Change what it waits for, belongs to or may cost. With a check, `goal_id` is the Goal it watches for from now on. `no_goal` lets a Goal without an end leave what it is a part of, and goes with nothing else |
 | `work_item.copy` | command | `automation.manage` * | `work_item_id`, `title?`, `draft?` | New work with the same text |
 | `session.continue` | command | `automation.manage` * | `target`, `content`, `title?`, `goal_id?`, `done_when?`, `verify?`, `repair_attempts?`, `new_session?`, `same_session?`, `dry_run?` | Make a Task that goes on from one that is done. `target` is that Task or its Session. `goes_on` in the answer has the `session_id` it goes on in, or says `because` of what it gets a new one. With `dry_run` nothing is made. Start it with `work_item.run_again`, with `on` set to `goes_on.from` if `goes_on.undelivered` is true |
 | `work_item.promote` | command | `automation.manage` * | `work_item_id` | Make a Task a Goal, with all that it has, also while it runs. It cannot be a Task again |
@@ -140,7 +141,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.unwatch` | command | `automation.manage` * | `duty_id` | End something that a Bot looks at later. A Task has these in `waits` |
 | `work_item.end` | command | `automation.manage` * | `work_item_id` | End a Goal that goes on until you end it |
 | `work_item.look` | command | `automation.manage` * | `work_item_id` | Say that you looked at a Goal that stands still |
-| `work_item.lead` | command | `automation.manage` * | `work_item_id`, `bot`, `seen?` | Give it to another Bot. Without `seen`, only look at what would move. With the `seen` of that answer, do it |
+| `work_item.lead` | command | `automation.manage` * | `work_item_id`, `bot`, `also?`, `seen?` | Give it to another Bot. Without `seen`, only look at what would move. With the `seen` of that answer, and the same `also`, do it. `also` lists parts with a Bot of their own that go along. Takes `workspace.read` for the Space as well |
 | `work_item.deliver` | command | `automation.manage` * | `work_item_id`, `repository?`, `to?` | Deliver the checked result to the main line, or to the branch `to` |
 | `work_item.failures` | query | `automation.manage` * | `work_item_id` | What the next run is told about earlier failures |
 | `work_item.note_failure` | command | `automation.manage` * | `work_item_id`, `failure_id`, `ignored?`, `says?` | Correct one of them, or leave it out |

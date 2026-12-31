@@ -190,6 +190,10 @@ pub(super) async fn change(
             bind: projects(params, "bind")?,
             unbind: projects(params, "unbind")?,
         },
+        Some("evidence") => BotChange::Evidence {
+            add: projects(params, "add")?,
+            remove: projects(params, "remove")?,
+        },
         Some("allow_dispatch") => BotChange::AllowDispatch {
             project_id: project_id(params)?,
             max_open: number("max_open")?,
@@ -271,7 +275,7 @@ pub(super) async fn change(
             shared.queues.send_replace(());
         }
         // It may have waited for something in a project that it has no more.
-        BotChange::Projects { .. } => {
+        BotChange::Projects { .. } | BotChange::Evidence { .. } => {
             // What that turn holds of it is not taken any further.
             if let Some(turn) = store.astray(bot.id).await?
                 && let Some(live) = shared.live.lock().unwrap().get(&bot.id)

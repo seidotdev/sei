@@ -130,6 +130,12 @@ pub enum Bot {
         /// Projects it may no longer work in. What runs there goes on.
         #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
         unbind: Vec<String>,
+        /// Projects where it may from now on read what was handed in for a Goal that it leads, and
+        /// nothing else.
+        #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
+        reads: Vec<String>,
+        #[arg(long, value_name = "PROJECT", value_delimiter = ',')]
+        no_reads: Vec<String>,
         /// Tasks in its charge whose history it may read from now on: messages, and what was
         /// run and what came of it. Without this it knows only a run's last words.
         #[arg(long, value_name = "TASK", value_delimiter = ',')]
@@ -508,16 +514,25 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             effort,
             bind,
             unbind,
+            reads,
+            no_reads,
             read_diary,
             no_read_diary,
         } => {
             by_a_person().map_err(fail)?;
-            let lists = [&bind, &unbind, &read_diary, &no_read_diary];
+            let lists = [
+                &bind,
+                &unbind,
+                &reads,
+                &no_reads,
+                &read_diary,
+                &no_read_diary,
+            ];
             let nothing = harness.is_none() && specialty.is_none();
             if nothing && lists.iter().all(|list| list.is_empty()) {
                 return Err((
                     2,
-                    "say what to change: --specialty, --harness, --bind, --unbind, --read-diary or --no-read-diary"
+                    "say what to change: --specialty, --harness, --bind, --unbind, --reads, --no-reads, --read-diary or --no-read-diary"
                         .into(),
                 ));
             }
@@ -532,6 +547,10 @@ pub async fn run(home: &Path, action: Bot) -> Done {
             }
             if !(bind.is_empty() && unbind.is_empty()) {
                 let params = json!({ "change": "projects", "bind": bind, "unbind": unbind });
+                change(home, &bot, params).await?;
+            }
+            if !(reads.is_empty() && no_reads.is_empty()) {
+                let params = json!({ "change": "evidence", "add": reads, "remove": no_reads });
                 change(home, &bot, params).await?;
             }
             if harness.is_some() {
@@ -838,6 +857,11 @@ fn show(bot: &Value) {
     dispatch(bot);
     for task in all(&bot["reads"]).filter_map(Value::as_str) {
         println!("  may read the history of {task}");
+    }
+    for project in all(&bot["evidence"]).filter_map(Value::as_str) {
+        println!(
+            "  may read what was handed in for its Goals in {project}, and nothing else there"
+        );
     }
 }
 

@@ -79,9 +79,6 @@ fn every_run_of_a_task_uses_its_session_and_a_fresh_start_tells_the_model_nothin
     let (dir, project, log, _up) = ready();
     let dir = dir.path();
     let goal = create(dir, &project, &["--kind", "goal", "Ship it"]);
-    let (code, _, said) = run(dir, &goal, &[]);
-    assert_eq!(code, 1, "{said}");
-    assert!(said.contains("a Goal groups Tasks"), "{said}");
 
     // Its check fails once, is repaired in the same run, and the run is completed.
     let objective = format!("Never print {SECRET}. fake:count");
@@ -102,6 +99,9 @@ fn every_run_of_a_task_uses_its_session_and_a_fresh_start_tells_the_model_nothin
             "Count",
         ],
     );
+    let (code, _, said) = run(dir, &goal, &[]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("split up"), "{said}");
     let (code, result, said) = run(dir, &task, &[]);
     assert_eq!(code, 0, "{said}");
     assert_eq!(result["run"]["outcome"], "completed", "{result}");
@@ -1017,6 +1017,77 @@ fn another_bot_leads_a_task_while_it_runs_once_you_saw_what_goes_over() {
     let mut bots = bots.as_array().unwrap().iter();
     let release = bots.find(|bot| bot["slug"] == "release").unwrap();
     assert_eq!(board[0]["bot_id"], release["id"]);
+}
+
+#[test]
+fn a_goal_goes_over_with_the_parts_you_name_and_lets_go_of_what_never_ends() {
+    let (dir, project, _log, _up) = ready();
+    let dir = dir.path();
+    let good = |args: &[&str]| {
+        let out = sei(dir, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    for bot in ["@release", "@tester"] {
+        let new = ["bot", "create", bot, "--specialty", "Releases."];
+        good(&[&new[..], &["--harness", "codex", "--projects", &project]].concat());
+    }
+    let on_board = |id: &str| {
+        let board: Value = serde_json::from_str(&good(&["tasks", "board", "--json"])).unwrap();
+        let mut all = board.as_array().unwrap().iter();
+        all.find(|one| one["id"] == id).unwrap().clone()
+    };
+    let lead = |id: &str| on_board(id)["bot_id"].clone();
+    let hand = |id: &str, bot: &str, also: &[&str]| {
+        let look = [&["tasks", "lead", id, bot], also].concat();
+        let shown = good(&look);
+        let seen = shown.trim().rsplit(' ').next().unwrap().to_owned();
+        good(&[&look[..], &["--seen", &seen]].concat());
+        shown
+    };
+    let goal = create(dir, &project, &["Ship it", "--kind", "goal"]);
+    let part = create(dir, &project, &["Test it", "--goal", &goal]);
+    hand(&part, "@tester", &[]);
+    let tester = lead(&part);
+
+    // It says what stays behind, and the code of the one is not that of the other.
+    let shown = hand(&goal, "@release", &[]);
+    assert!(shown.contains("--also") && shown.contains(&part), "{shown}");
+    let release = lead(&goal);
+    assert_ne!(release, tester);
+    assert_eq!(lead(&part), tester);
+    hand(&goal, "@tester", &[]);
+    hand(&goal, "@release", &["--also", &part]);
+    assert_eq!(lead(&part), release);
+
+    // A Goal without an end leaves the one that ends, and then that one can be over.
+    let args = ["Watch it", "--kind", "goal", "--ongoing", "--goal", &goal];
+    let watch = create(dir, &project, &args);
+    good(&["tasks", "cancel", &part]);
+    let out = sei(dir, "hang", &["tasks", "complete", &goal]);
+    assert!(
+        text(&out.stderr).contains("--no-goal"),
+        "{}",
+        text(&out.stderr)
+    );
+    good(&["tasks", "update", &watch, "--no-goal"]);
+    let watch = on_board(&watch);
+    assert_eq!(
+        (&watch["goal_id"], &watch["bot_id"]),
+        (&Value::Null, &release)
+    );
+
+    let status = || good(&["bot", "status", "release"]);
+    good(&[
+        "bot", "set", "@release", "--unbind", &project, "--reads", &project,
+    ]);
+    assert!(
+        status().contains("may read what was handed in"),
+        "{}",
+        status()
+    );
+    good(&["bot", "set", "@release", "--no-reads", &project]);
+    assert!(!status().contains("may read what was handed in"));
 }
 
 #[test]

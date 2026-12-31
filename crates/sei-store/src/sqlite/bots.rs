@@ -13,7 +13,7 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     store::{
         BotChange, BotDraft, BotPlan, BotStore, BotView, Choice, DispatchGrant, Finding, Lane,
-        LookInto, Proposal, Proposed, RunReport, StoreCaller, StoreResult,
+        LedElsewhere, LookInto, Proposal, Proposed, RunReport, StoreCaller, StoreResult,
     },
 };
 use serde_json::{Value, json};
@@ -144,6 +144,7 @@ fn views(db: &Connection, only: Option<&str>) -> Result<Vec<BotView>> {
                     restart: upkeep::permission(db, &id)?,
                     proposals: proposals(db, &id)?,
                     reads: reads(db, &id)?,
+                    evidence: evidence(db, &id)?,
                     id: id.parse().map_err(|_| StoreError::Reconcile)?,
                     slug,
                     title,
@@ -221,6 +222,15 @@ fn reads(db: &Connection, bot: &str) -> Result<Vec<WorkItemId>> {
         .collect()
 }
 
+fn evidence(db: &Connection, bot: &str) -> Result<Vec<ProjectId>> {
+    let mut query = db.prepare_cached(
+        "SELECT e.project_id FROM bot_evidence e JOIN projects p ON p.id=e.project_id AND p.deleted_at IS NULL WHERE e.bot_id=? ORDER BY 1",
+    )?;
+    let ids = query.query_map([bot], |r| r.get::<_, String>(0))?;
+    ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
+        .collect()
+}
+
 /// The agent somewhere else that this Bot stands for, by its name in the configuration.
 pub(super) fn stands_for(db: &Connection, bot: &str) -> Result<Option<String>> {
     let choice: Option<Option<String>> = db
@@ -274,7 +284,7 @@ pub(super) fn create(
     )?;
     memory::specialty(tx, &id, new.specialty.trim(), &json!({}))?;
     for project in &new.projects {
-        bind(tx, &id, *project)?;
+        bind(tx, "bot_projects", &id, *project)?;
     }
     session::receipt(tx, &caller, &new.idempotency_key, CREATE, &digest, &id)?;
     view(tx, &id)
@@ -319,7 +329,8 @@ pub(super) fn fits(tx: &Transaction<'_>, new: &BotDraft) -> Result<()> {
     Ok(())
 }
 
-fn bind(tx: &Transaction<'_>, bot: &str, project: ProjectId) -> Result<()> {
+/// Put the project on one of the lists that a Bot has.
+fn bind(tx: &Transaction<'_>, list: &str, bot: &str, project: ProjectId) -> Result<()> {
     let known = tx
         .prepare_cached("SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL")?
         .exists([project.to_string()])?;
@@ -327,9 +338,7 @@ fn bind(tx: &Transaction<'_>, bot: &str, project: ProjectId) -> Result<()> {
         return Err(StoreError::CannotRun("there is no such project"));
     }
     tx.execute(
-        &format!(
-            "INSERT OR IGNORE INTO bot_projects(bot_id,project_id,created_at) VALUES(?,?,{NOW})"
-        ),
+        &format!("INSERT OR IGNORE INTO {list}(bot_id,project_id,created_at) VALUES(?,?,{NOW})"),
         (bot, project.to_string()),
     )?;
     Ok(())
@@ -495,7 +504,24 @@ pub(super) fn change(
                 return Err(ONLY_TALKS);
             }
             for project in to {
-                bind(tx, &id, *project)?;
+                bind(tx, "bot_projects", &id, *project)?;
+            }
+        }
+        BotChange::Evidence { add, remove } => {
+            if before.role == sei_types::schema::BotRole::SpaceCoordinator {
+                return Err(StoreError::CannotRun("@sei works in all projects anyway"));
+            }
+            for project in remove {
+                tx.execute(
+                    "DELETE FROM bot_evidence WHERE bot_id=? AND project_id=?",
+                    (&id, project.to_string()),
+                )?;
+            }
+            if !add.is_empty() && stands_for(tx, &id)?.is_some() {
+                return Err(ONLY_TALKS);
+            }
+            for project in add {
+                bind(tx, "bot_evidence", &id, *project)?;
             }
         }
         BotChange::AllowDispatch {
@@ -995,6 +1021,11 @@ impl BotStore for StorePool {
         answer: std::result::Result<String, String>,
     ) -> StoreResult<()> {
         self.queued(move |tx| upkeep::looked(tx, gate, &answer))
+            .await
+    }
+
+    async fn led_elsewhere(&self, bot: AgentId) -> StoreResult<Vec<LedElsewhere>> {
+        self.reading(move |db| super::results::led_elsewhere(db, &bot.to_string()))
             .await
     }
 

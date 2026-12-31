@@ -547,6 +547,9 @@ pub(super) fn attach(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()>
 
 /// Let what stands alone, or directly in a Goal, work towards `goal` from now on.
 pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
+    if patrols::moved(tx, root, goal)? {
+        return Ok(());
+    }
     const TREE: &str = "WITH RECURSIVE tree(id) AS (SELECT w.id UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id)";
     refuse(against(
         tx,
@@ -633,7 +636,9 @@ pub(super) fn undeliverable(db: &Connection, id: &str) -> Result<Option<&'static
             (
                 &format!(
                     "EXISTS({})",
-                    child("c.lifecycle NOT IN ('completed','archived')")
+                    child(
+                        "c.lifecycle NOT IN ('completed','archived') AND c.plan_status<>'rejected'"
+                    )
                 ),
                 "a part of this Task is still open",
             ),
@@ -670,6 +675,23 @@ pub(super) fn unchecked(db: &Connection, id: &str) -> Result<bool> {
 /// Somebody has seen what the Task delivered, and accepts it. `seen`: they were shown that its
 /// check did not pass on this, if so.
 fn complete(tx: &Transaction<'_>, id: &str, seen: bool) -> Result<()> {
+    refuse(against(
+        tx,
+        id,
+        &[
+            (
+                "w.kind='goal' AND w.lifecycle='open' AND EXISTS(SELECT 1 FROM work_items c WHERE c.goal_id=w.id AND c.execution_mode='wake_bot' AND c.lifecycle='open')",
+                "a check still watches for this Goal; move it to one that goes on with `sei tasks update <check-id> --goal`, or begin \
+                 nothing new with `sei tasks end`, which ends it",
+            ),
+            (
+                &format!("w.lifecycle='open' AND EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND c.lifecycle='open'
+                   AND c.plan_status='ready' AND {})", ONGOING.replace("w.", "c.")),
+                "a Goal in it goes on without an end; let that go on by itself with `sei tasks update <goal-id> --no-goal`, or end \
+                 it with `sei tasks end`",
+            ),
+        ],
+    )?)?;
     if against(tx, id, &[(&groups(), "")])?.is_some() {
         return review::complete_goal(tx, id, seen);
     }
@@ -801,7 +823,7 @@ fn cancel_some(tx: &Transaction<'_>, root: &str) -> Result<CancelProgress> {
         .prepare(&format!(
             "{TREE} SELECT w.id,({open}) FROM tree JOIN work_items w ON w.id=tree.id
              WHERE {UNDONE} AND NOT EXISTS({running}) AND NOT EXISTS(SELECT 1 FROM work_items c
-               WHERE c.parent_id=w.id AND c.lifecycle NOT IN ('completed','archived')) LIMIT {AT_ONCE}"
+               WHERE c.parent_id=w.id AND c.lifecycle NOT IN ('completed','archived') AND c.plan_status<>'rejected') LIMIT {AT_ONCE}"
         ))?
         .query_map([root], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -890,6 +912,7 @@ pub(super) fn change(
         WorkItemChange::Lead { .. } => "work_item.lead",
         WorkItemChange::Edit(_) => "work_item.edit",
         WorkItemChange::Promote => "work_item.promote",
+        WorkItemChange::Alone => "work_item.alone",
         WorkItemChange::Update { .. } => "work_item.update",
     };
     if key.trim().is_empty() {
@@ -963,7 +986,10 @@ pub(super) fn change(
             }
             WorkItemChange::Edit(new) => super::wording::edit(tx, &id, new)?,
             WorkItemChange::Promote => super::wording::promote(tx, &id)?,
-            WorkItemChange::Lead { to, seen } => super::lead::hand_over(tx, &id, *to, seen)?,
+            WorkItemChange::Lead { to, seen, also } => {
+                super::lead::hand_over(tx, &id, *to, seen, also)?;
+            }
+            WorkItemChange::Alone => super::lead::alone(tx, &id)?,
             WorkItemChange::Seen => {
                 tx.execute(
                     "UPDATE work_items SET notify_on_done=0 WHERE id=? AND lifecycle='completed'",

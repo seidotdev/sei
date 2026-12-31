@@ -316,6 +316,8 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                     `checked` is the check that Sei ran itself on what that run left, so it need \
                     not be run again. An open one also has what it is `for`, `asks_the_user` with what its \
                     agent waits for, and `found_so_far` with what that found, assumed or could not get at. \
+                    `parts_led_by_others` are parts of your Goals that another Bot has: that one follows them up, and you \
+                    only judge what they `handed_in` when you look at the whole. \
                     `needs` and `delivered` say what has to come first and what is on which branch already. \
                     `review` says what somebody without a part in it found, if anybody looked, and of a Goal \
                     of which `all_is_over` the `gaps` and the `version` for sei_check_whole. \

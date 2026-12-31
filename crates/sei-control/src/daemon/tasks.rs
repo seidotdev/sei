@@ -3,7 +3,7 @@
 use super::*;
 use crate::interaction::invalid;
 use crate::{cancel, verify::Gate};
-use sei_store::{DutyStore, FailureStore, FeedStore, TaskStore};
+use sei_store::{DeviceStore, DutyStore, FailureStore, FeedStore, TaskStore};
 use sei_types::{
     id::WorkItemId,
     schema::WorkItemKind,
@@ -374,15 +374,27 @@ pub(super) async fn change(
             WorkItemChange::Edit(new)
         }
         "work_item.lead" => {
+            // This says what all of the work is, so it is for who may read all of it.
+            if let Caller::Device(device) = shared.caller {
+                let all = GrantTarget::Space(shared.shared.store.space_id().await?);
+                if !terminal::sees(shared, device, all).await? {
+                    return Err(error(
+                        ErrorCode::ScopeForbidden,
+                        "this device may not see all of the work that would go over",
+                    ));
+                }
+            }
             let to = bots::one(shared, params["bot"].as_str().unwrap_or_default()).await?;
+            let also = items(params, "also")?;
             match params["seen"].as_str() {
                 Some(seen) => WorkItemChange::Lead {
                     to: to.id,
                     seen: seen.to_owned(),
+                    also,
                 },
                 // Only to look at. Nothing is changed by that.
                 None => {
-                    let plan = shared.store.led_by(id, to.id).await?;
+                    let plan = shared.store.led_by(id, to.id, also).await?;
                     let now = match plan.from {
                         Some(id) => Some(bots::one(shared, &id.to_string()).await?.slug),
                         None => None,
@@ -397,6 +409,28 @@ pub(super) async fn change(
         "work_item.allow" => WorkItemChange::Allow {
             days: limit("days")?,
         },
+        _ if params["no_goal"] == true => {
+            let with = [
+                "depends_on",
+                "not_depends_on",
+                "uses",
+                "not_uses",
+                "goal_id",
+                "max_open",
+                "max_drafts",
+                "budget",
+                "share_results",
+            ];
+            let given = |name: &&str| match &params[*name] {
+                Value::Null => false,
+                Value::Array(all) => !all.is_empty(),
+                _ => true,
+            };
+            if with.iter().any(given) {
+                return Err(invalid("no_goal goes with no other change"));
+            }
+            WorkItemChange::Alone
+        }
         _ => WorkItemChange::Update {
             depends_on: items(params, "depends_on")?,
             not_depends_on: items(params, "not_depends_on")?,

@@ -62,6 +62,9 @@ struct Sources {
     why: Option<String>,
     #[serde(default)]
     record: Record,
+    /// The Goals that it watched for before. What it suggested there counts as suggested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    was_in: Vec<String>,
 }
 
 /// How its suggestions fared, for as long as it says the same.
@@ -486,13 +489,13 @@ fn plain(text: &str) -> String {
 
 /// Only what names the same thing, in the same version, with the same to be done, is one piece of
 /// work. Anything less may be another one, however alike they sound.
-fn fingerprint(check: &Check, subject: &Subject) -> Result<Option<String>> {
+fn fingerprint(goal: &str, check: &Check, subject: &Subject) -> Result<Option<String>> {
     let all = [&subject.object, &subject.version, &subject.action].map(|text| plain(text));
     match all.iter().any(String::is_empty) {
         true => Ok(None),
         false => Ok(Some(canonical_content_sha256(&json!([
             "check",
-            check.goal,
+            goal,
             check.project,
             all
         ]))?)),
@@ -517,19 +520,25 @@ pub(super) fn suggest(
     let check = of(tx, of_check)?;
     graph::open_goal(tx, &check.goal)?;
     let same = match &found.subject {
-        Some(subject) => fingerprint(&check, subject)?,
+        Some(subject) => fingerprint(&check.goal, &check, subject)?,
         None => None,
     };
-    let known: Option<String> = match &same {
-        None => None,
-        Some(same) => tx
-            .query_row(
-                "SELECT id FROM work_items WHERE goal_id=? AND work_fingerprint=? ORDER BY created_at DESC,id DESC LIMIT 1",
-                (&check.goal, same),
-                |r| r.get(0),
-            )
-            .optional()?,
-    };
+    let mut known: Option<String> = None;
+    if let Some(subject) = &found.subject {
+        let was_in = sources(tx, of_check)?.was_in;
+        for goal in std::iter::once(&check.goal).chain(was_in.iter().rev()) {
+            known = tx
+                .query_row(
+                    "SELECT id FROM work_items WHERE goal_id=? AND work_fingerprint=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                    (goal, fingerprint(goal, &check, subject)?),
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if known.is_some() {
+                break;
+            }
+        }
+    }
     let suggested = match known {
         Some(known) => Suggested::Known(known),
         None if !found.urgent && sources(tx, of_check)?.record.quiet => return Ok(Suggested::Held),
@@ -586,7 +595,9 @@ pub(super) fn refused_before(db: &Connection, id: &str) -> Result<Option<serde_j
     let own: Subject = serde_json::from_str(&own)?;
     let mut query = db.prepare_cached(
         "SELECT title,updated_at,work_refs_json->'$.subject' FROM work_items
-         WHERE goal_id=? AND id<>? AND plan_status='rejected' AND work_refs_json->'$.subject' IS NOT NULL ORDER BY rowid DESC",
+         WHERE goal_id IN (SELECT ?1 UNION SELECT j.value FROM work_items c,json_each(c.work_refs_json,'$.was_in') j
+             WHERE c.goal_id=?1 AND c.execution_mode='wake_bot')
+           AND id<>?2 AND plan_status='rejected' AND work_refs_json->'$.subject' IS NOT NULL ORDER BY rowid DESC",
     )?;
     let all = query.query_map((goal, id), |r| {
         Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
@@ -739,6 +750,53 @@ fn stop(tx: &Transaction<'_>, which: &str, id: &str) -> Result<()> {
         [id],
     )?;
     Ok(())
+}
+
+/// Let the check watch for another Goal from now on. What it saw last, its times and what is still to
+/// be looked at go along; what it may start by itself does not. Returns whether it was a check.
+pub(super) fn moved(tx: &Transaction<'_>, id: &str, goal: &str) -> Result<bool> {
+    let is = tx
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND execution_mode='wake_bot'")?
+        .exists([id])?;
+    if !is {
+        return Ok(false);
+    }
+    let check = of(tx, id)?;
+    if check.goal == goal {
+        return Ok(true);
+    }
+    if let Some(why) = against(tx, id, &[("w.lifecycle<>'open'", "the check has ended")])? {
+        return Err(StoreError::CannotRun(why));
+    }
+    graph::open_goal(tx, goal)?;
+    let lead: Option<String> = tx.query_row(
+        "SELECT iif(o.owner_agent_id IS ?3,n.owner_agent_id,?3) FROM work_items o,work_items n WHERE o.id=?1 AND n.id=?2 AND n.plan_status='ready'",
+        (&check.goal, goal, &check.lead),
+        |r| r.get(0),
+    ).optional()?.flatten();
+    let lead = lead.ok_or(StoreError::CannotRun(
+        "that Goal is not approved yet or has no Bot, so nobody would look",
+    ))?;
+    if !bots::allows(tx, &lead, &check.project)? {
+        return Err(StoreError::CannotRun(
+            "the Bot of that Goal does not work in the project of this check",
+        ));
+    }
+    let mut kept = sources(tx, id)?;
+    kept.was_in.push(check.goal.clone());
+    keep(tx, id, &kept)?;
+    revoke(tx, id, "it watches for another Goal")?;
+    tx.execute(
+        &format!("UPDATE work_items SET goal_id=?2,owner_agent_id=?3,updated_at={NOW} WHERE id=?1"),
+        (id, goal, &lead),
+    )?;
+    duties::changed(
+        tx,
+        &check.goal,
+        "a check of it watches for another Goal now",
+    )?;
+    duties::changed(tx, goal, "what is watched for it")?;
+    Ok(true)
 }
 
 /// Give up a check. Returns whether it was one.

@@ -58,7 +58,7 @@ pub(super) fn of_turn(db: &Connection, turn: &str) -> Result<Option<String>> {
 }
 
 /// The projects of the work: for a Goal all that its Tasks are in.
-fn of_work(db: &Connection, item: &str) -> Result<BTreeSet<String>> {
+pub(super) fn of_work(db: &Connection, item: &str) -> Result<BTreeSet<String>> {
     let mut query = db.prepare_cached(
         "SELECT project_id FROM work_items WHERE id=?1 AND project_id IS NOT NULL
          UNION SELECT t.project_id FROM work_items t WHERE t.project_id IS NOT NULL AND t.plan_status='ready' AND t.id IN (
@@ -86,7 +86,7 @@ fn of_goal(db: &Connection, lead: &str, goal: &str) -> Result<Option<BTreeSet<St
         .exists((goal, lead))?;
     let all = of_work(db, goal)?;
     for project in &all {
-        if !leads || !bots::allows(db, lead, project)? {
+        if !leads || !reads(db, lead, project)? {
             return Ok(None);
         }
     }
@@ -141,9 +141,18 @@ pub(super) fn still(db: &Connection, bot: &str, scope: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether the Bot may read what work in this project handed in for a Goal that it leads.
+pub(super) fn reads(db: &Connection, bot: &str, project: &str) -> Result<bool> {
+    Ok(bots::allows(db, bot, project)?
+        || db
+            .prepare_cached("SELECT 1 FROM bot_evidence e JOIN projects p ON p.id=e.project_id AND p.deleted_at IS NULL WHERE e.bot_id=? AND e.project_id=?")?
+            .exists([bot, project])?)
+}
+
+/// One project alone is for whoever works there. Several are together only for a Goal.
 fn bound(db: &Connection, bot: &str, all: &BTreeSet<String>) -> Result<bool> {
     for project in all {
-        if !bots::allows(db, bot, project)? {
+        if !(bots::allows(db, bot, project)? || (all.len() > 1 && reads(db, bot, project)?)) {
             return Ok(false);
         }
     }
@@ -205,7 +214,7 @@ pub(super) fn asked(
         }
         About::Goal(goal) => {
             let all = of_goal(db, bot, &goal.to_string())?.ok_or(StoreError::CannotRun(
-                "a Bot reads all projects of a Goal together only if it leads that Goal and works in every one of them",
+                "a Bot reads all projects of a Goal together only if it leads that Goal, and works in every one of them or may read what is handed in there",
             ))?;
             serde_json::to_string(&all)?
         }
@@ -302,9 +311,11 @@ fn go(tx: &Transaction<'_>, turn: &str, goal: &str, project: &str) -> Result<()>
              message about that project",
         ));
     }
-    if of_goal(tx, &bot, goal)?.is_none_or(|all| !all.contains(project)) {
+    if of_goal(tx, &bot, goal)?.is_none_or(|all| !all.contains(project))
+        || !bots::allows(tx, &bot, project)?
+    {
         return Err(StoreError::CannotRun(
-            "name a Goal that you lead and one of its projects",
+            "name a Goal that you lead and one of its projects that you work in",
         ));
     }
     let there = serde_json::to_string(&[project])?;

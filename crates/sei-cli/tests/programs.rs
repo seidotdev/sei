@@ -295,8 +295,13 @@ fn a_copy_of_ours_is_there_for_as_long_as_something_needs_it() {
     held.wait().unwrap();
     // Whatever a removal left halfway goes with it.
     fs::create_dir(all.join(".gone-x")).unwrap();
-    tidy(&all).unwrap();
-    assert!(!one.exists() && !all.join(".gone-x").exists());
+    // Windows can hold a program for a moment after it ended. The next time gets it.
+    let until = Instant::now() + Duration::from_secs(20);
+    while one.exists() || all.join(".gone-x").exists() {
+        assert!(Instant::now() < until);
+        tidy(&all).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // A copy that somebody changed is none.
     let changed = kept(&here.new);
     here.done(changed.join(NAME), "c", &["daemon", "start"]);

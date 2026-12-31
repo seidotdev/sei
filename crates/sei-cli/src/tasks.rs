@@ -147,6 +147,10 @@ pub enum Tasks {
         id: String,
         /// The Bot, such as `@release`.
         bot: String,
+        /// A part that has a Bot of its own and is to go over as well. It then follows what it is a
+        /// part of again. Repeat for each.
+        #[arg(long, value_name = "ID")]
+        also: Vec<String>,
         /// The code from when you looked at what goes over. Without it nothing is changed.
         #[arg(long, value_name = "CODE")]
         seen: Option<String>,
@@ -172,6 +176,9 @@ pub enum Tasks {
         /// Let the Task, with its parts and Sessions, work towards this Goal, for good.
         #[arg(long)]
         goal: Option<String>,
+        /// Let a Goal without an end that is a part of another one go on by itself.
+        #[arg(long, conflicts_with_all = ["depends_on", "not_depends_on", "uses", "not_uses", "goal", "max_open", "max_drafts", "budget_usd", "budget_tokens", "no_budget", "share_results", "auto_pick"])]
+        no_goal: bool,
         /// For a Goal: how many of its Tasks may be open at once. It is 5 at first.
         #[arg(long, value_name = "N")]
         max_open: Option<u32>,
@@ -800,6 +807,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             uses,
             not_uses,
             goal,
+            no_goal,
             max_open,
             max_drafts,
             budget_usd,
@@ -819,7 +827,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 false => budget(budget_usd, budget_tokens),
             };
             let params = json!({ "work_item_id": id, "depends_on": depends_on,
-                "not_depends_on": not_depends_on, "uses": uses, "not_uses": not_uses, "goal_id": goal, "max_open": max_open,
+                "not_depends_on": not_depends_on, "uses": uses, "not_uses": not_uses, "goal_id": goal, "no_goal": no_goal, "max_open": max_open,
                 "max_drafts": max_drafts, "budget": budget, "share_results": share_results });
             change(home, "work_item.update", params).await
         }
@@ -848,11 +856,12 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         Tasks::Lead {
             id,
             bot,
+            also,
             seen,
             json,
         } => {
             by_a_person().map_err(fail)?;
-            let params = json!({ "work_item_id": id, "bot": bot, "seen": seen });
+            let params = json!({ "work_item_id": id, "bot": bot, "seen": seen, "also": also });
             if seen.is_some() {
                 return change(home, "work_item.lead", params).await;
             }
@@ -875,6 +884,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 let now = match (one["running"] == true, one["questions"].as_u64()) {
                     (_, Some(1..)) => "  waits for your answer",
                     (true, _) => "  running",
+                    _ if one["check"] == true => "  looks by itself",
                     _ => "",
                 };
                 println!(
@@ -883,10 +893,16 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     text(one, "kind"),
                     line(text(one, "title"))
                 );
+                if let Some(open @ 1..) = one["duties"].as_u64() {
+                    println!("      {open} of what came back is not dealt with yet");
+                }
+                for action in one["actions"].as_array().into_iter().flatten() {
+                    println!("      {}", line(action.as_str().unwrap_or("?")));
+                }
             }
             for one in plan["stays"].as_array().into_iter().flatten() {
                 println!(
-                    "  has a lead of its own, and keeps it: {}",
+                    "  has a lead of its own, and keeps it unless you add --also: {}",
                     one.as_str().unwrap_or("?")
                 );
             }
@@ -894,7 +910,11 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 "It runs on {}, and sees how far they are and what they delivered. It cannot read the history of their Sessions unless you allow that.\nWhat you allowed the Bot before does not go along.",
                 text(&plan["runs_on"], "provider")
             );
-            println!("sei tasks lead {id} {bot} --seen {}", text(&plan, "seen"));
+            let also: String = also.iter().map(|id| format!(" --also {id}")).collect();
+            println!(
+                "sei tasks lead {id} {bot}{also} --seen {}",
+                text(&plan, "seen")
+            );
             Ok(())
         }
         Tasks::Approve { tasks, seen } => {

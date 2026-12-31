@@ -146,8 +146,18 @@ fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
     }
     let go = |grant_ref: String| -> Result<Permit> {
         let task = run.as_ref().map(|(task, _)| task.parse()).transpose();
+        // What it was allowed by fell away before it was sent. With another permission it is still
+        // the same action.
+        let again: Option<String> = tx
+            .query_row(
+                "SELECT operation_id FROM effect_receipts WHERE request_sha256=? AND agent_id=? AND run_id IS ? AND state='withdrawn'
+                 AND attempts=0 AND grant_ref IS NOT ? ORDER BY rowid DESC LIMIT 1",
+                (&digest, &agent, run.as_ref().map(|(_, run)| run), &grant_ref),
+                |r| r.get(0),
+            )
+            .optional()?;
         Ok(Permit::Go(Box::new(EffectIntent {
-            operation_id: wish.operation_id.clone(),
+            operation_id: again.unwrap_or_else(|| wish.operation_id.clone()),
             agent_id: wish.agent_id,
             task_id: task.map_err(|_| StoreError::Reconcile)?,
             run_id: run.as_ref().map(|(_, run)| run.clone()),
@@ -162,7 +172,7 @@ fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
     }
     let asked: Option<(String, String)> = tx
         .query_row(
-            "SELECT id,status FROM gates g WHERE agent_id=? AND payload_json->>'$.request_sha256'=?
+            "SELECT id,status FROM gates g WHERE agent_id=? AND payload_json->>'$.request_sha256'=? AND status<>'expired'
              AND NOT EXISTS(SELECT 1 FROM effect_receipts e WHERE e.grant_ref=g.id) ORDER BY rowid DESC LIMIT 1",
             [&agent, &digest],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -211,6 +221,25 @@ fn intend(tx: &Transaction<'_>, new: &EffectIntent) -> Result<EffectView> {
     if let Some(prior) = prior {
         if prior != (digest, new.agent_id.to_string(), task, new.run_id.clone()) {
             return Err(StoreError::KeyConflict);
+        }
+        // Withdrawn, it was never sent. The permission before is used up by that.
+        let before: Option<Option<String>> = tx
+            .query_row(
+                "SELECT grant_ref FROM effect_receipts WHERE operation_id=? AND state='withdrawn' AND attempts=0 AND grant_ref IS NOT ?",
+                (&new.operation_id, &new.grant_ref),
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(before) = before {
+            tx.execute(
+                "UPDATE gates SET status='expired' WHERE id=? AND status='approved'",
+                [before],
+            )?;
+            tx.execute(
+                &format!("UPDATE effect_receipts SET state='pending',grant_ref=?,last_error=NULL,updated_at={NOW} WHERE operation_id=?"),
+                (&new.grant_ref, &new.operation_id),
+            )?;
+            allowed(tx, &new.operation_id)?;
         }
         return at(tx, &new.operation_id);
     }

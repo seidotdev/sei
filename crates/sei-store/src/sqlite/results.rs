@@ -2,15 +2,16 @@
 //! came of. Another one sees it only while the user shares it and lets this project's agents read;
 //! the search index only suggests what may match, and every answer is made from the rows here.
 use super::{
-    Result, StoreError, StorePool, bots, bots::IN_SCOPE, brief, feed, inputs, project::NOW, ways,
+    Result, StoreError, StorePool, bots, bots::IN_SCOPE, brief, feed, inputs, project::NOW, scope,
+    ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{PhysicalSessionId, ProjectId},
     sanitize::canonical_content_sha256,
     store::{
-        Cited, FeedCard, HandedIn, NewFinding, OwnedResult, ResultPage, ResultStore, Shared,
-        SharedResult, Sharing, StoreCaller, StoreResult,
+        Cited, FeedCard, HandedIn, LedElsewhere, NewFinding, OwnedResult, ResultPage, ResultStore,
+        Shared, SharedResult, Sharing, StoreCaller, StoreResult,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -184,6 +185,73 @@ pub(super) fn found(db: &Connection, bot: &str) -> Result<Vec<(String, (String, 
         }));
     }
     Ok(found)
+}
+
+/// Most parts, and most results of one, that a Bot is shown of what others lead.
+const PARTS: usize = 50;
+
+/// What is a part of a Goal of the Bot but has another lead. It sees what these handed in, where it
+/// works or may read just that, and nothing of any other project, not even that there is something.
+pub(super) fn led_elsewhere(db: &Connection, bot: &str) -> Result<Vec<LedElsewhere>> {
+    let mut query = db.prepare_cached(&format!(
+        "WITH RECURSIVE down(goal,id,its) AS (
+           SELECT id,id,1 FROM work_items WHERE owner_agent_id=?1 AND kind='goal' AND lifecycle='open' AND plan_status='ready'
+           UNION SELECT d.goal,c.id,c.owner_agent_id IS ?1 FROM down d JOIN work_items c ON c.parent_id=d.id WHERE d.its)
+         SELECT w.id,min(down.goal),w.kind,iif({OUTSIDE},NULL,w.title),w.project_id,a.slug,w.lifecycle
+         FROM down JOIN work_items w ON w.id=down.id LEFT JOIN agents a ON a.id=w.owner_agent_id
+         WHERE NOT down.its AND w.plan_status='ready' GROUP BY w.id ORDER BY w.id DESC"
+    ))?;
+    let parts = query.query_map([bot], |r| {
+        Ok(LedElsewhere {
+            id: r.get(0)?,
+            goal: r.get(1)?,
+            kind: r.get(2)?,
+            title: r.get(3)?,
+            project_id: r.get(4)?,
+            lead: r.get(5)?,
+            lifecycle: r.get(6)?,
+            results: Vec::new(),
+        })
+    })?;
+    let hidden = ways::hidden(db, "")?;
+    let may = |project: &Option<String>| match project {
+        Some(project) => scope::reads(db, bot, project),
+        None => Ok(true),
+    };
+    let mut all = Vec::new();
+    for part in parts {
+        let mut part = part?;
+        if hidden.contains(&part.id) || !may(&part.project_id)? {
+            continue;
+        }
+        let mut inner = db.prepare_cached(&format!(
+            "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id)
+             SELECT w.id,w.project_id,w.artifacts_json FROM tree JOIN work_items w ON w.id=tree.id
+             WHERE w.lifecycle='completed' AND w.artifacts_json IS NOT NULL AND NOT {OUTSIDE} ORDER BY w.updated_at DESC,w.id"
+        ))?;
+        let kept = inner.query_map([&part.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        for one in kept {
+            let (id, project, entries) = one?;
+            if part.results.len() == CITED || hidden.contains(&id) || !may(&project)? {
+                continue;
+            }
+            let last = parse(entries)?
+                .into_iter()
+                .rev()
+                .find(|e| e.kind == "report");
+            part.results.extend(
+                last.filter(Entry::stands)
+                    .map(|e| (e.reference(), e.title, e.summary)),
+            );
+        }
+        all.push(part);
+        if all.len() == PARTS {
+            break;
+        }
+    }
+    Ok(all)
 }
 
 pub(super) struct Holder {
