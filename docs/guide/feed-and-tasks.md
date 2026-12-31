@@ -215,7 +215,13 @@ There are three ways, and in each of them the Task keeps its ID, its parts, its 
 - **Add a Goal above it:** `sei tasks create --kind goal --from-task <task-id>`. The Goal has its own ID.
 - **Put it into a Goal that is there already:** `sei tasks update <task-id> --goal <goal-id>`. It can go on to another Goal later. A Goal goes into another one in the same way.
 
-Sei checks the whole tree, including access, budget, available slots and Session context. If any part does not fit, nothing changes. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
+Sei checks the whole tree, including access, budget, available slots and Session context. If any part does not fit, nothing changes. To move work from one Goal to another, three things have to hold:
+
+- **The same Bot leads both,** or you named a Bot for what moves. Otherwise Sei asks you to [hand it over](./bots-and-sessions.md#hand-work-to-another-bot) first, which shows you all that goes along.
+- **Nothing above it is stopped or set aside,** because it would go on in the other Goal.
+- **If a Goal above it has a budget,** what moves has one of its own, or each of its parts has.
+
+In another Goal, or once you made a Goal of it, the next run gets a new Session, because the old one knows what is no matter of that Goal. A Task that was in no Goal keeps its Session when it joins its first one, and trying a failed run again always stays in the same one. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
 
 ### Goals in Goals
 

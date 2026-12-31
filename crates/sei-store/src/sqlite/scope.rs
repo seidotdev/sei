@@ -2,12 +2,13 @@
 //! owner, but what it reads in one project does not go along into another. So each of its turns has a
 //! scope from before anything is loaded: no project, one, or all of a Goal that it leads. A turn is
 //! given only what was said in turns whose scope is within its own, and goes on only in a native session of
-//! exactly its own.
+//! exactly its own. What a Bot may only see handed in for a Goal is marked as that, so a turn for the Goal
+//! never gets what was said in one that held all of that project.
 use super::{Result, StoreError, StorePool, bots, memory, queue};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, EventId, PhysicalSessionId, ProjectId, WorkItemId},
-    store::{About, QueueEntry, QueueInput, ScopeStore, StoreResult, Within},
+    store::{About, Held, QueueEntry, QueueInput, ScopeStore, StoreResult, Within},
 };
 use std::collections::BTreeSet;
 
@@ -29,7 +30,7 @@ pub(super) fn held(turn: &str, within: &str) -> String {
 pub(super) fn text(within: &Within) -> Result<Option<String>> {
     Ok(match within {
         Some(all) => Some(serde_json::to_string(
-            &all.iter().map(ToString::to_string).collect::<BTreeSet<_>>(),
+            &all.iter().copied().collect::<BTreeSet<_>>(),
         )?),
         None => None,
     })
@@ -74,21 +75,51 @@ pub(super) fn shows(db: &Connection, within: Option<&str>, item: &str) -> Result
     let Some(within) = within else {
         return Ok(true);
     };
-    let within: BTreeSet<String> = serde_json::from_str(within)?;
-    Ok(of_work(db, item)?.is_subset(&within))
+    let within: BTreeSet<Held> = serde_json::from_str(within)?;
+    let own: Option<String> = db
+        .query_row(
+            "SELECT project_id FROM work_items WHERE id=?",
+            [item],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(own) = own
+        && !within.contains(&all_of(&own)?)
+    {
+        return Ok(false);
+    }
+    Ok(of_work(db, item)?.is_subset(&projects(&within)))
+}
+
+fn all_of(project: &str) -> Result<Held> {
+    Ok(Held::All(
+        project.parse().map_err(|_| StoreError::Reconcile)?,
+    ))
+}
+
+fn projects(within: &BTreeSet<Held>) -> BTreeSet<String> {
+    (within.iter())
+        .map(|held| held.project().to_string())
+        .collect()
 }
 
 /// What `lead` may read together for this Goal: all of its projects, if it leads the Goal and works in
-/// every one of them.
-fn of_goal(db: &Connection, lead: &str, goal: &str) -> Result<Option<BTreeSet<String>>> {
+/// every one of them or may read what is handed in there.
+fn of_goal(db: &Connection, lead: &str, goal: &str) -> Result<Option<BTreeSet<Held>>> {
     let leads = db
         .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND kind='goal' AND lifecycle='open' AND owner_agent_id=?")?
         .exists((goal, lead))?;
-    let all = of_work(db, goal)?;
-    for project in &all {
-        if !leads || !reads(db, lead, project)? {
+    let mut all = BTreeSet::new();
+    for project in of_work(db, goal)? {
+        if !leads || !reads(db, lead, &project)? {
             return Ok(None);
         }
+        let held = all_of(&project)?;
+        all.insert(match bots::allows(db, lead, &project)? {
+            true => held,
+            false => Held::HandedIn(held.project()),
+        });
     }
     Ok(leads.then_some(all))
 }
@@ -110,7 +141,9 @@ pub(super) fn to_wake(db: &Connection, lead: &str, item: &str) -> Result<Option<
     };
     let own = match whole {
         Some(whole) => whole,
-        None => of_work(db, item)?,
+        None => (of_work(db, item)?.iter())
+            .map(|project| all_of(project))
+            .collect::<Result<_>>()?,
     };
     let own = serde_json::to_string(&own)?;
     Ok(Some(Some(own).filter(|own| {
@@ -121,10 +154,11 @@ pub(super) fn to_wake(db: &Connection, lead: &str, item: &str) -> Result<Option<
 
 /// Whether `bot` may have all of this in one context now.
 pub(super) fn still(db: &Connection, bot: &str, scope: &str) -> Result<bool> {
-    let all: BTreeSet<String> = serde_json::from_str(scope)?;
+    let all: BTreeSet<Held> = serde_json::from_str(scope)?;
     if !bound(db, bot, &all)? {
         return Ok(false);
     }
+    let all = projects(&all);
     if all.len() < 2 {
         return Ok(true);
     }
@@ -149,10 +183,15 @@ pub(super) fn reads(db: &Connection, bot: &str, project: &str) -> Result<bool> {
             .exists([bot, project])?)
 }
 
-/// One project alone is for whoever works there. Several are together only for a Goal.
-fn bound(db: &Connection, bot: &str, all: &BTreeSet<String>) -> Result<bool> {
-    for project in all {
-        if !(bots::allows(db, bot, project)? || (all.len() > 1 && reads(db, bot, project)?)) {
+/// Each still as much as it was.
+fn bound(db: &Connection, bot: &str, all: &BTreeSet<Held>) -> Result<bool> {
+    for held in all {
+        let project = held.project().to_string();
+        let may = match held {
+            Held::All(_) => bots::allows(db, bot, &project)?,
+            Held::HandedIn(_) => reads(db, bot, &project)?,
+        };
+        if !may {
             return Ok(false);
         }
     }
@@ -254,7 +293,7 @@ fn within(tx: &Transaction<'_>, turn: &str, named: &[String]) -> Result<Within> 
     let Some(scope) = of_turn(tx, turn)? else {
         return Ok(None);
     };
-    let all: BTreeSet<String> = serde_json::from_str(&scope)?;
+    let all: BTreeSet<Held> = serde_json::from_str(&scope)?;
     // It was taken away while the turn ran.
     if !bound(tx, &bot, &all)? {
         return Err(StoreError::CannotRun(
@@ -282,7 +321,7 @@ fn within(tx: &Transaction<'_>, turn: &str, named: &[String]) -> Result<Within> 
             .optional()?;
         let fine = match (work, of) {
             (Some(work), _) => shows(tx, Some(&scope), &work)?,
-            (None, Some(project)) => all.contains(&project),
+            (None, Some(project)) => all.contains(&all_of(&project)?),
             (None, None) => true,
         };
         if !fine {
@@ -311,9 +350,8 @@ fn go(tx: &Transaction<'_>, turn: &str, goal: &str, project: &str) -> Result<()>
              message about that project",
         ));
     }
-    if of_goal(tx, &bot, goal)?.is_none_or(|all| !all.contains(project))
-        || !bots::allows(tx, &bot, project)?
-    {
+    let there = all_of(project)?;
+    if of_goal(tx, &bot, goal)?.is_none_or(|all| !all.contains(&there)) {
         return Err(StoreError::CannotRun(
             "name a Goal that you lead and one of its projects that you work in",
         ));

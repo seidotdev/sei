@@ -29,14 +29,14 @@ use sei_types::{
         ChannelEvent, Choice, ConflictSide, ContextReset, CutPoint, DelegatedSession,
         DeliveryIntent, Destination, DiaryQuery, DraftChange, DraftEdit, DraftView, DueFlow,
         DutyWake, EffectClaim, EffectIntent, EventFact, FailureNote, FeedCard, Finding, GateAnswer,
-        GateAnswered, How, Incoming, InputOrigin, Judged, Lane, Maker, Most, Named, NewCall,
+        GateAnswered, Held, How, Incoming, InputOrigin, Judged, Lane, Maker, Most, Named, NewCall,
         NewEvent, NewFinding, NextPart, NextStep, PanelButton, PanelContent, PanelView, PartFact,
         PluginContent, ProjectRegistration, Proposal, Proposed, PurgeRequest, PurgeTarget,
         PushRegistration, PushState, QueueInput, RaceStart, ResultPage, Review, RoundEnd, Rule,
         RunRequest, RunStarted, Schedule, SessionDelegation, SessionResumption, SessionRewind,
         Shared, SharedResult, SliceReader, Stepped, StopScope, StoppedTurn, StoreCaller, Subject,
         Takeover, Tidied, Timing, Trial, TurnSettlement, Verdict, VerificationFact, Way, When,
-        Whole, Woken, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
+        Whole, Within, Woken, Wording, WorkItemChange, WorkItemDraft, WorkspaceCreate,
     },
 };
 use serde_json::{Value, json};
@@ -48,6 +48,11 @@ fn put_file(at: &std::path::Path, bytes: impl AsRef<[u8]>) {
     let _ = std::fs::remove_file(at);
     let mut file = sei_os::fs::create(at).unwrap();
     std::io::Write::write_all(&mut file, bytes.as_ref()).unwrap();
+}
+
+/// A context that holds all of these projects.
+fn held(of: impl IntoIterator<Item = ProjectId>) -> Within {
+    Some(of.into_iter().map(Held::All).collect())
 }
 
 /// A folder of a project. Nothing looks whether it is there.
@@ -7998,8 +8003,7 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
         [work, part, extra].map(leads),
         [(); 3].map(|()| two.to_string())
     );
-    // Whoever leads it now also has what is over: only its runs say who it was then.
-    assert_eq!(leads(closed), two.to_string());
+    assert_eq!(leads(closed), one.to_string());
     assert_eq!(block_on(s.pool.lead_of(session)).unwrap(), Some(two));
     let woken = s.wakes().unwrap();
     assert!(!woken.is_empty() && woken.iter().all(|wake| wake.lead == two));
@@ -12073,7 +12077,7 @@ mod beside_the_conversation {
         assert!(now.is_empty() && (14 * 60..18 * 60).contains(&next.unwrap()));
         assert_eq!(due(LATE).0, [bot]);
         assert!(due(LATE).0.is_empty(), "once a night");
-        let read = || block_on(s.pool.untidy(bot, Some(vec![s.a]))).unwrap();
+        let read = || block_on(s.pool.untidy(bot, held([s.a]))).unwrap();
         let tidy = |from, wishes| block_on(s.pool.tidy_memory(bot, from, wishes)).unwrap();
         let add = |text: &str, from: &str| json!({ "op": "add", "text": text, "from": from });
         let wishes = vec![
@@ -15151,7 +15155,7 @@ mod apart {
 
     fn sorted(mut all: Vec<ProjectId>) -> Within {
         all.sort_by_key(ToString::to_string);
-        Some(all)
+        held(all)
     }
 
     #[test]
@@ -15162,7 +15166,7 @@ mod apart {
         let (a, b) = (About::Project(s.a), About::Project(s.b));
 
         let turn = s.about(bot, "hello alpha", &a);
-        assert_eq!(s.of(&turn), Some(vec![s.a]));
+        assert_eq!(s.of(&turn), held([s.a]));
         s.rests_in(&turn, "ALPHA-FACT", "thread a");
         let turn = s.about(bot, "hello beta", &b);
         assert_eq!(
@@ -15274,7 +15278,7 @@ mod apart {
         }
         assert_eq!(
             s.of(&s.about(other, "x", &About::Same)),
-            Some(vec![s.b]),
+            held([s.b]),
             "it has only that one"
         );
         let whole = s.coordinator();
@@ -15332,7 +15336,7 @@ mod apart {
         // Nor does it go back there without being told.
         assert_eq!(
             block_on(s.pool.talks_about(bot, About::Same)).unwrap(),
-            Some(vec![s.b])
+            held([s.b])
         );
         // What came back there waits for somebody, and is not read by it.
         s.db()
@@ -15350,10 +15354,7 @@ mod apart {
             card.title
                 .contains("does not work in this project any more")
         }));
-        assert_eq!(
-            s.of(&s.about(bot, "and beta", &About::Same)),
-            Some(vec![s.b])
-        );
+        assert_eq!(s.of(&s.about(bot, "and beta", &About::Same)), held([s.b]));
     }
 
     #[test]
@@ -15386,7 +15387,7 @@ mod apart {
             } else {
                 s.b
             };
-            assert_eq!(s.of(&turn), Some(vec![of]));
+            assert_eq!(s.of(&turn), held([of]));
             seen.push(read[0].work_item_id.clone());
             s.dealt_with(&turn, &read);
             s.end(&turn, Outcome::Succeeded);
@@ -15403,7 +15404,7 @@ mod apart {
         let bot = s.create(&draft("tests", &[s.a, s.b])).unwrap().id;
         let (goal, _) = s.both(bot);
         let knows = |of: Vec<ProjectId>| -> Vec<String> {
-            let told = block_on(s.pool.memory_for(bot, Some(of))).unwrap();
+            let told = block_on(s.pool.memory_for(bot, held(of))).unwrap();
             told.notes.into_iter().map(|note| note.text).collect()
         };
         let turn = s.about(bot, "keep it", &About::Project(s.a));
@@ -15453,10 +15454,10 @@ mod apart {
         s.rests_in(&turn, "ok", "b");
         let parts = block_on(s.pool.tidied_apart(bot)).unwrap();
         assert!(
-            parts.contains(&Some(vec![s.a])) && parts.contains(&Some(vec![s.b])),
+            parts.contains(&held([s.a])) && parts.contains(&held([s.b])),
             "{parts:?}"
         );
-        let from = block_on(s.pool.untidy(bot, Some(vec![s.a]))).unwrap();
+        let from = block_on(s.pool.untidy(bot, held([s.a]))).unwrap();
         assert!(
             from.said.iter().all(|one| !one.text.contains("BETA")),
             "{:?}",
@@ -15482,7 +15483,7 @@ mod apart {
         assert_eq!((done.moved, done.refused.len()), (1, 1), "{done:?}");
         let left = block_on(s.pool.tidied_apart(bot)).unwrap();
         assert!(
-            !left.contains(&Some(vec![s.a])) && left.contains(&Some(vec![s.b])),
+            !left.contains(&held([s.a])) && left.contains(&held([s.b])),
             "{left:?}"
         );
     }
@@ -15515,7 +15516,7 @@ mod apart {
             .0;
         assert_eq!(
             (s.of(&turn), turn.resume_native_session_id.as_ref()),
-            (Some(vec![s.b]), None)
+            (held([s.b]), None)
         );
         assert!(!s.given(&turn).contains("ALPHA-FACT"));
         let sql = "SELECT count(*) FROM timeline_events WHERE physical_session_id=? AND actor_kind='user'";
@@ -18418,6 +18419,27 @@ mod talk {
     }
 
     #[test]
+    fn what_was_passed_on_is_never_what_somebody_else_hears_later() {
+        let t = three(None);
+        let s = &t.s;
+        let (_, next) = t.passes("how?");
+        s.replies(&next, "a zebra", &[]);
+        s.replies(&s.to_answer()[0], "it has a zebra", &[]);
+        s.news(&t.asker);
+        let before = |asked: &ToAnswer| asked.material["answered_before"].as_array().unwrap().len();
+        // Each time it comes from the same Bot, but nothing says for whom.
+        let (_, next) = t.passes("how, again?");
+        assert_eq!(before(&next), 0);
+        assert!(!next.material.to_string().contains("zebra"));
+        s.replies(&next, "a horse", &[]);
+        s.replies(&s.to_answer()[0], "it has a horse", &[]);
+        let own = s.turn(t.leads[1], "own", true);
+        s.utters(&own, &asks(t.leads[2], "and for me?")).unwrap();
+        let next = s.to_answer().remove(0);
+        assert_eq!((next.to, before(&next)), (t.leads[2], 0));
+    }
+
+    #[test]
     fn an_answer_says_what_is_newer_of_all_that_it_came_from() {
         let t = three(None);
         let s = &t.s;
@@ -18646,6 +18668,32 @@ mod graph {
         kept.sort();
         assert_eq!(plan.stays, kept, "only where each of these begins");
 
+        // What is over keeps whoever led it, and what is open below that goes along by itself.
+        let (over, under) = (s.piece(t, "over"), s.piece(t, "under"));
+        let below = s.piece(over, "below");
+        s.runs(under, "u1", Outcome::Succeeded);
+        let ended = "UPDATE work_items SET lifecycle='completed' WHERE id=?";
+        s.db().execute(ended, [over.to_string()]).unwrap();
+        let plan = s.hands(t, b);
+        let gone: Vec<_> = plan.moves.iter().map(|one| one.id.clone()).collect();
+        assert!(gone.contains(&below.to_string()));
+        assert!(
+            ![over, under]
+                .iter()
+                .any(|id| gone.contains(&id.to_string()))
+        );
+        assert_eq!(leads(&[over, under]), by(x, 2));
+        assert_eq!(leads(&[t, t1, below]), by(b, 3));
+        // Open again, it is led as all of that is.
+        let again = "UPDATE work_items SET lifecycle='open' WHERE id=?";
+        s.db().execute(again, [over.to_string()]).unwrap();
+        assert_eq!(
+            leads(&[over, below, under]),
+            [b, b, x].map(|id| id.to_string())
+        );
+        s.db().execute(ended, [over.to_string()]).unwrap();
+        s.db().execute(ended, [below.to_string()]).unwrap();
+
         // Any of them can go to another by itself, and what comes later follows it.
         s.hands(t, y);
         assert_eq!(leads(&[t, t1, s.piece(t, "T2")]), by(y, 3));
@@ -18865,17 +18913,43 @@ mod graph {
         let goes = |goal: WorkItemId| update(vec![], Some(goal), None);
         let x = s.bot("ex");
         s.hands(to, x);
+        // A move is no way round what a person looks at before a Bot gets something.
+        let a = s.led_by(unit);
+        assert!(why(s.set("unseen", unit, goes(to))).contains("another Bot leads that Goal"));
+        assert_eq!(
+            [unit, low].map(|id| s.led_by(id)),
+            [(); 2].map(|()| a.clone())
+        );
+        s.hands(unit, x);
+        // Nor out of what stops or limits it.
+        let stop = StopScope::Goal { goal_id: from };
+        block_on(s.pool.stop(&StoreCaller::Host, "stop", stop)).unwrap();
+        assert!(why(s.set("stopped", unit, goes(to))).contains("stopped"));
+        let sql = "UPDATE work_items SET estop_at=NULL WHERE id=?";
+        s.db().execute(sql, [from.to_string()]).unwrap();
+        let few = |tokens| {
+            let budget = sei_types::policy::Budget {
+                max_tokens_per_task: Some(tokens),
+                ..Default::default()
+            };
+            update(vec![], None, Some(budget))
+        };
+        s.set("few", from, few(1000)).unwrap();
+        assert!(why(s.set("limited", unit, goes(to))).contains("one of its own first"));
+        // What is above both holds as before.
+        let within = s.inner(from, "within");
+        s.set("in there", s.piece(from, "deeper"), goes(within))
+            .unwrap();
+        // It is split up, so its part has one.
+        s.set("own", low, few(100)).unwrap();
         s.set("go", unit, goes(to)).unwrap();
         for id in [unit, low] {
             assert_eq!(view_of(&s, id).goal_id, Some(to.to_string()));
-            assert_eq!(
-                s.led_by(id),
-                x.to_string(),
-                "it follows whoever leads it there"
-            );
+            assert_eq!(s.led_by(id), x.to_string());
         }
         assert!(why(s.set("part", low, goes(from))).len() > 1);
         // `from` itself can go into the other one, but not into what is in it.
+        s.hands(from, x);
         s.set("nest", from, goes(to)).unwrap();
         assert!(why(s.set("round", to, goes(from))).contains("part of itself"));
         // Its Tasks have places there of their own, and what it waits for cannot be what it is in.
@@ -19003,6 +19077,19 @@ mod graph {
         stale("its text");
         let run = s.run(t, "r1").unwrap();
         stale("it runs");
+        let better = Choice {
+            model: Some("better".into()),
+            ..codex()
+        };
+        s.change("better", x, BotChange::Choose(better)).unwrap();
+        stale("what the other runs on");
+        let check = s.check(g, "Releases", &["svc:repo:/releases"]);
+        stale("something is watched for it");
+        let allow = |days| WorkItemChange::Allow { days: Some(days) };
+        s.set("allow", check, allow(30)).unwrap();
+        stale("it may start work by itself");
+        s.set("longer", check, allow(60)).unwrap();
+        stale("and that was given once more");
         // How far it is changes nothing, nor what happens elsewhere.
         let before = seen();
         s.says(&run.session, "half of it is there");
@@ -19016,6 +19103,13 @@ mod graph {
         stale("it asks something");
         s.ran(run, Outcome::Failed);
         stale("it ran");
+        // The Bot of a part that was to go along is another one now.
+        let part = s.piece(g, "named");
+        s.hands(part, b);
+        let with = s.plans(g, x, &[part]).unwrap().seen;
+        s.hands(part, a);
+        assert!(why(s.takes(g, x, &[part], &with)).contains("changed since"));
+        last = seen();
 
         // Of two that looked at the same, one is in time.
         s.takes(g, x, &[], &last).unwrap();
@@ -19086,18 +19180,44 @@ mod graph {
         assert_eq!(s.lifecycle(there), "completed");
         let part = of(x).remove(0);
         assert_eq!((part.id, part.goal), (there.to_string(), g.to_string()));
-        assert!(
-            part.results[0].2.contains("The bridge holds."),
-            "{:?}",
-            part.results
-        );
+        // That is the end of what was said there. It sees that there is one, until it is shared.
+        assert_eq!(part.results[0].title, "SECRET NAME");
+        assert_eq!(part.results[0].project_id, Some(s.b.to_string()));
+        assert_eq!(part.results[0].summary, None);
+        let share = |on| WorkItemChange::Update {
+            share_results: Some(on),
+            depends_on: vec![],
+            not_depends_on: vec![],
+            uses: vec![],
+            not_uses: vec![],
+            goal_id: None,
+            max_open: None,
+            max_drafts: None,
+            budget: None,
+        };
+        let open = "UPDATE projects SET default_visibility='project_shared' WHERE id=?";
+        s.db().execute(open, [s.b.to_string()]).unwrap();
+        s.set("share", there, share(true)).unwrap();
+        s.set("share all", g, share(true)).unwrap();
+        let said = of(x)[0].results[0].summary.clone();
+        assert!(said.unwrap().contains("The bridge holds."));
+        s.set("keep", there, share(false)).unwrap();
         assert!(
             of(a).is_empty() && of(other).is_empty(),
             "it leads none of the rest"
         );
         let mail = |about: &About| s.queues(x, "how is it?", about);
         assert!(mail(&About::Project(s.b)).is_err());
+        // In a turn for all of it, that project is there only as what was handed in.
         let turn = s.about(x, "how is it?", &About::Goal(g));
+        let holds = || block_on((s.pool).within(turn.physical_session_id, vec![])).unwrap();
+        assert_eq!(holds(), Some(vec![Held::All(s.a), Held::HandedIn(s.b)]));
+        let both = Some(vec![Held::All(s.a), Held::All(s.b)]);
+        let its = |within: Within, of: WorkItemId| {
+            block_on((s.pool).work_within(within, vec![of.to_string()])).unwrap()
+        };
+        assert!(its(holds(), there).is_empty() && !its(holds(), t).is_empty());
+        assert!(!its(both, there).is_empty());
         assert!(s.propose(&turn, "c1", s.b, "mine now").is_err());
         let goes = |to| block_on((s.pool).go_to_project(turn.physical_session_id, g, to));
         assert!(goes(s.b).is_err());
@@ -19323,5 +19443,124 @@ mod graph {
         assert_eq!(because(g), None);
         s.hands(g, x);
         assert!(because(g).unwrap().contains("did not make it"));
+    }
+
+    #[test]
+    fn a_run_for_another_goal_than_before_gets_a_session_of_its_own() {
+        let s = space();
+        s.coordinator();
+        let g = s.goal("G");
+        let up = s.piece(g, "up");
+        let part = s.piece(up, "part");
+        let run = s.run(part, "r1").unwrap();
+        let (id, old) = (run.run_id.clone(), run.session.session_id);
+        s.ran(run, Outcome::Failed);
+        s.set("promote", up, WorkItemChange::Promote).unwrap();
+        // The same run goes on where it was.
+        let again = RunRequest {
+            idempotency_key: "retry".into(),
+            request: json!({}),
+            task_id: part,
+            revision: view_of(&s, part).revision,
+            workspace_id: None,
+            choice: None,
+            fresh_context: None,
+            reviewed: false,
+            retry: Some(id),
+            batch: None,
+            for_lead: false,
+            scheduled_at: None,
+            launch: json!({ "place": "here" }),
+        };
+        let run = block_on(s.pool.run_task(&StoreCaller::Host, &again)).unwrap();
+        assert_eq!(run.session.session_id, old);
+        s.ran(run, Outcome::Failed);
+        // Nobody says anew what it runs on.
+        let same = RunRequest {
+            idempotency_key: "r2".into(),
+            retry: None,
+            revision: view_of(&s, part).revision,
+            ..again
+        };
+        let run = block_on(s.pool.run_task(&StoreCaller::Host, &same)).unwrap();
+        let new = run.session.session_id;
+        assert_ne!(new, old, "what is in there was for the other Goal");
+        s.ran(run, Outcome::Failed);
+        let run = s.run(part, "r3").unwrap();
+        assert_eq!(run.session.session_id, new);
+        s.ran(run, Outcome::Failed);
+        assert_eq!(view_of(&s, part).session_id, Some(new));
+        let runs = "SELECT count(*) FROM runs WHERE task_id=?";
+        let runs: i64 = (s.db().query_row(runs, [part.to_string()], |r| r.get(0))).unwrap();
+        assert_eq!(runs, 3);
+    }
+
+    #[test]
+    fn an_action_is_allowed_for_the_work_that_asked_as_it_was_then() {
+        use sei_types::store::{Permit, Wish};
+        let s = space();
+        s.coordinator();
+        let action = "http:tracker:POST";
+        let (id, run) = s.at_work(&task(&s, "tells"));
+        let agent = run.session.session_id.agent();
+        let wish = |op: &str| Wish {
+            project_id: s.a,
+            agent_id: agent,
+            operation_id: op.into(),
+            action: action.into(),
+            destination: "tracker/1".into(),
+            payload: json!({ "text": "hello" }),
+            what: "tell the tracker".into(),
+        };
+        let asks = |op: &str| block_on(s.pool.permit(&wish(op))).unwrap();
+        let card = |op: &str| match asks(op) {
+            Permit::Ask(gate) => gate.to_string(),
+            no => panic!("{no:?}"),
+        };
+        let approve = |gate: &str| {
+            let sql = "UPDATE gates SET status='approved',resolution_json='{}' WHERE id=?";
+            s.db().execute(sql, [gate]).unwrap();
+        };
+        let status = |of: &str| -> String {
+            let sql = "SELECT status FROM gates WHERE id=?";
+            s.db().query_row(sql, [of], |r| r.get(0)).unwrap()
+        };
+        let first = card("op1");
+        assert_eq!(card("op1"), first, "it is asked once");
+        approve(&first);
+        let Permit::Go(go) = asks("op1") else {
+            panic!("it was allowed")
+        };
+        // The work was changed after somebody allowed it.
+        let revision = |by: &str| {
+            let sql = format!("UPDATE work_items SET revision=revision{by} WHERE id=?");
+            s.db().execute(&sql, [id.to_string()]).unwrap();
+        };
+        revision("+1");
+        assert!(why(block_on(s.pool.intend(&go))).contains("nothing allows it"));
+        let second = card("op2");
+        assert_ne!(second, first);
+        assert_eq!(status(&first), "expired");
+        approve(&second);
+        // What was allowed for another Task of the same Session is no permission for this one.
+        let other = s.add(&task(&s, "other"));
+        let of = |task: WorkItemId| {
+            let sql = "UPDATE gates SET work_item_id=? WHERE id=?";
+            s.db().execute(sql, [&task.to_string(), &second]).unwrap();
+        };
+        of(other);
+        let third = card("op3");
+        assert_ne!(third, second);
+        assert_eq!(status(&second), "approved");
+        of(id);
+        // The project allows it meanwhile, so the card holds for nothing more.
+        let list = vec![action.to_string().try_into().unwrap()];
+        block_on(s.pool.set_outbound(&StoreCaller::Host, s.a, list)).unwrap();
+        let Permit::Go(go) = asks("op4") else {
+            panic!("the project allows it")
+        };
+        assert_eq!(go.grant_ref, "project");
+        block_on(s.pool.intend(&go)).unwrap();
+        assert_eq!([&second, &third].map(|of| status(of)), ["expired"; 2]);
     }
 }

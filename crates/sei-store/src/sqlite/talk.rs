@@ -1164,12 +1164,16 @@ fn material(db: &Connection, seat: &Seat, one: &Message) -> Result<Value> {
 }
 
 /// What the same one answered to whoever asks now, if all that it was said from still holds. What
-/// others asked is not used: nothing shows whether it says something that is only for them.
+/// others asked is not used: nothing shows whether it says something that is only for them. The same goes
+/// for what is passed on, as somebody else asked it first.
 fn before(db: &Connection, seat: &Seat, one: &Message) -> Result<Vec<Message>> {
+    if one.parent.is_some() {
+        return Ok(Vec::new());
+    }
     let mut all = messages(
         db,
         "m.to_agent=?1 AND m.grant_id=?2 AND m.from_project IS ?3 AND m.id<>?4 AND m.state='answered' AND m.answer IS NOT NULL AND m.text IS NOT NULL
-         AND m.from_agent=?5 ORDER BY m.settled_at DESC,m.id DESC LIMIT 50",
+         AND m.from_agent=?5 AND m.parent IS NULL ORDER BY m.settled_at DESC,m.id DESC LIMIT 50",
         (&one.to_agent, &seat.grant, &seat.from_project, &one.id, &one.from_agent),
     )?;
     let by = chain(db, one)?;

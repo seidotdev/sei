@@ -102,6 +102,12 @@ INSERT INTO upgrade_check SELECT (SELECT count(*) FROM work_items_new)=(
         UNION SELECT c.id FROM work_items_new c JOIN down ON c.parent_id=down.id)
     SELECT count(*) FROM down);
 DROP TABLE upgrade_check;
+-- Nothing changes silently whose words these are. The name of the constraint is what the user reads.
+CREATE TABLE upgrade_check (same INTEGER NOT NULL, CONSTRAINT "a Task of yours is in a Goal that somebody outside wrote; end one of the two with the version before, then upgrade" CHECK (same = 1)) STRICT;
+INSERT INTO upgrade_check SELECT NOT EXISTS(
+    SELECT 1 FROM work_items_new w JOIN work_items_new p ON p.id=w.parent_id
+    WHERE (CASE w.origin_role WHEN 'owner' THEN 0 WHEN 'member' THEN 1 ELSE 2 END)<(CASE p.origin_role WHEN 'owner' THEN 0 WHEN 'member' THEN 1 ELSE 2 END));
+DROP TABLE upgrade_check;
 
 -- The triggers and views of other tables name `work_items` while there is none.
 PRAGMA legacy_alter_table=ON;
@@ -166,18 +172,23 @@ BEGIN
     WHERE parent_id=NEW.id AND goal_id IS NOT iif(NEW.kind='goal',NEW.id,NEW.goal_id);
 END;
 
--- Who leads what nobody was named for. One that is gone stays named: nobody above steps in for it.
+-- Who leads what nobody was named for. One that is gone stays named: nobody above steps in for it. What is
+-- closed keeps whoever led it, and follows again only once it is opened again.
 CREATE TRIGGER trg_work_items_lead_ins AFTER INSERT ON work_items WHEN NEW.lead_named=0
 BEGIN
     UPDATE work_items SET owner_agent_id=(SELECT p.owner_agent_id FROM work_items p WHERE p.id=NEW.parent_id) WHERE id=NEW.id;
 END;
-CREATE TRIGGER trg_work_items_lead_down AFTER UPDATE OF owner_agent_id, lead_named, parent_id ON work_items
-WHEN NEW.owner_agent_id IS NOT OLD.owner_agent_id OR NEW.lead_named<>OLD.lead_named OR NEW.parent_id IS NOT OLD.parent_id
+CREATE TRIGGER trg_work_items_lead_down AFTER UPDATE OF owner_agent_id, lead_named, parent_id, lifecycle ON work_items
+WHEN NEW.lifecycle IN ('open','completing','parked') AND NEW.cancel_at IS NULL
+  AND (NEW.owner_agent_id IS NOT OLD.owner_agent_id OR NEW.lead_named<>OLD.lead_named OR NEW.parent_id IS NOT OLD.parent_id
+    OR OLD.lifecycle IN ('completed','archived'))
 BEGIN
     UPDATE work_items SET owner_agent_id=(SELECT p.owner_agent_id FROM work_items p WHERE p.id=NEW.parent_id)
-    WHERE id=NEW.id AND lead_named=0 AND owner_agent_id IS NOT (SELECT p.owner_agent_id FROM work_items p WHERE p.id=NEW.parent_id);
+    WHERE id=NEW.id AND lead_named=0 AND owner_agent_id IS NOT (SELECT p.owner_agent_id FROM work_items p WHERE p.id=NEW.parent_id)
+      AND NOT EXISTS(SELECT 1 FROM work_items p WHERE p.id=NEW.parent_id AND p.lifecycle IN ('completed','archived'));
     UPDATE work_items SET owner_agent_id=(SELECT w.owner_agent_id FROM work_items w WHERE w.id=NEW.id)
-    WHERE parent_id=NEW.id AND lead_named=0 AND owner_agent_id IS NOT (SELECT w.owner_agent_id FROM work_items w WHERE w.id=NEW.id);
+    WHERE parent_id=NEW.id AND lead_named=0 AND lifecycle IN ('open','completing','parked') AND cancel_at IS NULL
+      AND owner_agent_id IS NOT (SELECT w.owner_agent_id FROM work_items w WHERE w.id=NEW.id);
     -- A patrol goes along with the Goal it watches.
     UPDATE work_items SET owner_agent_id=NEW.owner_agent_id
     WHERE goal_id=NEW.id AND execution_mode='wake_bot' AND NEW.owner_agent_id IS NOT NULL AND owner_agent_id IS OLD.owner_agent_id
@@ -338,3 +349,8 @@ BEGIN
        OR (scope_kind = 'api_key_daily' AND NEW.subscription = 0
            AND window_key = substr(NEW.occurred_at, 1, 10));
 END;
+
+-- The Goal that a run was for: its work itself, or the nearest above. A Session that worked for one holds
+-- what is no matter of another.
+ALTER TABLE runs ADD COLUMN nearest_goal TEXT;
+UPDATE runs SET nearest_goal=(SELECT goal_id FROM work_items WHERE id=runs.task_id);

@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Longest a local question to a CLI, such as its version, may take.
-const ASK: Duration = Duration::from_secs(10);
+const ASK: Duration = Duration::from_secs(30);
 /// Longest a vendor's installer or updater may run.
 const RUN: Duration = Duration::from_secs(600);
 

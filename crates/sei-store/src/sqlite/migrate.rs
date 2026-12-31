@@ -581,6 +581,25 @@ mod tests {
         );
         set(&db, "'wrk_goal'");
         assert_eq!(all(&db, PARENTS), parents);
+        // Nor when somebody outside wrote the Goal that a Task of the user is in.
+        let wrote = |db: &Connection, who: &str| {
+            let was: String = (db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%origin_role is immutable%' AND tbl_name='work_items'",
+                [],
+                |r| r.get(0),
+            ))
+            .unwrap();
+            let name = was.split_whitespace().nth(2).unwrap();
+            db.execute_batch(&format!(
+                "DROP TRIGGER {name}; UPDATE work_items SET origin_role='{who}' WHERE id='wrk_goal'; {was}"
+            ))
+            .unwrap();
+        };
+        wrote(&db, "member");
+        let why = install_schema(&mut db, 60).unwrap_err().to_string();
+        assert!(why.contains("a Goal that somebody outside wrote"), "{why}");
+        assert_eq!(all(&db, PARENTS), parents);
+        wrote(&db, "owner");
 
         install_schema(&mut db, 60).unwrap();
         assert_eq!(all(&db, REST), rest);

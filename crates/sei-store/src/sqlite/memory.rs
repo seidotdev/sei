@@ -10,7 +10,9 @@ use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId, WorkItemId},
     memory::{self, Done, Heard, Memory, MemoryChange, News, Note, Noted, Told, Wanted, alike},
     sanitize::canonical_content_sha256,
-    store::{FeedCard, MemoryStore, OwnerSaid, StoreCaller, StoreResult, Tidied, Untidy, Within},
+    store::{
+        FeedCard, Held, MemoryStore, OwnerSaid, StoreCaller, StoreResult, Tidied, Untidy, Within,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -101,7 +103,7 @@ fn told(db: &Connection, bot: &str, within: &Within) -> Result<Memory> {
     let mut allowed = Vec::new();
     for note in all.notes {
         let project = note.project_id.map(|id| id.to_string());
-        let held = |id| within.as_ref().is_none_or(|all| all.contains(&id));
+        let held = |id| (within.as_ref()).is_none_or(|all| all.contains(&Held::All(id)));
         if match project {
             Some(project) => note.project_id.is_some_and(held) && bots::allows(db, bot, &project)?,
             None => true,
@@ -792,9 +794,9 @@ fn only_for(
     let within = scope::read(scope::of_turn(tx, turn)?.as_deref())?;
     match (within.as_deref(), project) {
         (None | Some([]), _) => Ok(project),
-        (Some([only]), None) => Ok(Some(*only)),
-        (Some([only]), Some(project)) if project == *only => Ok(Some(project)),
-        (Some([_]), Some(project)) => known_project(tx, bot, Some(project)).and(Err(StoreError::CannotRun(
+        (Some([Held::All(only)]), None) => Ok(Some(*only)),
+        (Some([Held::All(only)]), Some(project)) if project == *only => Ok(Some(project)),
+        (Some([Held::All(_)]), Some(project)) => known_project(tx, bot, Some(project)).and(Err(StoreError::CannotRun(
             "this turn is about another project, so what you learn in it is no note for that one",
         ))),
         (Some(_), _) => Err(StoreError::CannotRun(
@@ -1070,7 +1072,10 @@ fn erased(db: &Connection) -> Result<i64> {
 /// Where it is kept how far that is tidied up.
 fn part(within: &Within) -> Option<String> {
     let of = within.as_ref()?.first();
-    Some(of.map(ToString::to_string).unwrap_or_default())
+    Some(
+        of.map(|held| held.project().to_string())
+            .unwrap_or_default(),
+    )
 }
 
 impl Tidy {
@@ -1089,7 +1094,7 @@ fn apart(db: &Connection, bot: &str, new: bool) -> Result<Vec<Within>> {
     let mut all = vec![None];
     if limited {
         all = vec![Some(Vec::new())];
-        all.extend(bots::scope(db, bot)?.into_iter().map(|id| Some(vec![id])));
+        all.extend((bots::scope(db, bot)?.into_iter()).map(|id| Some(vec![Held::All(id)])));
     }
     let tidy = how_tidy(db, bot)?;
     let mut some = Vec::new();
@@ -1101,7 +1106,7 @@ fn apart(db: &Connection, bot: &str, new: bool) -> Result<Vec<Within>> {
         };
         let of = within
             .as_ref()
-            .map(|all| all.first().map(ToString::to_string));
+            .map(|all| all.first().map(|held| held.project().to_string()));
         let notes = db
             .prepare_cached(
                 "SELECT 1 FROM bot_notes WHERE bot_id=? AND kind='note' AND until_version IS NULL AND id>? AND (?3 OR project_id IS ?4) LIMIT 1",
@@ -1214,7 +1219,7 @@ fn tidy(
     let old: Vec<Value> = old.into_iter().cloned().collect();
     let (mut done, mut refused) = memory::tidied(&shown.notes, &old);
     // What is for all was only there to compare with.
-    let of = from.within.as_ref().map(|all| all.first().copied());
+    let of = (from.within.as_ref()).map(|all| all.first().map(|held| held.project()));
     let others = done.len();
     done.retain(|id, _| {
         let its = shown.notes.iter().find(|note| note.id == *id);

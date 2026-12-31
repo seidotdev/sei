@@ -579,6 +579,11 @@ fn at_rest(tx: &Transaction<'_>, agent: &str, req: &RunRequest) -> Result<()> {
     Ok(())
 }
 
+/// The last that the Session of `w` ran was for another Goal than `w` is for now. A Task that had none and
+/// joins its first one is still the same work.
+const ELSEWHERE: &str = "coalesce((SELECT r.nearest_goal IS NOT iif(w.kind='goal',w.id,w.goal_id) AND (r.nearest_goal IS NOT NULL OR w.kind='goal') FROM runs r
+    WHERE r.agent_id=w.bound_agent_id ORDER BY r.rowid DESC LIMIT 1),0)";
+
 /// Why a run is not simply tried again.
 pub(super) const UNSEEN: &str = "nobody saw how this run ended; check what it left behind, then run the Task again with `--reviewed`";
 
@@ -760,8 +765,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             None => format!("manual:{caller_key}:{}", req.idempotency_key),
         };
         tx.execute(
-            &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at,scheduled_at)
-             VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW},?)"),
+            &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at,scheduled_at,nearest_goal)
+             VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW},?,(SELECT iif(kind='goal',id,goal_id) FROM work_items WHERE id=?2))"),
             (&run_id, &id, task.revision, definition.to_string(), trigger, agent, member,
              &input, &batch, &req.scheduled_at),
         )?;
@@ -771,13 +776,23 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         Some(agent) => forest::isolated(tx, agent)?,
         None => false,
     };
+    // The same run goes on where it was. Another one is for what the work is a part of now.
+    let elsewhere = req.retry.is_none() && against(tx, &id, &[(ELSEWHERE, "")])?.is_some();
     if isolated
         && (req.retry.is_some()
             || dispatch::unresolved(tx, task.bound.as_deref().unwrap_or_default())?)
     {
         forest::known(tx, task.bound.as_deref().unwrap_or_default())?;
     }
-    let mut session = match task.bound.as_ref().filter(|_| !isolated) {
+    // One that was put away stays there.
+    let used = "SELECT 1 FROM agents WHERE id=? AND status<>'archived'";
+    if elsewhere
+        && let Some(agent) = &task.bound
+        && tx.prepare_cached(used)?.exists([agent])?
+    {
+        at_rest(tx, agent, req)?;
+    }
+    let mut session = match task.bound.as_ref().filter(|_| !isolated && !elsewhere) {
         Some(agent) => {
             at_rest(tx, agent, req)?;
             admit(agent)?;
@@ -804,7 +819,17 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
             let own = |id: &String| id.parse::<WorkspaceId>().ok();
             let workspace = (req.workspace_id.or(task.workspace.as_ref().and_then(own)))
                 .ok_or(StoreError::InvalidEvent)?;
-            let choice = req.choice.as_ref().ok_or(StoreError::InvalidEvent)?;
+            // After another Session, it runs on what that did.
+            let before: Option<String> = tx
+                .query_row(
+                    "SELECT model_config_json FROM agents WHERE id=?",
+                    [&task.bound],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let before = before.map(|kept| serde_json::from_str(&kept)).transpose()?;
+            let choice =
+                (req.choice.as_ref().or(before.as_ref())).ok_or(StoreError::InvalidEvent)?;
             let title: String = task.title.chars().take(60).collect();
             let session = session::create(
                 tx,

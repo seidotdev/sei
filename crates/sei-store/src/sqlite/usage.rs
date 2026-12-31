@@ -105,7 +105,7 @@ impl StorePool {
 /// The project of what was used. A Bot works for the one that its turn was about, and that of several
 /// cannot be shared out.
 const PROJECT: &str = "CASE WHEN a.bot_role='specialist' OR a.bot_role='space_coordinator'
-      THEN coalesce(w.project_id,(SELECT s.scope_json->>0 FROM physical_sessions s WHERE s.id=u.attempt_id AND json_array_length(s.scope_json)=1))
+      THEN coalesce(w.project_id,(SELECT s.scope_json->>0 FROM physical_sessions s WHERE s.id=u.attempt_id AND json_array_length(s.scope_json)=1 AND s.scope_json->>0 LIKE 'prj%'))
     ELSE a.project_id END";
 
 pub(super) fn totals(db: &Connection, of: &UsageQuery) -> Result<Vec<UsageTotal>> {

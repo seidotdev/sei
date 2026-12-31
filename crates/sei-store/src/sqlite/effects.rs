@@ -64,7 +64,8 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
            e.run_id IS NULL OR EXISTS(SELECT 1 FROM runs r WHERE r.id=e.run_id AND r.outcome IS NULL
              AND r.task_id=e.work_item_id AND r.agent_id=e.agent_id),
            EXISTS(SELECT 1 FROM gates g WHERE g.id=e.grant_ref AND g.status='approved'
-             AND g.payload_json->>'$.request_sha256'=e.request_sha256 AND (g.agent_id=e.agent_id OR g.work_item_id=e.work_item_id)
+             AND g.payload_json->>'$.request_sha256'=e.request_sha256 AND (g.work_item_id=e.work_item_id OR (g.work_item_id IS NULL AND g.agent_id=e.agent_id))
+             AND (g.payload_json->>'$.revision' IS NULL OR g.payload_json->>'$.revision'=(SELECT t.revision FROM work_items t WHERE t.id=g.work_item_id))
              AND NOT EXISTS(SELECT 1 FROM effect_receipts o WHERE o.grant_ref=g.id AND o.operation_id<>e.operation_id)
              AND NOT EXISTS(SELECT 1 FROM paired_devices d WHERE d.id=g.resolution_json->>'$.device_id' AND d.revoked_at IS NOT NULL))
            OR (e.grant_ref='project' AND EXISTS(SELECT 1 FROM agents a JOIN workspaces k ON k.id=a.workspace_id
@@ -170,11 +171,13 @@ fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
     if grants.iter().any(|grant| grant.as_str() == wish.action) {
         return go(PROJECT.into());
     }
+    let task = run.as_ref().map(|(task, _)| task.as_str());
     let asked: Option<(String, String)> = tx
         .query_row(
-            "SELECT id,status FROM gates g WHERE agent_id=? AND payload_json->>'$.request_sha256'=? AND status<>'expired'
-             AND NOT EXISTS(SELECT 1 FROM effect_receipts e WHERE e.grant_ref=g.id) ORDER BY rowid DESC LIMIT 1",
-            [&agent, &digest],
+            &format!("SELECT id,status FROM gates g WHERE {SAME} AND status<>'expired'
+             AND (g.payload_json->>'$.revision' IS NULL OR g.payload_json->>'$.revision'=(SELECT revision FROM work_items WHERE id=?3))
+             AND NOT EXISTS(SELECT 1 FROM effect_receipts e WHERE e.grant_ref=g.id) ORDER BY rowid DESC LIMIT 1"),
+            (&agent, &digest, task),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -185,6 +188,7 @@ fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
             _ => Ok(Permit::No("a person refused it")),
         };
     }
+    spent(tx, (&agent, &digest, task), None)?;
     let id: GateId = project::new_id("gat_");
     let requests = [Asked {
         what: wish.what.clone(),
@@ -201,7 +205,30 @@ fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
         (id.to_string(), run.as_ref().map(|(task, _)| task),
          json!({ "requests": requests, "request_sha256": digest }).to_string(), &agent),
     )?;
+    // A person allows it for the work as it is now.
+    tx.execute(
+        "UPDATE gates SET payload_json=json_set(payload_json,'$.revision',(SELECT revision FROM work_items WHERE id=gates.work_item_id))
+         WHERE id=? AND work_item_id IS NOT NULL",
+        [id.to_string()],
+    )?;
     Ok(Permit::Ask(id))
+}
+
+/// The gate `g` is about this action of this Agent, for the same work: another Task that its Session
+/// goes on with has to ask by itself.
+const SAME: &str =
+    "g.agent_id=?1 AND g.payload_json->>'$.request_sha256'=?2 AND g.work_item_id IS ?3";
+
+/// What was asked or allowed for the same action before holds no longer, but for `but`.
+fn spent(tx: &Transaction<'_>, of: (&str, &str, Option<&str>), but: Option<&str>) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE gates AS g SET status='expired' WHERE {SAME} AND g.status IN ('approved','pending') AND g.id IS NOT ?4
+             AND NOT EXISTS(SELECT 1 FROM effect_receipts e WHERE e.grant_ref=g.id AND e.state<>'withdrawn')"
+        ),
+        (of.0, of.1, of.2, but),
+    )?;
+    Ok(())
 }
 
 fn intend(tx: &Transaction<'_>, new: &EffectIntent) -> Result<EffectView> {
@@ -218,8 +245,17 @@ fn intend(tx: &Transaction<'_>, new: &EffectIntent) -> Result<EffectView> {
         )
         .optional()?;
     let task = new.task_id.map(|id| id.to_string());
+    let agent = new.agent_id.to_string();
+    let same = (&*agent, &*digest, task.as_deref());
     if let Some(prior) = prior {
-        if prior != (digest, new.agent_id.to_string(), task, new.run_id.clone()) {
+        if prior
+            != (
+                digest.clone(),
+                agent.clone(),
+                task.clone(),
+                new.run_id.clone(),
+            )
+        {
             return Err(StoreError::KeyConflict);
         }
         // Withdrawn, it was never sent. The permission before is used up by that.
@@ -240,17 +276,20 @@ fn intend(tx: &Transaction<'_>, new: &EffectIntent) -> Result<EffectView> {
                 (&new.grant_ref, &new.operation_id),
             )?;
             allowed(tx, &new.operation_id)?;
+            spent(tx, same, Some(&new.grant_ref))?;
         }
         return at(tx, &new.operation_id);
     }
     tx.execute(
         &format!("INSERT INTO effect_receipts(id,operation_id,work_item_id,run_id,agent_id,action,destination,request_sha256,payload_json,grant_ref,created_at,updated_at)
          VALUES(?,?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
-        (format!("eff_{}", ulid::Ulid::generate()), &new.operation_id, task, &new.run_id, new.agent_id.to_string(),
-         &new.action, &new.destination, digest, new.payload.to_string(), &new.grant_ref),
+        (format!("eff_{}", ulid::Ulid::generate()), &new.operation_id, &task, &new.run_id, &agent,
+         &new.action, &new.destination, &digest, new.payload.to_string(), &new.grant_ref),
     )?;
     // Refused, it is as if it had never been asked for.
     allowed(tx, &new.operation_id)?;
+    // Something else can have allowed it meanwhile. It was asked for once, and is done once.
+    spent(tx, same, Some(&new.grant_ref))?;
     at(tx, &new.operation_id)
 }
 

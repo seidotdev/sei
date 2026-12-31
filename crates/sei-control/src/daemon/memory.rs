@@ -5,7 +5,7 @@ use crate::interaction::invalid;
 use sei_store::{FileStore, MemoryStore, ProjectStore, StopStore};
 use sei_types::{
     memory::{self, Brief, Memory, MemoryChange, NewNote, News, Told},
-    store::{BotView, Tidied, Within},
+    store::{BotView, Held, Tidied, Within},
 };
 use sha2::{Digest, Sha256};
 
@@ -354,7 +354,10 @@ async fn part(
     let mut projects = shared.store.projects().await?;
     projects.retain(|(project, _)| {
         let id = project.project_id;
-        let held = from.within.as_ref().is_none_or(|of| of.contains(&id));
+        let held = from
+            .within
+            .as_ref()
+            .is_none_or(|of| of.contains(&Held::All(id)));
         bot.projects.contains(&id) && held
     });
     let projects: String = (projects.iter())

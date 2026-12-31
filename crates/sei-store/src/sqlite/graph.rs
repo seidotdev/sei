@@ -44,6 +44,11 @@ pub(super) fn above_is(how: &str) -> String {
     )
 }
 
+/// Who leads `w` if it goes on: what is over keeps whoever led it, also where another Bot leads all else.
+pub(super) const LEAD_NOW: &str = "(WITH RECURSIVE up(above,named,lead) AS (SELECT w.parent_id,w.lead_named,w.owner_agent_id
+    UNION ALL SELECT p.parent_id,p.lead_named,p.owner_agent_id FROM up JOIN work_items p ON p.id=up.above WHERE up.named=0)
+    SELECT lead FROM up WHERE named=1 OR above IS NULL)";
+
 /// A Task that repeats and waits for its next time. It takes no place until then.
 const RESTS: &str = "(w.next_run_at IS NOT NULL OR w.trigger_kind='webhook' OR w.trigger_config_json->>'$.stopped' IS NOT NULL) AND w.trigger_kind<>'none' AND w.trigger_kind<>'once' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL)";
 
@@ -590,6 +595,44 @@ pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
         return Ok(());
     }
     has_place(tx, goal, draft)?;
+    // It leaves nothing behind that holds for it now. `goal` was read as an id.
+    let left = |is: &str| {
+        above_is(&format!(
+            "{is} AND p.id NOT IN (WITH RECURSIVE over(id) AS (SELECT '{goal}' UNION SELECT x.parent_id FROM work_items x
+               JOIN over ON x.id=over.id WHERE x.parent_id IS NOT NULL) SELECT id FROM over)"
+        ))
+    };
+    let stopped = left("(p.estop_at IS NOT NULL OR p.lifecycle='parked')");
+    // What is split up has no budget itself, but each of its parts can.
+    let limited = format!(
+        "{} AND EXISTS(WITH RECURSIVE tree(id) AS (SELECT w.id WHERE w.budget_json IS NULL UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id
+           WHERE c.budget_json IS NULL AND c.lifecycle IN ('open','completing','parked'))
+           SELECT 1 FROM tree WHERE NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=tree.id))",
+        left("p.budget_json IS NOT NULL")
+    );
+    let other = format!(
+        "w.lead_named=0 AND w.owner_agent_id IS NOT (SELECT o.owner_agent_id FROM work_items o WHERE o.id='{goal}')"
+    );
+    refuse(against(
+        tx,
+        root,
+        &[
+            (
+                &stopped,
+                "what it is a part of is stopped or set aside, and in the other Goal it would go on; let that go on first",
+            ),
+            (
+                &limited,
+                "what it is a part of has a budget, which would hold for it no longer; give it, or each of its parts, one of its own first, with \
+                 `sei tasks update --budget-usd`",
+            ),
+            (
+                &other,
+                "another Bot leads that Goal, so this would go over to it unseen; name a Bot for it first with `sei tasks lead`, \
+                 which shows all that goes along",
+            ),
+        ],
+    )?)?;
     attach(tx, root, goal)
 }
 

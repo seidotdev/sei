@@ -10,8 +10,8 @@ use sei_types::{
     id::{PhysicalSessionId, ProjectId},
     sanitize::canonical_content_sha256,
     store::{
-        Cited, FeedCard, HandedIn, LedElsewhere, NewFinding, OwnedResult, ResultPage, ResultStore,
-        Shared, SharedResult, Sharing, StoreCaller, StoreResult,
+        Cited, FeedCard, HandedIn, LedElsewhere, NewFinding, OwnedResult, PartResult, ResultPage,
+        ResultStore, Shared, SharedResult, Sharing, StoreCaller, StoreResult,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -191,7 +191,8 @@ pub(super) fn found(db: &Connection, bot: &str) -> Result<Vec<(String, (String, 
 const PARTS: usize = 50;
 
 /// What is a part of a Goal of the Bot but has another lead. It sees what these handed in, where it
-/// works or may read just that, and nothing of any other project, not even that there is something.
+/// works or may read just that, and nothing of any other project, not even that there is something. What a
+/// result says it sees where it works itself, or where the user shares it.
 pub(super) fn led_elsewhere(db: &Connection, bot: &str) -> Result<Vec<LedElsewhere>> {
     let mut query = db.prepare_cached(&format!(
         "WITH RECURSIVE down(goal,id,its) AS (
@@ -226,14 +227,20 @@ pub(super) fn led_elsewhere(db: &Connection, bot: &str) -> Result<Vec<LedElsewhe
         }
         let mut inner = db.prepare_cached(&format!(
             "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id)
-             SELECT w.id,w.project_id,w.artifacts_json FROM tree JOIN work_items w ON w.id=tree.id
+             SELECT w.id,w.project_id,w.artifacts_json,{OPEN} FROM tree JOIN work_items w ON w.id=tree.id LEFT JOIN projects p ON p.id=w.project_id
              WHERE w.lifecycle='completed' AND w.artifacts_json IS NOT NULL AND NOT {OUTSIDE} ORDER BY w.updated_at DESC,w.id"
         ))?;
         let kept = inner.query_map([&part.id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            let open: Option<bool> = r.get(3)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                open == Some(true),
+            ))
         })?;
         for one in kept {
-            let (id, project, entries) = one?;
+            let (id, project, entries, open): (_, Option<String>, _, _) = one?;
             if part.results.len() == CITED || hidden.contains(&id) || !may(&project)? {
                 continue;
             }
@@ -241,10 +248,19 @@ pub(super) fn led_elsewhere(db: &Connection, bot: &str) -> Result<Vec<LedElsewhe
                 .into_iter()
                 .rev()
                 .find(|e| e.kind == "report");
-            part.results.extend(
-                last.filter(Entry::stands)
-                    .map(|e| (e.reference(), e.title, e.summary)),
-            );
+            // It is the end of what was said there, which can quote anything of that project.
+            let whole = open
+                || match &project {
+                    Some(project) => bots::allows(db, bot, project)?,
+                    None => true,
+                };
+            part.results
+                .extend(last.filter(Entry::stands).map(|e| PartResult {
+                    result: e.reference(),
+                    title: e.title,
+                    project_id: project,
+                    summary: whole.then_some(e.summary),
+                }));
         }
         all.push(part);
         if all.len() == PARTS {

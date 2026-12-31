@@ -10,7 +10,7 @@ use sei_types::{
     id::{AgentId, PhysicalSessionId, ProjectId},
     memory::Note,
     store::{
-        BotView, ConflictSide, DelegatedSession, LookLater, ProjectState, Proposal,
+        BotView, ConflictSide, DelegatedSession, Held, LookLater, ProjectState, Proposal,
         RegisteredProject, SliceReader, Subject, Within, Woken,
     },
 };
@@ -81,7 +81,11 @@ pub async fn answer(
     match tool {
         Some("sei_board") => {
             let mut board = board(store, &bot, &of_these(&all, &within), &within).await?;
-            let held = |id: &ProjectId| within.as_ref().is_none_or(|of| of.contains(id));
+            let held = |id: &ProjectId| {
+                within
+                    .as_ref()
+                    .is_none_or(|of| of.contains(&Held::All(*id)))
+            };
             let mut paused = store.retriable_flows(bot.id, MOST_TASKS as u32).await?;
             paused.retain(|flow| held(&flow.project));
             board["paused_workflows"] = json!(paused);
@@ -334,9 +338,11 @@ pub async fn answer(
 async fn heard(store: &StorePool, bot: &BotView, within: &Within) -> Result<Value, SeiError> {
     let all = store.heard_by(bot.id, 5).await?.into_iter();
     let all = all.filter(|(channel, _)| {
-        within
-            .as_ref()
-            .is_none_or(|of| channel.project_id.is_some_and(|id| of.contains(&id)))
+        within.as_ref().is_none_or(|of| {
+            channel
+                .project_id
+                .is_some_and(|id| of.contains(&Held::All(id)))
+        })
     });
     let all = all.map(|(channel, last)| {
         let last = last.iter();
@@ -560,7 +566,7 @@ fn ids(asked: &Value) -> Vec<String> {
 }
 
 fn of_these(all: &[Project], within: &Within) -> Vec<Project> {
-    let held = |id| within.as_ref().is_none_or(|of| of.contains(&id));
+    let held = |id| (within.as_ref()).is_none_or(|of| of.contains(&Held::All(id)));
     let its = all.iter().filter(|(p, _)| held(p.project_id));
     its.cloned().collect()
 }
@@ -694,13 +700,17 @@ async fn board(
     });
     let mut others = store.led_elsewhere(bot.id).await?;
     if let Some(within) = within {
-        others.retain(|part| {
-            (part.project_id.as_ref()).is_none_or(|of| within.iter().any(|p| p.to_string() == *of))
-        });
+        let held = |of: &Option<String>| {
+            (of.as_ref()).is_none_or(|of| within.iter().any(|p| p.project().to_string() == *of))
+        };
+        others.retain(|part| held(&part.project_id));
+        for part in &mut others {
+            part.results.retain(|one| held(&one.project_id));
+        }
     }
     let others = others.iter().map(|part| {
-        let handed_in = part.results.iter().map(|(result, title, summary)| {
-            json!({ "result": result, "title": title, "summary": summary })
+        let handed_in = part.results.iter().map(|one| {
+            json!({ "result": one.result, "title": one.title, "project": one.project_id, "summary": one.summary })
         });
         json!({ "id": part.id, "goal": part.goal, "kind": part.kind, "project": part.project_id,
             "title": part.title.as_deref().unwrap_or(FROM_OUTSIDE), "led_by": part.lead, "state": part.lifecycle,
@@ -726,7 +736,7 @@ async fn board(
         "projects": shown,
         "tasks": tasks.collect::<Vec<_>>(), "more": more, "parts_led_by_others": others,
         "starts_alone_on": bot.dispatch.iter().filter(|grant| grant.revoked_reason.is_none()
-                && within.as_ref().is_none_or(|of| of.contains(&grant.project_id)))
+                && within.as_ref().is_none_or(|of| of.contains(&Held::All(grant.project_id))))
             .map(|grant| json!({ "project": grant.project_id,
                 "on": grant.on.iter().map(|route| &route.choice).collect::<Vec<_>>() }))
             .collect::<Vec<_>>(),

@@ -5,6 +5,7 @@ use super::{
     Result, StoreError, bots, branch, deliveries, graph, project::NOW, queue, race, results,
     runs::against, session,
 };
+use graph::LEAD_NOW;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::AgentId,
@@ -74,6 +75,17 @@ pub(super) fn again(tx: &Transaction<'_>, id: &str) -> Result<()> {
     if let (Some(goal), true) = (&goal, whole) {
         graph::has_place(tx, goal, false)?;
     }
+    // Whoever leads all of that now has to work there. Else it stays with who led it.
+    let (lead, project): (Option<String>, Option<String>) = tx.query_row(
+        &format!("SELECT {LEAD_NOW},project_id FROM work_items w WHERE id=?"),
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if let (Some(lead), Some(project)) = (lead, project)
+        && !bots::allows(tx, &lead, &project)?
+    {
+        tx.execute("UPDATE work_items SET lead_named=1 WHERE id=?", [id])?;
+    }
     tx.execute(
         &format!("UPDATE work_items SET lifecycle='open',updated_at={NOW} WHERE id=?"),
         [id],
@@ -117,7 +129,7 @@ pub(super) fn plan(
     }
     type Row = (GoesOn, Option<String>, Option<String>);
     let (mut plan, session, lead): Row = db.query_row(
-        &format!("SELECT w.id,iif(w.origin_role='owner',w.title,NULL),w.project_id,w.bound_agent_id,w.workspace_id,w.owner_agent_id,
+        &format!("SELECT w.id,iif(w.origin_role='owner',w.title,NULL),w.project_id,w.bound_agent_id,w.workspace_id,{LEAD_NOW},
            (SELECT g.id FROM work_items g WHERE g.id=coalesce(?2,w.goal_id) AND g.lifecycle='open'),
            w.way IS NULL AND w.lifecycle='completed' AND NOT EXISTS(SELECT 1 FROM effect_receipts f WHERE f.work_item_id=w.id
              AND f.action='{}' AND f.state='sent')
@@ -184,7 +196,7 @@ fn unfit(
     let (outside, heard) = (results::OUTSIDE, results::HEARD);
     let reasons = [
         (
-            "w.goal_id IS NULL OR ?3 IS NULL OR w.goal_id<>?3",
+            "w.goal_id IS NULL OR ?3 IS NULL OR w.goal_id<>?3 OR (SELECT r.nearest_goal FROM runs r WHERE r.agent_id=?2 ORDER BY r.rowid DESC LIMIT 1) IS NOT ?3",
             "the two do not work towards the same Goal",
         ),
         (

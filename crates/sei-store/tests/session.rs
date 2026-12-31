@@ -5806,12 +5806,12 @@ mod handover {
                 assert_eq!(view[0].goal_id, Some(one.to_string()));
                 end(&pool, &next.session, Outcome::Succeeded, "t1");
                 let two = goal(&pool, "two", 5);
-                // It goes to another one with all that it has.
+                // It goes to another one, where what its Session knows of the first does not belong.
                 change(&pool, "again", task, towards(two)).unwrap();
                 let view = block_on(pool.work_items(Some(task))).unwrap();
                 assert_eq!(view[0].goal_id, Some(two.to_string()));
                 let last = run(&pool, &request(task, "three", None)).unwrap();
-                assert_eq!(last.session.session_id, first.session.session_id);
+                assert_ne!(last.session.session_id, first.session.session_id);
             }
         }
 

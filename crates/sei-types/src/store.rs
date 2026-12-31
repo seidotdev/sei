@@ -1489,7 +1489,52 @@ pub struct QueueEntry {
 }
 
 /// The projects that a context may hold. `None` is no limit, and an empty list is no project.
-pub type Within = Option<Vec<crate::id::ProjectId>>;
+pub type Within = Option<Vec<Held>>;
+
+/// How much of a project a context may hold: all that a Bot may know there, or just what was handed in
+/// for a Goal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum Held {
+    All(crate::id::ProjectId),
+    HandedIn(crate::id::ProjectId),
+}
+
+impl Held {
+    const HANDED_IN: &str = "handed_in:";
+
+    pub fn project(self) -> crate::id::ProjectId {
+        match self {
+            Self::All(id) | Self::HandedIn(id) => id,
+        }
+    }
+}
+
+impl From<crate::id::ProjectId> for Held {
+    fn from(id: crate::id::ProjectId) -> Self {
+        Self::All(id)
+    }
+}
+
+impl From<Held> for String {
+    fn from(held: Held) -> Self {
+        match held {
+            Held::All(id) => id.to_string(),
+            Held::HandedIn(id) => format!("{}{id}", Held::HANDED_IN),
+        }
+    }
+}
+
+impl TryFrom<String> for Held {
+    type Error = <crate::id::ProjectId as std::str::FromStr>::Err;
+
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        Ok(match text.strip_prefix(Self::HANDED_IN) {
+            Some(id) => Self::HandedIn(id.parse()?),
+            None => Self::All(text.parse()?),
+        })
+    }
+}
 
 /// What a person says a message to a specialist is about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2695,9 +2740,17 @@ pub struct LedElsewhere {
     pub project_id: Option<String>,
     pub lead: Option<String>,
     pub lifecycle: String,
-    /// What it and its own parts handed in at the end, if that still counts: the reference, its title
-    /// and summary.
-    pub results: Vec<(String, String, String)>,
+    /// What it and its own parts handed in at the end, if that still counts.
+    pub results: Vec<PartResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PartResult {
+    pub result: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    /// `None`: the Bot does not work in that project, and what this says is not shared.
+    pub summary: Option<String>,
 }
 
 /// Open Tasks wait for a draft that cannot be approved, because they take the places of its Goal.
