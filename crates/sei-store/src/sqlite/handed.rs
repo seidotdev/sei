@@ -78,7 +78,7 @@ fn delegate(
     {
         return Err(StoreError::InvalidEvent);
     }
-    let key = format!("delegate/{physical}/{key}");
+    let key = request(turn, key);
     let known: Option<String> = tx
         .query_row(
             "SELECT response_json FROM rpc_idempotency_receipts WHERE caller_key=? AND idempotency_key=?",
@@ -126,6 +126,9 @@ fn delegate(
         && let Some(why) = against(tx, &task, &not)?
     {
         return Err(StoreError::CannotRun(why));
+    }
+    if known.is_none() {
+        super::talk::refuse(tx, &agent, &key)?;
     }
     let repositories = ways::at_hand(tx, &task)?;
     if repositories.len() > 1 {
@@ -622,6 +625,10 @@ fn starts_from(db: &Connection, task: &str) -> Result<Option<StartsFrom>> {
     )))
 }
 
+fn request(turn: PhysicalSessionId, key: &str) -> String {
+    format!("delegate/{turn}/{key}")
+}
+
 impl StorePool {
     pub(super) async fn delegated(
         &self,
@@ -630,6 +637,13 @@ impl StorePool {
         asked: &Delegation,
     ) -> StoreResult<Delegated> {
         let (key, asked) = (key.to_owned(), asked.clone());
+        let request = request(turn, &key);
+        self.queued(move |tx| {
+            let agent = "SELECT agent_id FROM physical_sessions WHERE id=?";
+            let agent: String = tx.query_row(agent, [turn.to_string()], |r| r.get(0))?;
+            super::talk::holds_up(tx, &agent, &request)
+        })
+        .await?;
         self.queued(move |tx| delegate(tx, turn, &key, &asked))
             .await
     }

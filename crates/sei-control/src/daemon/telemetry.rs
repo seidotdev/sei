@@ -677,7 +677,7 @@ fn action(method: &str) -> Option<&'static str> {
         | "work_item.update" => "work",
         "bot.change" | "bot.create" | "channel.connect" | "plugin.decide" | "project.outbound"
         | "project.register" | "project.settings" | "provider.check" | "provider.install"
-        | "tool.allow" | "plugin.allow" => "setup",
+        | "talk.allow" | "tool.allow" | "plugin.allow" => "setup",
         _ => return None,
     })
 }

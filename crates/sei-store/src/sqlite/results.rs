@@ -24,6 +24,7 @@ const SUMMARY: usize = 2000;
 const VERSIONS: usize = 50;
 const CITED: usize = 20;
 const PAGE: usize = 10;
+const TOO_MANY: StoreError = StoreError::CannotRun("name 20 other results at most");
 /// Whether a project's agents may read what is shared in it, in the project's `meta_json`.
 pub(super) const READ: &str = "coalesce(p.meta_json->>'$.read_results',0)=1";
 /// `w` or something above it was made of what somebody outside wrote.
@@ -99,6 +100,16 @@ pub(super) struct Entry {
     /// The notes about the project, by their names, that it speaks against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     against_notes: Vec<String>,
+    /// The Tasks that whoever found it wants to know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tasks: Vec<String>,
+}
+
+/// What a finding is against or for.
+#[derive(Default)]
+struct Meant {
+    against_notes: Vec<String>,
+    tasks: Vec<String>,
 }
 
 impl Entry {
@@ -286,16 +297,6 @@ impl Board {
                 .map(Entry::reference),
         }
     }
-
-    /// These, as they are now.
-    fn cite(&self, results: &[String]) -> Result<Vec<Cited>> {
-        if results.len() > CITED {
-            return Err(StoreError::CannotRun("name 20 other results at most"));
-        }
-        (results.iter())
-            .map(|result| self.find(result).map(|(_, e)| e.cited()).ok_or(NONE))
-            .collect()
-    }
 }
 
 /// The Task whose Session takes this turn, and its project. None for one that holds what somebody
@@ -397,7 +398,7 @@ fn add(
     (title, summary): (&str, &str),
     replaces: Option<&str>,
     [based_on, disputes]: [Vec<Cited>; 2],
-    against_notes: Vec<String>,
+    meant: Meant,
 ) -> Result<Shared> {
     let mut entries = load(tx, task)?;
     let digest = canonical_content_sha256(&json!([title, summary]))?;
@@ -414,7 +415,8 @@ fn add(
             && e.stands()
             && e.based_on == based_on
             && e.disputes == disputes
-            && e.against_notes == against_notes
+            && e.against_notes == meant.against_notes
+            && e.tasks == meant.tasks
     };
     let again = match (before, replaces) {
         (Some(newest), Some(old)) => {
@@ -466,7 +468,8 @@ fn add(
         turn: turn.into(),
         based_on,
         disputes,
-        against_notes,
+        against_notes: meant.against_notes,
+        tasks: meant.tasks,
     };
     let result = entry.reference();
     entries.push(entry);
@@ -531,13 +534,53 @@ fn share(tx: &Transaction<'_>, turn: PhysicalSessionId, new: &NewFinding) -> Res
             ));
         }
     }
+    let tasks: BTreeSet<String> = new.tasks.iter().cloned().collect();
+    for other in &tasks {
+        let same = "SELECT 1 FROM work_items o JOIN work_items w ON w.id=?1 WHERE o.id=?2 AND o.id<>w.id AND o.kind='task' AND o.goal_id=w.goal_id";
+        if tasks.len() > PAGE || !tx.prepare_cached(same)?.exists([&task, other])? {
+            return Err(StoreError::CannotRun(
+                "`for` names up to 10 other Tasks of the same Goal",
+            ));
+        }
+    }
     let cites = !(new.based_on.is_empty() && disputes.is_empty());
     let cited = match cites {
         false => [Vec::new(), Vec::new()],
         true => {
-            readable(tx, turn.parse().map_err(|_| StoreError::Reconcile)?, None)?;
-            let board = Board::load(tx, &project, &ways::hidden(tx, &task)?)?;
-            [board.cite(&new.based_on)?, board.cite(&disputes)?]
+            // What the user lets all that work for its Goal read, it can also build on.
+            let goal = match super::talk::for_goal(tx, &task)? {
+                Some(of) => between(tx, &of, Some(&task))?,
+                None => Vec::new(),
+            };
+            let of_goal = |result: &str| {
+                let mut all = goal.iter().flat_map(|one| &one.entries);
+                all.find(|e| e.stands() && e.reference() == result)
+            };
+            let mut all = new.based_on.iter().chain(&disputes);
+            let board = match all.all(|result| of_goal(result).is_some()) {
+                true => None,
+                false => {
+                    readable(tx, turn.parse().map_err(|_| StoreError::Reconcile)?, None)?;
+                    Some(Board::load(tx, &project, &ways::hidden(tx, &task)?)?)
+                }
+            };
+            let cite = |results: &[String]| match &board {
+                _ if results.len() > CITED => Err(TOO_MANY),
+                None => Ok(results
+                    .iter()
+                    .filter_map(|one| of_goal(one))
+                    .map(Entry::cited)
+                    .collect()),
+                Some(board) => (results.iter())
+                    .map(|one| {
+                        of_goal(one)
+                            .or(board.find(one).map(|(_, e)| e))
+                            .map(Entry::cited)
+                            .ok_or(NONE)
+                    })
+                    .collect::<Result<Vec<_>>>(),
+            };
+            [cite(&new.based_on)?, cite(&disputes)?]
         }
     };
     let replaces = new.replaces.as_deref();
@@ -548,7 +591,10 @@ fn share(tx: &Transaction<'_>, turn: PhysicalSessionId, new: &NewFinding) -> Res
         (title, summary),
         replaces,
         cited,
-        against,
+        Meant {
+            against_notes: against,
+            tasks: tasks.into_iter().collect(),
+        },
     )
 }
 
@@ -669,7 +715,7 @@ pub(super) fn deliver(tx: &Transaction<'_>, task: &str) -> Result<()> {
         (&title, &summary),
         before.as_deref(),
         [based_on, Vec::new()],
-        Vec::new(),
+        Meant::default(),
     )?;
     Ok(())
 }
@@ -703,6 +749,7 @@ pub(super) fn forget(tx: &Transaction<'_>, agent: &str, turn: Option<&str>) -> R
                 based_on: Vec::new(),
                 disputes: Vec::new(),
                 against_notes: Vec::new(),
+                tasks: Vec::new(),
             };
         }
         save(tx, &task, &entries)?;
@@ -779,6 +826,16 @@ pub(super) fn handed(kept: &str) -> Result<HandedIn> {
         state: entry.shown().to_owned(),
         summary: entry.summary,
     })
+}
+
+/// The newest version of each result of the Task that nothing speaks against.
+pub(super) fn sound(db: &Connection, task: &str) -> Result<Vec<String>> {
+    let entries = load(db, task)?;
+    let newest = |e: &Entry| {
+        !(entries.iter()).any(|o| o.artifact_id == e.artifact_id && o.version > e.version)
+    };
+    let sound = (entries.iter()).filter(|e| e.stands() && e.doubt.is_none() && newest(e));
+    Ok(sound.map(Entry::reference).collect())
 }
 
 /// This version, with the Task it is of, if it still counts. What came of a stranger's message is
@@ -1092,6 +1149,193 @@ fn page(
         items,
         has_more: found.next().is_some(),
     })
+}
+
+/// Because of what one agent may read results of others: all that work for the Goal, or the shared
+/// ones of one other project.
+#[derive(Clone)]
+pub(super) struct Between {
+    pub goal: Option<String>,
+    pub grant: String,
+    pub project: Option<String>,
+}
+
+/// The Tasks with what they handed in, without those that nobody on `reader` is to know yet.
+// shortcut: reads all results of a Goal each time, as `holders` does of a project.
+fn between(db: &Connection, of: &Between, reader: Option<&str>) -> Result<Vec<Holder>> {
+    let mut all = match (&of.goal, &of.project) {
+        (Some(goal), _) => {
+            let mut query = db.prepare_cached(&format!(
+                "SELECT w.rowid,w.id,w.project_id,w.artifacts_json FROM work_items w JOIN talk_grants g ON g.id=?2
+                 WHERE w.goal_id=?1 AND w.kind='task' AND w.plan_status='ready' AND w.artifacts_json IS NOT NULL
+                   AND w.project_id IN (SELECT value FROM json_each(g.projects_json)) AND NOT {OUTSIDE} ORDER BY w.rowid"
+            ))?;
+            let rows = query.query_map([goal, &of.grant], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            rows.map(|row| {
+                let (rowid, task, project, kept) = row?;
+                Ok(Holder {
+                    rowid,
+                    task,
+                    project,
+                    entries: parse(kept)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+        }
+        // What its own agents may not read, no other project's may.
+        (None, Some(project)) if sharing(db, project)?.read => {
+            let mut all = holders(db, Some(project))?;
+            for one in &mut all {
+                one.entries.retain(|e| e.visibility == "project_shared");
+            }
+            all
+        }
+        _ => Vec::new(),
+    };
+    let hidden = ways::hidden(db, reader.unwrap_or_default())?;
+    all.retain(|one| !hidden.contains(&one.task));
+    Ok(all)
+}
+
+/// This version in full, with its project, if it counts and `reader` may know it.
+pub(super) fn told(
+    db: &Connection,
+    of: &Between,
+    result: &str,
+    reader: Option<&str>,
+) -> Result<Option<(String, Value)>> {
+    for one in between(db, of, reader)? {
+        let Some(entry) = (one.entries.iter()).find(|e| e.reference() == result && e.stands())
+        else {
+            continue;
+        };
+        let newer = current_any(&one.entries)
+            .find(|e| e.artifact_id == entry.artifact_id && e.version > entry.version);
+        let mut shown = told_as(&one.task, entry);
+        if let Some(newer) = newer {
+            shown["newer"] = json!(newer.reference());
+        }
+        return Ok(Some((one.project, shown)));
+    }
+    Ok(None)
+}
+
+fn told_as(task: &str, entry: &Entry) -> Value {
+    json!({ "result": entry.reference(), "task": task, "kind": entry.kind, "title": entry.title, "summary": entry.summary,
+        "checked": entry.state == "verified", "doubted": entry.doubt.is_some() })
+}
+
+/// All that an answer to somebody who works on `asker` may be made from, newest first.
+pub(super) fn for_answer(db: &Connection, of: &Between, asker: Option<&str>) -> Result<Vec<Value>> {
+    let mut all = Vec::new();
+    for one in between(db, of, asker)?.iter().rev() {
+        let its = current_any(&one.entries).filter(|e| e.stands());
+        all.extend(its.map(|e| told_as(&one.task, e)));
+    }
+    Ok(all)
+}
+
+/// Whose work a result came of.
+pub(super) fn by(db: &Connection, result: &str) -> Result<Option<String>> {
+    let Some(task) = of_task(db, result)? else {
+        return Ok(None);
+    };
+    Ok(db.query_row(
+        "SELECT bound_agent_id FROM work_items WHERE id=?",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
+/// A result of others that somebody who works on a Task has to know of, and why.
+#[derive(Serialize)]
+pub(super) struct Concerns {
+    result: String,
+    task: String,
+    title: String,
+    why: String,
+    checked: bool,
+    #[serde(skip)]
+    gone: bool,
+}
+
+impl Concerns {
+    /// What was told once is not told again, but for that it does not count any more.
+    pub fn key(&self) -> String {
+        match self.gone {
+            true => format!("{}/gone", self.result),
+            false => self.result.clone(),
+        }
+    }
+}
+
+/// What others in this Goal handed in that somebody named for `work`, or that bears on what `work`
+/// builds on.
+pub(super) fn concerning(
+    db: &Connection,
+    of: &Between,
+    work: &str,
+    seen: &BTreeSet<String>,
+) -> Result<Vec<Concerns>> {
+    let own = load(db, work)?;
+    let mut uses: BTreeSet<String> = db
+        .prepare_cached("SELECT artifact_id||'@'||version FROM work_inputs WHERE work_item_id=?")?
+        .query_map([work], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let made = own.iter().filter(|e| e.stands());
+    uses.extend(made.flat_map(|e| e.based_on.iter().map(|c| c.result.clone())));
+    let id = |result: &str| result.split('@').next().unwrap_or_default().to_owned();
+    let mine = |result: &str| own.iter().any(|e| e.artifact_id == id(result));
+    let mut all = Vec::new();
+    for one in between(db, of, Some(work))? {
+        if one.task == work {
+            continue;
+        }
+        for entry in current_any(&one.entries) {
+            let result = entry.reference();
+            let version = |used: &String| {
+                (used.split_once('@'))
+                    .filter(|(of, _)| *of == entry.artifact_id)
+                    .and_then(|(_, version)| version.parse::<u32>().ok())
+            };
+            let used = uses.iter().filter_map(version).max();
+            let against = (entry.disputes.iter())
+                .find(|c| mine(&c.result) || uses.iter().any(|used| id(used) == id(&c.result)));
+            let gone = !entry.stands();
+            let why = match () {
+                () if gone && used == Some(entry.version) => {
+                    format!("it is {} now, and you build on it", entry.shown())
+                }
+                () if gone && seen.contains(&result) => {
+                    format!("it is {} now, and you were told of it", entry.shown())
+                }
+                () if gone => continue,
+                () if against.is_some() => format!(
+                    "it speaks against {}",
+                    against.map(|c| c.result.as_str()).unwrap_or_default()
+                ),
+                () if used.is_some_and(|used| used < entry.version) => {
+                    "it is newer than the version that you build on".into()
+                }
+                () if entry.tasks.iter().any(|task| task == work) => "it was named for you".into(),
+                () => continue,
+            };
+            let one = Concerns {
+                result,
+                task: one.task.clone(),
+                title: entry.title.clone(),
+                why,
+                checked: entry.state == "verified",
+                gone,
+            };
+            if !seen.contains(&one.key()) {
+                all.push(one);
+            }
+        }
+    }
+    Ok(all)
 }
 
 impl StorePool {

@@ -252,6 +252,10 @@ fn granted(
         source_session_id,
         task_id,
     };
+    // Whoever leads several that are asked the same could pass it on.
+    if super::ways::hidden(tx, "")?.contains(&task_id.to_string()) {
+        return Err(StoreError::Forbidden);
+    }
     let scope = task_scope(tx, bot, project, grant)?;
     if !policy(tx, bot)?.diary_read_grants.contains(&grant) {
         return Err(StoreError::Forbidden);

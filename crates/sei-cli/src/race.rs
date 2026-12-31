@@ -24,12 +24,16 @@ pub struct RaceRules {
     /// is not delivered by that.
     #[arg(long)]
     auto_pick: bool,
+    /// Let them work in ordinary checkouts instead of sandboxes. These share one Git repository, so
+    /// a candidate could look at what another one did.
+    #[arg(long)]
+    no_sandbox: bool,
 }
 
 impl RaceRules {
     pub fn asked(&self, task: &str, with: &[String]) -> Value {
         json!({ "work_item_id": task, "with": with, "from": self.from, "include": self.include,
-            "fails_now": self.fails_now, "auto_pick": self.auto_pick })
+            "fails_now": self.fails_now, "auto_pick": self.auto_pick, "sandbox": !self.no_sandbox })
     }
 }
 
@@ -148,6 +152,11 @@ fn show(race: &Value, as_json: bool) {
         race["round"]
     );
     println!("all started from {}", text(race, "start"));
+    if race["sandbox"] == false {
+        println!(
+            "not independent: they work in ordinary checkouts, where each could see what the others do"
+        );
+    }
     if let Some(start) = race["baseline"]["status"].as_str() {
         println!("the check at the start: {}", plain(start));
     }

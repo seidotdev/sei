@@ -116,7 +116,7 @@ pub(super) struct Left {
 
 /// Raise it when a Bot has to have a tool that it did not have before. Codex gives a thread its tools
 /// only when it begins, so a Bot goes on in a new one then.
-pub(super) const TOOLS: i64 = 5;
+pub(super) const TOOLS: i64 = 6;
 
 /// Whether this thread of a Bot has not the tools that it needs.
 pub(super) fn lacks_tools(

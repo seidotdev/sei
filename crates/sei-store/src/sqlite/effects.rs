@@ -96,9 +96,11 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
         if let Some(why) = runs::against(tx, &task.to_string(), &doubted)? {
             return Err(StoreError::CannotRun(why));
         }
-        let agent = "SELECT agent_id FROM effect_receipts WHERE operation_id=?";
-        let agent: String = tx.query_row(agent, [id], |r| r.get(0))?;
+        let of = "SELECT agent_id,request_sha256 FROM effect_receipts WHERE operation_id=?";
+        let (agent, request): (String, String) =
+            tx.query_row(of, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         super::brief::refuse(tx, &agent)?;
+        super::talk::refuse(tx, &agent, &request)?;
     }
     if !granted {
         return Err(StoreError::CannotRun("nothing allows it any more"));
@@ -329,6 +331,12 @@ impl EffectStore for StorePool {
 
     async fn intend(&self, intent: &EffectIntent) -> StoreResult<EffectView> {
         let intent = intent.clone();
+        let agent = intent.agent_id.to_string();
+        // The same thing asked for again has another operation.
+        let request = digest(&intent.action, &intent.destination, &intent.payload);
+        let request = request.map_err(sei_types::error::SeiError::from)?;
+        self.queued(move |tx| super::talk::holds_up(tx, &agent, &request))
+            .await?;
         self.queued(move |tx| intend(tx, &intent)).await
     }
 

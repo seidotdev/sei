@@ -278,20 +278,36 @@ fn may_name(tx: &Transaction<'_>, bot: &str, task: &str) -> Result<()> {
 }
 
 /// The Tasks whose results the Task `of` is not to see now, because somebody still works on the
-/// same without them.
+/// same without them. For whoever is not one of them that ends when each handed in an answer or was
+/// ended by somebody: a run that broke off is no answer, and is tried again without the others'.
 pub(super) fn hidden(db: &Connection, of: &str) -> Result<BTreeSet<String>> {
     let going = |w: &str| APART.0.replace("w.", &format!("{w}."));
     let mut query = db.prepare_cached(&format!(
         "SELECT o.id FROM work_items o WHERE o.apart IS NOT NULL AND o.id<>?1 AND (
            o.apart=(SELECT v.apart FROM work_items v WHERE v.id=?1 AND {})
-           -- Others could pass it on. One whose first run came to nothing keeps nobody waiting.
-           OR EXISTS(SELECT 1 FROM work_items m WHERE m.apart=o.apart AND m.id<>o.id AND {}
-             AND m.plan_status<>'rejected' AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=m.id AND r.outcome IS NOT NULL)))",
+           OR EXISTS(SELECT 1 FROM work_items m WHERE m.apart=o.apart AND m.id<>o.id AND {} AND m.plan_status<>'rejected'))
+         -- The same for the candidates of a race, who do not know of each other until one is picked.
+         UNION SELECT o.id FROM work_items o JOIN work_items p ON p.id=o.parent_id AND p.lifecycle='open'
+           WHERE o.id<>?1 AND json_type(p.plan_artifact_json,'$.race') IS 'object' AND p.plan_artifact_json->>'$.race.picks[#-1].task' IS NULL
+             AND (p.id=(SELECT v.parent_id FROM work_items v WHERE v.id=?1) OR EXISTS(SELECT 1 FROM work_items m WHERE m.parent_id=p.id
+               AND m.id<>o.id AND m.lifecycle='open' AND NOT EXISTS(SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id
+                 WHERE r.task_id=m.id AND r.outcome IS NOT NULL AND s.result_json->>'$.outcome'='succeeded')))",
         going("v"),
         going("m"),
     ))?;
     let ids = query.query_map([of], |r| r.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The Session works on something that it has to find out by itself, or does nothing but look.
+pub(super) fn alone(db: &Connection, session: &str) -> Result<bool> {
+    Ok(of_session(db, session)?.is_some()
+        || db
+            .prepare_cached(&format!(
+                "SELECT 1 FROM work_items w WHERE w.bound_agent_id=? AND w.lifecycle='open' AND {}",
+                super::race::UNDECIDED
+            ))?
+            .exists([session])?)
 }
 
 /// The Bot may not give `item` what others still have to find out by themselves.

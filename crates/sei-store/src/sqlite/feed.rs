@@ -2,7 +2,7 @@
 //! outlive what it stands for nor miss it.
 use super::{
     Result, StoreError, StorePool, authorization, bots, budget, channels, deliveries, dispatch,
-    estop, evidence, gates, graph, limits,
+    duties, estop, evidence, gates, graph, limits,
     project::{NOW, new_id},
     race, results, review,
     session::{self, OBSERVED},
@@ -349,7 +349,11 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         } else if row.split || row.outcome.as_deref() == Some("completed") {
             (
                 "review",
-                review.is_some() || !review::coming(db, &row.id)?,
+                // Its lead looks at the whole of it first.
+                match row.split && review::awaited(db, &row.id)? {
+                    true => !duties::with_lead(db, &row.id)?,
+                    false => review.is_some() || !review::coming(db, &row.id)?,
+                },
                 vec![accept(db)?, cancel],
             )
         } else {

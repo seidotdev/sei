@@ -328,9 +328,19 @@ fn a_race_is_only_won_by_the_candidate_that_was_reviewed_itself() {
         go.display()
     );
     let each = [("good", "echo 3 >answer.txt"), ("late", &late[..])];
-    let args = ["--objective", &t.prompt(&each), "--verify", "sh tests/strict.sh"];
+    let args = [
+        "--objective",
+        &t.prompt(&each),
+        "--verify",
+        "sh tests/strict.sh",
+    ];
     let task = create(&t.home, &t.project, &[&args[..], &["Optional"]].concat());
-    let with = ["--with", "codex:good,codex:late", "--auto-pick", "--no-wait"];
+    let with = [
+        "--with",
+        "codex:good,codex:late",
+        "--auto-pick",
+        "--no-wait",
+    ];
     let (code, _, said) = t.race(&task, &with);
     assert_eq!(code, 0, "{said}");
     wait_for("the first of them", || {

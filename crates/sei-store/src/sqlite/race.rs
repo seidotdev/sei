@@ -15,7 +15,7 @@ use sei_types::{
     schema::WorkItemKind,
     store::{
         CandidateView, Choice, FailureNote, FeedCard, Judged, RaceNeeds, RaceStart, RaceStore,
-        RaceView, Review, Seat, StoreCaller, StoreResult, Trial, Verdict, WorkItemDraft,
+        RaceView, Review, Seat, StoreCaller, StoreResult, Trial, Verdict, Whole, WorkItemDraft,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,9 @@ pub(super) const UNPICKED: (&str, &str) = (
        AND p.plan_artifact_json->>'$.race.picks[#-1].task' IS NOT w.id)",
     "it is a candidate of a race; pick it first, with `sei tasks pick`",
 );
+/// It is one, and nobody picked yet: none of them may know of another.
+pub(super) const UNDECIDED: &str = "EXISTS(SELECT 1 FROM work_items p WHERE p.id=w.parent_id AND p.lifecycle='open' AND json_type(p.plan_artifact_json,'$.race') IS 'object'
+   AND p.plan_artifact_json->>'$.race.picks[#-1].task' IS NULL)";
 pub(super) const LOST: (&str, &str) = (
     "EXISTS(SELECT 1 FROM work_items p WHERE p.id=w.parent_id AND p.plan_artifact_json->>'$.race.picks[#-1].task'<>w.id)",
     "another candidate was picked; `sei tasks unpick` opens the race again",
@@ -64,6 +67,9 @@ pub(super) struct Kept {
     pub wanted: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<Review>,
+    /// What its lead found about all of it together, the last time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Whole>,
     /// Of a Goal: it goes on until a person ends it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ongoing: bool,
@@ -852,11 +858,13 @@ fn seat(db: &Connection, task: &str) -> Result<Option<Seat>> {
     let Some(nth) = race.tasks.iter().position(|of| of == task) else {
         return Ok(None);
     };
+    let alone = race.of.sandbox && race.picked().is_none();
     Ok(Some(Seat {
         race: parent.parse().map_err(|_| StoreError::Reconcile)?,
         repairs: (race.of.repairs).saturating_sub(race.repaired.get(task).copied().unwrap_or(0)),
         start: race.of.start,
         sandbox: race.of.sandbox,
+        alone,
         choice: race.of.candidates[nth].clone(),
         check: race.of.check,
     }))

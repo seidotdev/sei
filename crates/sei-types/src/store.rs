@@ -3703,6 +3703,8 @@ pub struct Seat {
     pub race: crate::id::WorkItemId,
     pub start: String,
     pub sandbox: bool,
+    /// It has to find its way without the others, since nobody picked one yet.
+    pub alone: bool,
     pub choice: Choice,
     pub check: Option<Value>,
     pub repairs: u64,
@@ -3891,6 +3893,27 @@ pub struct Review {
     pub at: String,
 }
 
+/// What its lead found when it held all that the parts of its work left against what was wanted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Whole {
+    /// What exactly it is about, as in [`Review::version`]. At first it may be only the start of it.
+    pub version: String,
+    pub done: bool,
+    /// The results that show it, and the Tasks whose own check does.
+    pub shown_by: Vec<String>,
+    pub missing: Vec<String>,
+    /// The store sets this and what follows: who leads the work, in which turn it said so, and what
+    /// it had been woken for.
+    #[serde(default)]
+    pub by: String,
+    #[serde(default)]
+    pub turn: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duties: Vec<String>,
+    #[serde(default)]
+    pub at: String,
+}
+
 /// Something that a Goal, or a Task with parts, lacks although all of it is over.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Gap {
@@ -3925,6 +3948,12 @@ pub struct ReviewView {
     /// Of a Goal: with this a person accepts it with these gaps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
+    /// Stands for what is there now, once all of it is over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// What its lead found about all of it together, if that is about what is there now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Whole>,
     /// The last one, if it is about what is there now.
     pub current: Option<Review>,
     pub earlier: usize,
@@ -3984,6 +4013,14 @@ pub trait ReviewStore {
         &self,
         turn: crate::id::PhysicalSessionId,
         id: crate::id::WorkItemId,
+    ) -> StoreResult<ReviewView>;
+    /// The Bot whose turn this is held all that the parts of its work left against what was wanted.
+    /// This closes a Task with parts if nothing else is missing, and never a Goal.
+    async fn check_whole(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        id: crate::id::WorkItemId,
+        found: &Whole,
     ) -> StoreResult<ReviewView>;
     /// Tasks that wait for nothing but a review, and what its lead wants one of.
     async fn reviews_due(&self) -> StoreResult<Vec<crate::id::WorkItemId>>;
@@ -5370,6 +5407,9 @@ pub struct NewFinding {
     /// speak against a note about the project, by its name.
     pub based_on: Vec<String>,
     pub disputes: Vec<String>,
+    /// Other Tasks of the same Goal that have to know. They are told once the user lets those that work
+    /// for the Goal talk to each other.
+    pub tasks: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -6291,4 +6331,133 @@ pub trait CheckpointStore {
         protection: crate::id::CheckpointId,
         outcome: Value,
     ) -> StoreResult<()>;
+}
+
+/// Whom the user lets talk to each other: the coordinators of two projects, or all that work for a Goal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TalkBetween {
+    Projects(crate::id::ProjectId, crate::id::ProjectId),
+    Goal(crate::id::WorkItemId),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TalkGrant {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_title: Option<String>,
+    /// Each with its `id` and `name`.
+    pub projects: Vec<serde_json::Value>,
+    pub since: String,
+}
+
+/// What one agent tells or asks another.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Say {
+    /// An agent, or a Task, which stands for whoever has it.
+    pub to: String,
+    pub text: String,
+    /// Results that both may read.
+    pub results: Vec<String>,
+    pub ask: bool,
+    /// Go on only when it is settled.
+    pub wait: bool,
+    /// How long a question is open.
+    pub minutes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Uttered {
+    pub id: String,
+    pub state: String,
+}
+
+/// A question of one agent to another, to be answered by itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToAnswer {
+    pub to: crate::id::AgentId,
+    pub name: String,
+    pub asker: String,
+    pub grant: String,
+    /// Who began to ask, and for which Task or Goal: they pay for it.
+    pub payer: crate::id::AgentId,
+    pub for_work: Option<crate::id::WorkItemId>,
+    pub question: Question,
+    /// All that it may be answered from.
+    pub material: serde_json::Value,
+    /// Its history too, if whoever asks may know all of that.
+    pub record: Option<crate::id::AgentId>,
+    /// Whom it can be passed on to, with their names.
+    pub others: Vec<(String, String)>,
+    pub choice: Option<Choice>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub id: String,
+    pub from: String,
+    pub text: String,
+    /// What came of it where it was passed on.
+    pub heard: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnswerEnd {
+    Said(Answered),
+    /// A usage limit, or the machine slept.
+    NotNow,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answered {
+    /// It is an answer, and not why there is none.
+    pub can: bool,
+    pub text: String,
+    /// The results that it is from.
+    pub used: Vec<String>,
+    /// Whom to ask instead, and what.
+    pub pass_on: Option<(String, String)>,
+}
+
+/// What agents tell and ask each other, as far as the user lets them. It is never the word of a
+/// person, gives no right and starts no work.
+pub trait TalkStore {
+    /// Without `really` it only says what that would be.
+    async fn let_talk(&self, between: TalkBetween, really: bool) -> StoreResult<TalkGrant>;
+    /// They may not any more, from this moment on. Returns what is not over or was not read yet: whether
+    /// each `stays` because of something else that the user allowed. Without `really` nothing changes.
+    async fn end_talk(&self, grant: &str, really: bool) -> StoreResult<Vec<serde_json::Value>>;
+    /// What is allowed, and the newest messages, in one project or in all.
+    async fn talks(
+        &self,
+        project: Option<crate::id::ProjectId>,
+    ) -> StoreResult<(Vec<TalkGrant>, Vec<serde_json::Value>)>;
+    /// Whom this turn can reach, what they are at, and what it was not told yet.
+    async fn team(&self, turn: crate::id::PhysicalSessionId) -> StoreResult<serde_json::Value>;
+    /// What it was not told yet. `tell`: it is, by this.
+    async fn team_news(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        tell: bool,
+    ) -> StoreResult<Option<serde_json::Value>>;
+    async fn say(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        key: &str,
+        what: &Say,
+    ) -> StoreResult<Uttered>;
+    async fn call_off(&self, turn: crate::id::PhysicalSessionId, question: &str)
+    -> StoreResult<()>;
+    async fn open_result(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        result: &str,
+    ) -> StoreResult<serde_json::Value>;
+    /// The questions that it is time for, but none for those that answer already.
+    async fn to_answer(&self, busy: Vec<crate::id::AgentId>) -> StoreResult<Vec<ToAnswer>>;
+    async fn answered(&self, asked: &ToAnswer, end: AnswerEnd) -> StoreResult<()>;
+    /// The Bots that wait for a turn because something they asked is settled.
+    async fn woken_by_talk(&self) -> StoreResult<Vec<crate::id::AgentId>>;
 }

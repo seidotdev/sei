@@ -221,7 +221,10 @@ pub async fn answer(
             use sei_store::ReviewStore;
             let work = asked["work"].as_str().and_then(|id| id.parse().ok());
             let work = work.ok_or_else(|| invalid("name the work by its ID"))?;
-            if asked["why"].as_str().is_none_or(|why| why.trim().is_empty()) {
+            if asked["why"]
+                .as_str()
+                .is_none_or(|why| why.trim().is_empty())
+            {
                 return Err(invalid("say why it needs one"));
             }
             let view = store.ask_review(session.physical_session_id, work).await?;
@@ -230,6 +233,27 @@ pub async fn answer(
                 None => json!({ "state": "asked for",
                     "note": "It is done after this turn, and you are woken when there is an answer." }),
             })
+        }
+        Some("sei_check_whole") => {
+            use sei_store::ReviewStore;
+            let work = asked["work"].as_str().and_then(|id| id.parse().ok());
+            let work = work.ok_or_else(|| invalid("name the work by its ID"))?;
+            let missing = texts(asked, "missing")?.into_iter();
+            let found = sei_types::store::Whole {
+                version: asked["version"].as_str().unwrap_or_default().into(),
+                done: asked["done"] == true,
+                shown_by: texts(asked, "shown_by")?,
+                missing: missing.map(|one| redactor.all(&one).text).collect(),
+                by: String::new(),
+                turn: String::new(),
+                duties: Vec::new(),
+                at: String::new(),
+            };
+            let view = store
+                .check_whole(session.physical_session_id, work, &found)
+                .await?;
+            Ok(json!({ "state": "noted", "review": reviewed(&view),
+                "note": "It counts until a part of it, what was wanted, or what you named changes. Only the user completes a Goal." }))
         }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
         Some("sei_go_to_project") => {
@@ -706,6 +730,7 @@ fn reviewed(view: &sei_types::store::ReviewView) -> Value {
     if view.over {
         let gaps = view.gaps.iter().take(MOST_FOUND);
         shown["all_is_over"] = json!(true);
+        shown["version"] = json!(view.version.as_deref().map(|version| &version[..12]));
         shown["gaps"] = json!(gaps.map(|gap| line(&gap.to_string())).collect::<Vec<_>>());
     }
     shown

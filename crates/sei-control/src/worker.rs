@@ -1254,6 +1254,8 @@ pub(crate) struct TurnHost<'a> {
     pub derived: Option<&'a crate::derived::Derived>,
     /// The folder of the Space, for what `@sei` is told of this machine.
     pub home: Option<&'a std::path::Path>,
+    /// Has the daemon look at once at what is due.
+    pub alarm: Option<&'a tokio::sync::Notify>,
     /// Takes the panels of an agent that runs somewhere else.
     pub panels: Option<crate::daemon::Taker>,
     /// What the turn began to be paid with, if this daemon chose that.
@@ -1306,6 +1308,7 @@ impl<'a> TurnHost<'a> {
             aside: None,
             desk: None,
             home: None,
+            alarm: None,
             derived: None,
             panels: None,
             account: None,
@@ -1449,130 +1452,12 @@ impl<'a> TurnHost<'a> {
             }
             // Who asks is this turn, whatever the arguments say.
             "worker.diary" => {
-                use sei_types::store::SliceReader;
-                let turn = self.session.physical_session_id;
-                let asked = &params["params"];
-                match params["tool"].as_str() {
-                    Some(tool @ ("sei_diary_read" | "sei_diary_event_payload")) => {
-                        let (reader, source) = match &self.bot {
-                            Some(_) if !asked["task"].is_null() => {
-                                crate::bots::about(self.store, turn, &asked["task"]).await?
-                            }
-                            _ => (SliceReader::Turn(turn), self.session.session_id),
-                        };
-                        let own = Some(source);
-                        let answer = match tool {
-                            "sei_diary_read" => {
-                                crate::diary::read(self.store, reader, own, self.zone, asked).await
-                            }
-                            _ => crate::diary::event_payload(self.store, reader, own, asked).await,
-                        };
-                        answer.map_err(|e| match reader {
-                            SliceReader::Task { .. } if e.code == ErrorCode::ScopeForbidden => {
-                                crate::bots::not_yours()
-                            }
-                            _ => e,
-                        })
-                    }
-                    Some(sei_worker::harness::PANEL) => {
-                        let (Some(panels), Some(redactor)) = (&self.panels, &self.bot) else {
-                            return Err(invalid("no such tool"));
-                        };
-                        panels.take(redactor, asked).await
-                    }
-                    Some(sei_worker::harness::ASKS) => {
-                        let (Some(panels), Some(redactor)) = (&self.panels, &self.bot) else {
-                            return Err(invalid("no such tool"));
-                        };
-                        panels.ask(redactor, asked).await
-                    }
-                    Some("sei_find_results") => {
-                        let derived = self.derived.ok_or_else(|| invalid("no such tool"))?;
-                        let project = match &self.bot {
-                            Some(_) => {
-                                let who = (self.session.session_id, turn);
-                                Some(crate::bots::project_of(self.store, who, asked).await?)
-                            }
-                            None => None,
-                        };
-                        crate::results::find(self.store, derived, turn, project, asked).await
-                    }
-                    Some(sei_worker::harness::LIBRARY) => {
-                        let project = match &self.bot {
-                            Some(_) => {
-                                let who = (self.session.session_id, turn);
-                                Some(crate::bots::project_of(self.store, who, asked).await?)
-                            }
-                            None => None,
-                        };
-                        let bot = self.bot.is_some();
-                        crate::library::answer(self.store, turn, bot, project, asked).await
-                    }
-                    Some(sei_worker::harness::CODE) => {
-                        let (Some((root, commit)), Some(clean)) = (&self.code, &self.clean) else {
-                            return Err(invalid("no such tool"));
-                        };
-                        crate::ways::code(root, commit, clean, asked).await
-                    }
-                    Some("sei_maintain") => {
-                        let (Some(home), Some(clean)) = (self.home, &self.bot) else {
-                            return Err(invalid("no such tool"));
-                        };
-                        crate::upkeep::answer(self.store, self.session, (home, clean), asked).await
-                    }
-                    tool => match &self.bot {
-                        Some(redactor) => {
-                            crate::bots::answer(self.store, self.session, redactor, tool, asked)
-                                .await
-                        }
-                        None if tool == Some("sei_session_message") => {
-                            let who = (self.session.session_id, turn);
-                            crate::links::message(self.store, who, &self.clean, asked).await
-                        }
-                        None if tool == Some("sei_share_finding") => {
-                            let clean =
-                                self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
-                            crate::results::share(self.store, turn, clean, asked).await
-                        }
-                        None if tool == Some("sei_project_notes") => {
-                            use sei_store::BriefStore;
-                            let brief = self.store.look_at_brief(turn).await?;
-                            let topic = asked["topic"].as_str().map(str::trim);
-                            let notes = (brief.notes.iter()).filter(|note| {
-                                note.topic.is_none() || note.topic.as_deref() == topic
-                            });
-                            let notes: Vec<_> = notes.map(crate::bots::note).collect();
-                            Ok(json!({ "from_the_user": brief.instructions, "notes": notes }))
-                        }
-                        None if tool == Some("sei_delegate") => {
-                            let clean =
-                                self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
-                            crate::ways::delegate(self.store, turn, clean, asked).await
-                        }
-                        None if tool == Some(sei_types::store::ADD_REPOSITORY) => {
-                            let ready = self.reach.zip(self.clean.as_ref());
-                            let ((at, on), clean) = ready.ok_or_else(|| {
-                                invalid(
-                                    "only codex and claude on this machine can get a folder more",
-                                )
-                            })?;
-                            crate::reach::add(self.store, at, on, turn, clean, asked).await
-                        }
-                        None if tool == Some("sei_reply") => {
-                            use sei_store::ChannelStore;
-                            let clean =
-                                self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
-                            let text = clean.all(asked["text"].as_str().unwrap_or_default()).text;
-                            self.store.draft_reply(turn, &text).await?;
-                            self.told();
-                            Ok(
-                                json!({ "suggested": true, "note": "It goes out once the user has \
-                                approved it. Do not wait for that, and do not say it was sent." }),
-                            )
-                        }
-                        None => Err(invalid("no such tool")),
-                    },
+                let mut answer = self.look_up(&params).await?;
+                if params["tool"] != sei_worker::harness::TEAM {
+                    crate::talk::hint(self.store, self.session.physical_session_id, &mut answer)
+                        .await;
                 }
+                Ok(answer)
             }
             "worker.opened" => {
                 let opened: sei_types::store::Opened = serde_json::from_value(params)
@@ -1619,6 +1504,136 @@ impl<'a> TurnHost<'a> {
                 Ok(json!(next))
             }
             _ => Err(invalid("unknown Worker method")),
+        }
+    }
+
+    /// Answer one of Sei's own tools. Who asks is this turn, whatever the arguments say.
+    async fn look_up(&mut self, params: &Value) -> Result<Value, SeiError> {
+        use sei_types::store::SliceReader;
+        let turn = self.session.physical_session_id;
+        let asked = &params["params"];
+        match params["tool"].as_str() {
+            Some(sei_worker::harness::TEAM) => {
+                let clean = self.bot.as_ref().or(self.clean.as_ref());
+                let clean = clean.ok_or_else(|| invalid("no such tool"))?;
+                let answer = crate::talk::answer(self.store, turn, clean, asked).await?;
+                if let Some(alarm) = self.alarm {
+                    alarm.notify_one();
+                }
+                Ok(answer)
+            }
+            Some(tool @ ("sei_diary_read" | "sei_diary_event_payload")) => {
+                let (reader, source) = match &self.bot {
+                    Some(_) if !asked["task"].is_null() => {
+                        crate::bots::about(self.store, turn, &asked["task"]).await?
+                    }
+                    _ => (SliceReader::Turn(turn), self.session.session_id),
+                };
+                let own = Some(source);
+                let answer = match tool {
+                    "sei_diary_read" => {
+                        crate::diary::read(self.store, reader, own, self.zone, asked).await
+                    }
+                    _ => crate::diary::event_payload(self.store, reader, own, asked).await,
+                };
+                answer.map_err(|e| match reader {
+                    SliceReader::Task { .. } if e.code == ErrorCode::ScopeForbidden => {
+                        crate::bots::not_yours()
+                    }
+                    _ => e,
+                })
+            }
+            Some(sei_worker::harness::PANEL) => {
+                let (Some(panels), Some(redactor)) = (&self.panels, &self.bot) else {
+                    return Err(invalid("no such tool"));
+                };
+                panels.take(redactor, asked).await
+            }
+            Some(sei_worker::harness::ASKS) => {
+                let (Some(panels), Some(redactor)) = (&self.panels, &self.bot) else {
+                    return Err(invalid("no such tool"));
+                };
+                panels.ask(redactor, asked).await
+            }
+            Some("sei_find_results") => {
+                let derived = self.derived.ok_or_else(|| invalid("no such tool"))?;
+                let project = match &self.bot {
+                    Some(_) => {
+                        let who = (self.session.session_id, turn);
+                        Some(crate::bots::project_of(self.store, who, asked).await?)
+                    }
+                    None => None,
+                };
+                crate::results::find(self.store, derived, turn, project, asked).await
+            }
+            Some(sei_worker::harness::LIBRARY) => {
+                let project = match &self.bot {
+                    Some(_) => {
+                        let who = (self.session.session_id, turn);
+                        Some(crate::bots::project_of(self.store, who, asked).await?)
+                    }
+                    None => None,
+                };
+                let bot = self.bot.is_some();
+                crate::library::answer(self.store, turn, bot, project, asked).await
+            }
+            Some(sei_worker::harness::CODE) => {
+                let (Some((root, commit)), Some(clean)) = (&self.code, &self.clean) else {
+                    return Err(invalid("no such tool"));
+                };
+                crate::ways::code(root, commit, clean, asked).await
+            }
+            Some("sei_maintain") => {
+                let (Some(home), Some(clean)) = (self.home, &self.bot) else {
+                    return Err(invalid("no such tool"));
+                };
+                crate::upkeep::answer(self.store, self.session, (home, clean), asked).await
+            }
+            tool => match &self.bot {
+                Some(redactor) => {
+                    crate::bots::answer(self.store, self.session, redactor, tool, asked).await
+                }
+                None if tool == Some("sei_session_message") => {
+                    let who = (self.session.session_id, turn);
+                    crate::links::message(self.store, who, &self.clean, asked).await
+                }
+                None if tool == Some("sei_share_finding") => {
+                    let clean = self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
+                    crate::results::share(self.store, turn, clean, asked).await
+                }
+                None if tool == Some("sei_project_notes") => {
+                    use sei_store::BriefStore;
+                    let brief = self.store.look_at_brief(turn).await?;
+                    let topic = asked["topic"].as_str().map(str::trim);
+                    let notes = (brief.notes.iter())
+                        .filter(|note| note.topic.is_none() || note.topic.as_deref() == topic);
+                    let notes: Vec<_> = notes.map(crate::bots::note).collect();
+                    Ok(json!({ "from_the_user": brief.instructions, "notes": notes }))
+                }
+                None if tool == Some("sei_delegate") => {
+                    let clean = self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
+                    crate::ways::delegate(self.store, turn, clean, asked).await
+                }
+                None if tool == Some(sei_types::store::ADD_REPOSITORY) => {
+                    let ready = self.reach.zip(self.clean.as_ref());
+                    let ((at, on), clean) = ready.ok_or_else(|| {
+                        invalid("only codex and claude on this machine can get a folder more")
+                    })?;
+                    crate::reach::add(self.store, at, on, turn, clean, asked).await
+                }
+                None if tool == Some("sei_reply") => {
+                    use sei_store::ChannelStore;
+                    let clean = self.clean.as_ref().ok_or_else(|| invalid("no such tool"))?;
+                    let text = clean.all(asked["text"].as_str().unwrap_or_default()).text;
+                    self.store.draft_reply(turn, &text).await?;
+                    self.told();
+                    Ok(
+                        json!({ "suggested": true, "note": "It goes out once the user has \
+                        approved it. Do not wait for that, and do not say it was sent." }),
+                    )
+                }
+                None => Err(invalid("no such tool")),
+            },
         }
     }
 

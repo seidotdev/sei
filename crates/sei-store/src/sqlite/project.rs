@@ -666,7 +666,16 @@ pub(super) fn outbound_now(
         Some(project) => {
             let mut all: Vec<OutboundGrant> = listed(db, project, OUTBOUND)?;
             // What only looks into something reaches its model, and nothing else outside.
-            if super::ways::of_session(db, &session.to_string())?.is_some() {
+            // Nor does one that has to do without what others left there.
+            let session = session.to_string();
+            let own = format!(
+                "SELECT 1 FROM work_items w JOIN work_items r ON r.id=w.parent_id WHERE w.bound_agent_id=? AND {}
+                   AND r.plan_artifact_json->>'$.race.sandbox'",
+                super::race::UNDECIDED
+            );
+            if super::ways::of_session(db, &session)?.is_some()
+                || db.prepare_cached(&own)?.exists([&session])?
+            {
                 all.retain(|grant| grant.as_str().starts_with("llm:"));
             }
             Ok(all)

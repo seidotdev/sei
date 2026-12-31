@@ -80,6 +80,7 @@ pub async fn share(
         replaces: asked["replaces"].as_str().map(str::to_owned),
         based_on: list("based_on"),
         disputes: list("disputes"),
+        tasks: list("for"),
     };
     let kept = store.share_finding(turn, &new).await?;
     let note = match kept.shared {

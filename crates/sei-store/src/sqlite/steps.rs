@@ -2,7 +2,7 @@
 //! daemon that starts later goes on where the last one stopped. One that rests costs nothing.
 use super::{
     Result, StoreError, StorePool, bots, brief, duties, effects, gates, graph, handed, hosts,
-    limits, project::NOW, reach, runs, session,
+    limits, project::NOW, reach, runs, session, talk,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -79,14 +79,18 @@ impl Step {
 }
 
 /// The step `s` may not go on yet: nobody knows what its run did outside, or its Task was given
-/// something to wait for since, or the Bot in charge of it is paused.
+/// something to wait for since or waits for an answer, or the Bot in charge of it is paused.
 fn held() -> String {
     let unmet = graph::unmet("(SELECT o.task_id FROM runs o WHERE o.id=s.run_id)");
     let paused = format!(
         "EXISTS(SELECT 1 FROM runs o JOIN work_items w ON w.id=o.task_id WHERE o.id=s.run_id AND {})",
         bots::PAUSED.0
     );
-    format!("({} OR {unmet} OR {paused})", effects::OPEN)
+    format!(
+        "({} OR {} OR {unmet} OR {paused})",
+        effects::OPEN,
+        talk::OPEN
+    )
 }
 
 /// The step a run is at. It has one at most.
@@ -262,6 +266,14 @@ pub(super) fn settle(
             })
         }
         _ => next,
+    };
+    let next = match next {
+        None if outcome == Outcome::Succeeded && talk::rests(tx, &step.run)? => Some(NextStep {
+            prompt: talk::GO_ON.into(),
+            launch: step.state.launch.clone(),
+            when: When::Now,
+        }),
+        next => next,
     };
     // Nothing is finished by somebody who goes by what does not count any more.
     let next = match next {
@@ -725,6 +737,7 @@ impl StorePool {
                     .chain(duties::next(db)?)
                     .chain(super::schedule::next(db)?)
                     .chain(handed::next(db)?)
+                    .chain(talk::next(db)?)
                     .chain(super::flows::next(db)?)
                     .chain(super::pulls::next(db)?)
                     .min() else {

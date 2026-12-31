@@ -586,6 +586,8 @@ for line in sys.stdin:
             mode = state("later") or "edit"
         if prompt.startswith("You ended your turn to wait"):
             mode = "edit"
+        if "what you waited for is settled" in prompt:
+            mode = "edit"
         if prompt.startswith("The user has approved"):
             mode = "ask"
         if prompt.startswith("You can work in these repositories now"):
@@ -603,7 +605,7 @@ for line in sys.stdin:
         sys.stderr.flush()
         if aside and not prompt.endswith("fake:hang"):
             used({"total": [40, 0, 5], "last": [40, 0, 5]})
-            kept = {"<pages": "facts", "<facts>": "tasks", "<asked>": "review.codex", "<wanted>": "guess", "<notes>": "tidy"}.get(prompt.splitlines()[0].split("-")[0])
+            kept = {"<pages": "facts", "<facts>": "tasks", "<asked>": "review.codex", "<wanted>": "guess", "<notes>": "tidy", "<material>": "answers"}.get(prompt.splitlines()[0].split("-")[0])
             answer = "Between us: " + prompt.splitlines()[-1]
             if prompt.startswith("<waiting>"):
                 answer = beside(prompt)

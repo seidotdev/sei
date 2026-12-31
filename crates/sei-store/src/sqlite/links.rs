@@ -109,9 +109,9 @@ fn send(
     }
     let target = to.to_string();
     for one in [&from, &target] {
-        if ways::of_session(tx, one)?.is_some() {
+        if ways::alone(tx, one)? {
             return Err(StoreError::CannotRun(
-                "one of the two only looks into something by itself, so it hands in what it found and \
+                "one of the two has to find its answer by itself, so it hands in what it found and \
                  talks to nobody",
             ));
         }
@@ -201,10 +201,11 @@ fn send(
     Ok(answers && !reference.ends_with(ANSWER))
 }
 
-/// Whether the message may still be given to `to`: links and sandboxes can change while it waits.
+/// Whether the message may still be given to `to`: all that it depends on can change while it waits.
 pub(super) fn welcome(db: &Connection, from: AgentId, to: AgentId) -> Result<()> {
-    let to = to.to_string();
-    match linked(db, &from.to_string(), &to)? && authorization::confined(db, &to)? {
+    let (from, to) = (from.to_string(), to.to_string());
+    let alone = ways::alone(db, &from)? || ways::alone(db, &to)?;
+    match !alone && linked(db, &from, &to)? && authorization::confined(db, &to)? {
         true => Ok(()),
         false => Err(StoreError::Forbidden),
     }

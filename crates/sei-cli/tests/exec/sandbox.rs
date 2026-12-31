@@ -960,6 +960,51 @@ fn a_race_that_a_bot_asked_for_waits_for_you_and_runs_in_sandboxes() {
     assert_eq!(made.len(), 2, "each had a sandbox of its own");
 }
 
+/// One of them is done and was checked. What the other one can find in Git must not have it.
+#[test]
+fn a_candidate_of_a_race_finds_nothing_of_what_another_one_did() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let all = "git cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' | \
+               while read type id; do if test $type = blob; then git cat-file blob $id; echo; fi; done";
+    let script = format!(
+        "case $FAKE_MODEL in first) printf 'made by %s\\n' first >answer.txt;; \
+         *) until test -e go; do sleep 0.2; done; ({all}; git log --all --format=%an%s) >seen.txt;; esac"
+    );
+    let objective = format!("fake:web {}", json!([{ "sh": script }]));
+    let new = ["tasks", "create", "--project", &project, "--objective"];
+    let check = ["--verify", "true", "Find a way"];
+    let made = done(home, &[&new[..], &[&objective], &check].concat());
+    let task = made["work_item_id"].as_str().unwrap();
+    let with = ["--with", "codex:first,codex:spy", "--no-wait", "--json"];
+    done(home, &[&["tasks", "race", task][..], &with].concat());
+    let look = || done(home, &["tasks", "compare", task, "--json"]);
+    wait_for("the first to be checked", || {
+        look()["candidates"][0]["verdict"] == "passed"
+    });
+    let race = look();
+    assert_eq!(race["sandbox"], true);
+    assert_eq!(race["candidates"][1]["verdict"], "running", "{race}");
+    let made = walk(&home.join("space/sandboxes"));
+    let first = made
+        .iter()
+        .find(|file| file.ends_with("answer.txt"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(first).unwrap(), "made by first\n");
+    let project = first.ancestors().nth(4).unwrap();
+    let mut all = fs::read_dir(project)
+        .unwrap()
+        .map(|one| one.unwrap().path().join("work/demo"));
+    let spy = all
+        .find(|at| at.is_dir() && !first.starts_with(at))
+        .unwrap();
+    fs::write(spy.join("go"), "").unwrap();
+    wait_for("both to end", || look()["over"] == true);
+    let seen = fs::read_to_string(spy.join("seen.txt")).unwrap();
+    assert!(seen.len() > 20, "it could look: {seen}");
+    assert!(!seen.contains("made by first"), "{seen}");
+}
+
 #[test]
 fn work_that_only_tries_has_a_sandbox_and_no_service_and_leaves_nothing_behind() {
     let (dir, project, _log, _service, _up) = ready();

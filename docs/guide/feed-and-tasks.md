@@ -255,7 +255,9 @@ sei tasks pick <candidate-id> --seen <version>
 
 **You decide.** Picking a candidate only means that you go on with it. It is neither accepted nor delivered, the others stay as they are, and you can change your mind. If one is good enough before the others are done, pick it and stop them. A result that comes in late changes nothing. The race shows what each one cost, and the budget of the Task holds for all of them together.
 
-A Bot can suggest a race too. It has to name a budget, always waits for your approval, and every candidate then runs in a [sandbox](../cli/commands.md#sandboxes).
+**Each finds its own way.** Every candidate works in a [sandbox](../cli/commands.md#sandboxes) with a Git repository of its own. Until you pick one, no candidate finds the files, commits, results or conversation of another, and none can send messages, ask others or use a service of the project, where one could leave something for the next. If Sei cannot make such a sandbox here, as on Windows, the race does not start. `--no-sandbox` starts it all the same, in ordinary checkouts of one Git repository; the race then says that it is not independent.
+
+A Bot can suggest a race too. It has to name a budget, and always waits for your approval.
 
 ### Look into something without changing it
 
@@ -307,6 +309,29 @@ An agent at work on a Task can find that it needs a second opinion, or evidence 
 
 `sei tasks board` shows for each such Task who asked for it. The Bot in charge stays the same for all of them. An agent can wait for five others at once, and a Task in a Goal takes one of the places of that Goal.
 
+### Let agents talk to each other
+
+Agents that work on parts of the same thing often need one fact from each other. You can let them have it without going through you:
+
+```bash
+sei talk allow --goal <goal-id>                 # shows what they could then read
+sei talk allow --goal <goal-id> --yes           # all that work for this Goal
+sei talk allow <project-id> <project-id> --yes  # the coordinators of two projects
+```
+
+To be in the same Space, project or Goal is not enough: without this, no agent reaches another. Whoever joins the Goal later is included, and whoever leaves it is not any more. If the Goal gets another project later, allow it again.
+
+- **They tell each other what matters.** An agent can name the Tasks that have to know what it found. Those are told once, with their next step, and so is whoever builds on a result that has a newer version, is disputed or turned out wrong. Nobody else hears of it, and nobody is started because of it.
+- **They ask each other.** A question is answered beside the work of whoever is asked, by a model without tools that sees only what the one who asks may know. Each question is answered by itself. Within a Goal that is what the Tasks for it found and delivered, and, if a Session only ever worked for this Goal in the same project, what was said there. Between two coordinators it is only what their projects [share](#share-results-across-tasks). What you told a Bot is never in it. If the records do not say it, the answer says that.
+- **They can wait for the answer.** The agent ends its turn, takes no place meanwhile, and goes on by itself with the answer or with why there is none. A question is open for an hour unless the agent says otherwise, a day at most. An answer that comes too late is still told, and starts nothing.
+- **A message is no order.** Sei tells each agent that it comes from another one and is a claim to check. It gives no permission, starts no Task and never counts as your word.
+- **Before something costly, new messages are read.** An agent that wants another one to look into something, or wants to change something outside, first has to read what is new for it, once for each such request. A command that it runs in its own shell is not held up.
+- **Whoever asks pays.** Answers count for the budget of the Goal, or else for the Task that asked. A coordinator without a Task uses its own account, as when it talks to you. Without a budget left, nobody answers.
+
+`sei talk list` shows all of it. `sei talk end <number>` takes it back at once: what was not read is not told any more, and open questions end, unless something else that you allowed covers them.
+
+Work that has to be judged independently is never part of this: [several that look into the same](#look-into-something-without-changing-it), the candidates of a [race](#give-one-task-to-several-at-once), and what somebody outside of the Space asked for. Nor does a result of one candidate of a race show for the others before you pick one.
+
 ### Let another model look at it
 
 A check only finds what it looks for. For work that matters more, let a model that had no part in it look too:
@@ -326,9 +351,11 @@ You decide whether a review is needed, for a Task as for a Goal, and however ris
 
 ### Complete a Goal
 
-Parts can each pass their own check, and still not work together. So a Bot that leads a Goal holds what came of it against the Goal itself, and suggests a Task that tries the parts together if nothing shows that yet. It then tells you how far the Goal is reached, what is missing, and in which order to merge. It cannot complete the Goal, merge or publish.
+Parts can each pass their own check, and still not work together. So once all Tasks of a Goal are over, Sei wakes the Bot that leads it. It holds what came of them against the Goal itself, and suggests a Task that tries the parts together if nothing shows that yet. Sei keeps what it found: whether all of it together is what you wanted, what shows that, and what is missing. The Bot can only name results that still count and Tasks whose own check passed. When a part, the Goal's text or one of these changes, it has to look again. It then tells you how far the Goal is reached, what is missing, and in which order to merge. It cannot complete the Goal, merge or publish.
 
-`sei tasks complete <goal-id>` is yours. All Tasks of the Goal have to be over, and at least one has to be done. If one was cancelled, or was accepted although its check did not pass, or handed in what you rejected later, or if the last review found something, Sei names that and completes nothing. Have it done, or accept the Goal as it is with the `--seen` that Sei prints. If anything changes in between, you are asked again.
+`sei tasks complete <goal-id>` is yours. All Tasks of the Goal have to be over, and at least one has to be done. If its Bot did not say yet that all of it together is what you wanted, or found that it is not, if a Task was cancelled, or was accepted although its check did not pass, or handed in what you rejected later, or if the last review found something, Sei names that and completes nothing. Have it done, or accept the Goal as it is with the `--seen` that Sei prints. If anything changes in between, you are asked again.
+
+The same holds for a Task that was split up and that a Bot leads: with `--no-review` it closes by itself only once its Bot said so. Without such a Bot, you are the one who looks at the whole.
 
 A Goal that you made with `--ongoing` is not over because something was delivered. A Goal from before reviews were up to you still needs one, until you say `sei tasks edit <goal-id> --review off`.
 

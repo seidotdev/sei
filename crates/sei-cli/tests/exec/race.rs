@@ -67,7 +67,14 @@ impl Track {
     }
 
     pub fn race(&self, task: &str, more: &[&str]) -> (i32, Value, String) {
-        let args = [&["race", task][..], more, &PASS, &["--json"]].concat();
+        // Its check writes outside of the checkout.
+        let args = [
+            &["race", task, "--no-sandbox"][..],
+            more,
+            &PASS,
+            &["--json"],
+        ]
+        .concat();
         tasks(&self.home, &args)
     }
 
@@ -259,6 +266,7 @@ fn whoever_adopts_early_stops_the_others_and_a_late_result_changes_nothing() {
     let with = "codex:good,codex:slow,pi";
     let args = [
         &["exec", "--project", &t.project, "--race", with, "--no-wait"][..],
+        &["--no-sandbox"],
         &["--verify", "sh tests/strict.sh"],
         &PASS,
         &[&prompt],

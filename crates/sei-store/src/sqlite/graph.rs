@@ -826,12 +826,17 @@ pub(super) fn close(tx: &Transaction<'_>, id: &str, how: &str) -> Result<()> {
         super::told::done(tx, id)?;
     }
     // What it was a part of may be done with it.
-    let parent: Option<String> =
-        tx.query_row("SELECT parent_id FROM work_items WHERE id=?", [id], |r| {
-            r.get(0)
-        })?;
-    match parent {
-        Some(parent) if !race::closed(tx, &parent, id)? => settle(tx, &parent),
+    let (parent, goal): (Option<String>, Option<String>) = tx.query_row(
+        "SELECT parent_id,goal_id FROM work_items WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    match (parent, goal) {
+        (Some(parent), _) if !race::closed(tx, &parent, id)? => {
+            settle(tx, &parent)?;
+            review::over(tx, &parent)
+        }
+        (None, Some(goal)) => review::over(tx, &goal),
         _ => Ok(()),
     }
 }

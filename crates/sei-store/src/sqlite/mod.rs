@@ -71,6 +71,7 @@ mod schedule;
 mod session;
 mod steps;
 mod takeover;
+mod talk;
 mod trace;
 mod upkeep;
 mod workspaces;

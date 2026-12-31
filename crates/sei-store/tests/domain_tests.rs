@@ -2069,6 +2069,23 @@ fn diary_grants_isolate_tasks_sharing_a_session_and_turn() {
     let read = |cursor| block_on(pool.diary_page(&reader, &query, cursor, NonZeroU32::MIN));
     let page = read(None).unwrap();
     assert_eq!(page.entries[0].id, event(6).id);
+    // While others still race for the same, whoever leads them all could pass it on.
+    let race = "wrk_01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    for (id, parent, plan) in [
+        (race, None, Some(r#"{"race":{}}"#)),
+        ("wrk_01ARZ3NDEKTSV4RRFFQ69G5FAY", Some(race), None),
+    ] {
+        db.execute("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,parent_id,plan_artifact_json,title,created_at,updated_at)
+          VALUES(?,'task','owner',?,?,?,?,'race','now','now')", (id, A, project, parent, plan)).unwrap();
+    }
+    let belongs = |to: Option<&str>| {
+        let sql = "UPDATE work_items SET parent_id=? WHERE id=?";
+        db.execute(sql, (to, first)).unwrap();
+    };
+    belongs(Some(race));
+    assert!(read(None).is_err());
+    belongs(None);
+    assert!(read(None).is_ok());
     let cursor = page.earlier.as_ref().unwrap();
     let wrong = DiaryQuery {
         task: Some(other.parse().unwrap()),

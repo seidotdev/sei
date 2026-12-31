@@ -9,7 +9,8 @@ use sei_types::{
     id::{PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        Choice, Gap, Left, Part, Review, ReviewStore, ReviewSubject, ReviewView, StoreResult, Verdict,
+        Choice, Gap, Left, Part, Review, ReviewStore, ReviewSubject, ReviewView, StoreResult,
+        Verdict, Whole,
     },
 };
 use serde_json::{Value, json};
@@ -142,6 +143,141 @@ pub(super) fn against(db: &Connection, id: &str) -> Result<bool> {
     Ok(current(db, id)?.is_some_and(|review| review.verdict != Verdict::Done))
 }
 
+/// The Bot that leads it and can look at it as a whole.
+fn lead(db: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT a.id FROM work_items w JOIN agents a ON a.id=w.owner_agent_id WHERE w.id=? AND w.origin_role='owner'
+               AND a.deleted_at IS NULL AND a.model_config_json<>'{}'",
+        )?
+        .query_row([id], |r| r.get(0))
+        .optional()?)
+}
+
+/// What the one that leads it now found about exactly what there is now, while all that it named to
+/// show that still does.
+fn whole(db: &Connection, id: &str) -> Result<Option<Whole>> {
+    let Some(whole) = race::load(db, id)?.whole else {
+        return Ok(None);
+    };
+    let same = match version(db, id) {
+        Ok(version) => version == whole.version,
+        Err(StoreError::CannotRun(_)) => false,
+        Err(e) => return Err(e),
+    };
+    let still = same && lead(db, id)?.as_ref() == Some(&whole.by) && show(db, id, &whole.shown_by)?;
+    Ok(still.then_some(whole))
+}
+
+/// Whether each of these is a part of `id` that is done and passed its own check, or the newest
+/// version of a result of one that nothing speaks against.
+fn show(db: &Connection, id: &str, named: &[String]) -> Result<bool> {
+    if named.is_empty() {
+        return Ok(true);
+    }
+    let done: Vec<String> = db
+        .prepare_cached(
+            "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
+               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+             SELECT w.id FROM tree JOIN work_items w ON w.id=tree.id WHERE w.id<>?1 AND w.lifecycle='completed'",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut left: Vec<&String> = named.iter().collect();
+    for task in done {
+        let its = results::sound(db, &task)?;
+        let passed = left.contains(&&task)
+            && evidence::of(db, &task)?.is_some_and(|shown| shown.check == evidence::Check::Passed);
+        left.retain(|one| !its.contains(one) && !(passed && **one == task));
+    }
+    Ok(left.is_empty())
+}
+
+/// Keep what whoever leads it found about all of it together.
+fn check_whole(tx: &Transaction<'_>, turn: &str, id: &str, found: Whole) -> Result<ReviewView> {
+    let by = leads(tx, turn, id)?;
+    let of = of(tx, id)?;
+    if !of.goal && !of.split {
+        return Err(StoreError::CannotRun(
+            "it has no parts; its own check and what it reports show how it is",
+        ));
+    }
+    let now = version(tx, id)?;
+    if found.version.len() < 12 || !now.starts_with(&found.version) {
+        return Err(StoreError::CannotRun(
+            "it changed since you looked; read sei_board again, and give the `version` that `review` has there now",
+        ));
+    }
+    match found.done {
+        true if !found.missing.is_empty() => {
+            return Err(StoreError::CannotRun(
+                "it is not done while something is missing",
+            ));
+        }
+        true if found.shown_by.is_empty() => {
+            return Err(StoreError::CannotRun(
+                "name in `shown_by` what shows that it is done",
+            ));
+        }
+        false if found.missing.is_empty() => {
+            return Err(StoreError::CannotRun(
+                "say in `missing` what is missing, or what nothing shows",
+            ));
+        }
+        _ => {}
+    }
+    if !show(tx, id, &found.shown_by)? {
+        return Err(StoreError::CannotRun(
+            "name in `shown_by` only the newest versions of results that nobody doubts, and the IDs of Tasks whose own check \
+             passed, all from parts of this that are done",
+        ));
+    }
+    let mut kept = race::load(tx, id)?;
+    kept.whole = Some(Whole {
+        version: now,
+        duties: duties::read_about(tx, &by, turn, id)?,
+        by,
+        turn: turn.into(),
+        at: tx.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?,
+        ..found
+    });
+    race::store(tx, id, &kept)?;
+    if !of.goal {
+        graph::settle(tx, id)?;
+    }
+    view(tx, id)
+}
+
+/// Whether its lead still has to say what all of it is together.
+pub(super) fn awaited(db: &Connection, id: &str) -> Result<bool> {
+    Ok(lead(db, id)?.is_some() && whole(db, id)?.is_none())
+}
+
+/// If that was the last part that was open, its lead looks at the whole of it, unless it is told of
+/// this part anyway.
+pub(super) fn over(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let open = tx
+        .prepare_cached(
+            "SELECT 1 FROM work_items WHERE id=? AND lifecycle='open' AND plan_status='ready' AND cancel_at IS NULL
+               AND held_by_member_id IS NULL",
+        )?
+        .exists([id])?;
+    if !open || race::is(tx, id)? || race::load(tx, id)?.ongoing {
+        return Ok(());
+    }
+    match version(tx, id) {
+        Ok(_) => {}
+        Err(StoreError::CannotRun(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    match lead(tx, id)? {
+        Some(lead) if awaited(tx, id)? && !duties::with_lead(tx, id)? => {
+            duties::over(tx, id, &lead)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What does not show that its parts together are what was wanted, although all of them are over.
 pub(super) fn gaps(db: &Connection, id: &str, goal: bool) -> Result<Vec<Gap>> {
     let mut gaps = Vec::new();
@@ -175,6 +311,20 @@ pub(super) fn gaps(db: &Connection, id: &str, goal: bool) -> Result<Vec<Gap>> {
             }
         }
     }
+    if lead(db, id)?.is_some() {
+        let why = match whole(db, id)? {
+            Some(whole) if whole.done => None,
+            Some(whole) => Some(format!("its lead found: {}", whole.missing.join("; "))),
+            None => Some(
+                "its lead did not say yet whether all of it together is what was wanted".into(),
+            ),
+        };
+        gaps.extend(why.map(|why| Gap {
+            task_id: None,
+            title: None,
+            why,
+        }));
+    }
     if against(db, id)? {
         gaps.push(Gap {
             task_id: None,
@@ -187,9 +337,10 @@ pub(super) fn gaps(db: &Connection, id: &str, goal: bool) -> Result<Vec<Gap>> {
 
 /// Stands for all that somebody saw who accepts a Goal as it is.
 pub(super) fn seen(db: &Connection, goal: &str) -> Result<String> {
-    Ok(canonical_content_sha256(
-        &json!([version(db, goal)?, gaps(db, goal, true)?]),
-    )?)
+    Ok(canonical_content_sha256(&json!([
+        version(db, goal)?,
+        gaps(db, goal, true)?
+    ]))?)
 }
 
 fn open(db: &Connection, goal: &str) -> Result<bool> {
@@ -227,7 +378,9 @@ pub(super) fn complete_goal(tx: &Transaction<'_>, goal: &str, accepts: bool) -> 
             )));
         }
         // It is on record that a person let it pass, and with what.
-        let of: Vec<_> = (gaps.iter()).map(|gap| json!({ "task": gap.task_id, "why": gap.why })).collect();
+        let of: Vec<_> = (gaps.iter())
+            .map(|gap| json!({ "task": gap.task_id, "why": gap.why }))
+            .collect();
         tx.execute(
             &format!("UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{{}}'),'$.gaps',json_object('at',{NOW},'all',json(?2))) WHERE id=?1"),
             (goal, json!(of).to_string()),
@@ -252,22 +405,33 @@ pub(super) fn forget(tx: &Transaction<'_>, session: &str) -> Result<()> {
             "WITH RECURSIVE up(id,parent_id,goal_id) AS (
                SELECT id,parent_id,goal_id FROM work_items WHERE bound_agent_id=?
                UNION SELECT w.id,w.parent_id,w.goal_id FROM work_items w JOIN up ON w.id IN (up.parent_id,up.goal_id))
-             SELECT w.id FROM up JOIN work_items w ON w.id=up.id WHERE w.plan_artifact_json->'$.reviews' IS NOT NULL",
+             SELECT w.id FROM up JOIN work_items w ON w.id=up.id
+             WHERE w.plan_artifact_json->'$.reviews' IS NOT NULL OR w.plan_artifact_json->'$.whole' IS NOT NULL",
         )?
         .query_map([session], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in about {
         let mut kept = race::load(tx, &id)?;
         kept.reviews.clear();
+        kept.whole = None;
         race::store(tx, &id, &kept)?;
     }
     Ok(())
 }
 
-/// Whoever leads it wants somebody else to look at what there is now. Nobody looks twice at the same.
-fn ask(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<ReviewView> {
+/// What the Bot found about work of its own goes with what it said, all of it or in one `turn`.
+pub(super) fn unsay(tx: &Transaction<'_>, bot: &str, turn: Option<&str>) -> Result<()> {
+    tx.execute(
+        "UPDATE work_items SET plan_artifact_json=json_remove(plan_artifact_json,'$.whole')
+         WHERE plan_artifact_json->>'$.whole.by'=?1 AND (?2 IS NULL OR plan_artifact_json->>'$.whole.turn'=?2)",
+        (bot, turn),
+    )?;
+    Ok(())
+}
+
+/// The Bot whose turn this is, if the work is open, and it leads it and may see it here.
+fn leads(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<String> {
     let bot = bots::speaking(tx, turn)?;
-    estop::refuse_new(tx, None)?;
     let its = tx
         .prepare_cached(
             "SELECT project_id FROM work_items WHERE id=? AND owner_agent_id=? AND origin_role='owner' AND execution_mode<>'wake_bot'
@@ -283,8 +447,17 @@ fn ask(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<ReviewView> {
         _ => false,
     };
     if !may {
-        return Err(StoreError::CannotRun("no open work that you lead here has this ID"));
+        return Err(StoreError::CannotRun(
+            "no open work that you lead here has this ID",
+        ));
     }
+    Ok(bot)
+}
+
+/// Whoever leads it wants somebody else to look at what there is now. Nobody looks twice at the same.
+fn ask(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<ReviewView> {
+    estop::refuse_new(tx, None)?;
+    leads(tx, turn, id)?;
     let version = version(tx, id)?;
     if let Some(why) = budget::used_up(tx, id)? {
         return Err(StoreError::OverBudget(why));
@@ -463,6 +636,14 @@ fn view(db: &Connection, id: &str) -> Result<ReviewView> {
             false => None,
         },
         over,
+        version: match over {
+            true => Some(version(db, id)?),
+            false => None,
+        },
+        whole: match over {
+            true => whole(db, id)?,
+            false => None,
+        },
         earlier: kept.reviews.len() - usize::from(current.is_some()),
         current,
     })
@@ -582,12 +763,19 @@ impl ReviewStore for StorePool {
         .await
     }
 
-    async fn ask_review(
+    async fn ask_review(&self, turn: PhysicalSessionId, id: WorkItemId) -> StoreResult<ReviewView> {
+        self.queued(move |tx| ask(tx, &turn.to_string(), &id.to_string()))
+            .await
+    }
+
+    async fn check_whole(
         &self,
         turn: PhysicalSessionId,
         id: WorkItemId,
+        found: &Whole,
     ) -> StoreResult<ReviewView> {
-        self.queued(move |tx| ask(tx, &turn.to_string(), &id.to_string()))
+        let found = found.clone();
+        self.queued(move |tx| check_whole(tx, &turn.to_string(), &id.to_string(), found))
             .await
     }
 

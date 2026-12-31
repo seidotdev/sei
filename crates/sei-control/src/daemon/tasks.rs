@@ -712,6 +712,12 @@ pub(super) async fn accept(
                      approve it with `sei feed answer`, or name one with `--workspace`",
                 ));
             }
+            if seat.as_ref().is_some_and(|seat| seat.alone) && !sandboxed {
+                return Err(invalid(
+                    "a candidate works in a sandbox until one is picked, so that it knows nothing of \
+                     the others; leave out `--workspace`",
+                ));
+            }
             let (program, instructions) =
                 prepare(shared, project, &choice.provider, sandboxed, params).await?;
             let workspace = match existing {
@@ -1371,6 +1377,7 @@ async fn leads(shared: &Arc<Shared>, steady: bool) -> Result<(), SeiError> {
         return Ok(());
     }
     beside::look(shared).await?;
+    talk::look(shared).await?;
     upkeep::look(shared).await?;
     let mut woken: Vec<_> = (shared.store.wake_leads().await?.into_iter())
         .map(|wake| wake.lead)

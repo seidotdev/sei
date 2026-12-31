@@ -145,11 +145,14 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.note_failure` | command | `automation.manage` * | `work_item_id`, `failure_id`, `ignored?`, `says?` | Correct one of them, or leave it out |
 | `work_item.submit` | command | `automation.manage` * | `program`, `project_id`, `title`, `objective?`, `done_when?` | Hand in a draft in the name of a program |
 | `work_item.submitted` | query | `automation.manage` * | `program`, `work_item_id` | What became of it |
+| `talk.allow` | command | `automation.manage` * | `goal_id`, or `project_id` and `other`; `look?` | Let agents [talk to each other](../guide/feed-and-tasks.md#let-agents-talk-to-each-other): all that work for a Goal, or the coordinators of two projects. With `look` it only says for whom that would be |
+| `talk.end` | command | `automation.manage` * | `grant_id`, `look?` | Take that back. `messages` are those that were not over or not read; one that `stays` is covered by something else that you allowed. With `look` nothing changes |
+| `talk.list` | query | `automation.manage` * | `project_id?` | What is allowed, and the newest messages with what came of them |
 | `result.list` | query | `workspace.read` * | `project_id` | What Tasks found and handed in |
 | `result.judge` | command | `automation.manage` * | `result`, `holds` | Say whether a result holds |
-| `review.get` | query | `workspace.read` * | `work_item_id` | The independent review of a Task |
+| `review.get` | query | `workspace.read` * | `work_item_id` | The independent review of a Task or a Goal. Once all of it is over, `gaps` is what it lacks, and `whole` what its lead found about all of it together |
 | `review.start` | command | `automation.manage` * | `work_item_id`, `with?` | Have it reviewed, by `with` such as `claude` or `claude:opus` |
-| `race.start` | command | `automation.manage` * | `work_item_id`, `with`, `from?`, `include?`, `fails_now?`, `auto_pick?`, `repair_attempts?`, `sandbox?`, `pass_env?` | Let several candidates do one Task. `with` is a list such as `["codex", "claude:opus"]` |
+| `race.start` | command | `automation.manage` * | `work_item_id`, `with`, `from?`, `include?`, `fails_now?`, `auto_pick?`, `repair_attempts?`, `sandbox?`, `pass_env?` | Let several candidates do one Task. `with` is a list such as `["codex", "claude:opus"]`. Each works in a sandbox and knows nothing of the others, unless `sandbox` is `false` |
 | `race.get` | query | `workspace.read` * | `work_item_id` | The candidates side by side, and the `version` that a choice is for |
 | `race.pick` | command | `automation.manage` * | `work_item_id`, `version`, `stop_others?` | Take this candidate. `work_item_id` is that of the candidate |
 | `race.unpick` | command | `automation.manage` * | `work_item_id` | Take the choice back |

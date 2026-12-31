@@ -2,7 +2,7 @@
 //! manifest, so restoring an older database snapshot cannot resurrect the purged content.
 use super::{
     Result, StoreError, StorePool, authorization, branch, failures, files, gates, inputs, library,
-    memory, origins, project, race, review, segment, session, steps,
+    memory, origins, project, race, review, segment, session, steps, talk,
 };
 use rusqlite::{OptionalExtension, Transaction};
 use sei_types::{
@@ -303,6 +303,7 @@ fn whole(tx: &Transaction<'_>, session: AgentId, shared: bool) -> Result<PurgeSc
         add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
     }
     add(&mut all, memory::told_that(tx, &me, None)?);
+    add(&mut all, talk::told_that(tx, &me, None)?);
     Ok(PurgeScope::Session {
         agent: session,
         copies,
@@ -371,6 +372,7 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
             }
             if let Some(turn) = &turn {
                 add(&mut all, memory::told_that(tx, &writer, Some(turn))?);
+                add(&mut all, talk::told_that(tx, &writer, Some(turn))?);
             }
             Ok(PurgeScope::Event {
                 event_id: *event,
@@ -398,6 +400,7 @@ fn resolve(tx: &Transaction<'_>, target: &PurgeTarget) -> Result<PurgeScope> {
                 add(&mut all, readers_of(tx, &copy.segment, copy.stream_seq)?);
             }
             add(&mut all, memory::told_that(tx, &agent, None)?);
+            add(&mut all, talk::told_that(tx, &agent, None)?);
             Ok(PurgeScope::Seal {
                 agent: parse(agent)?,
                 copies,
@@ -789,10 +792,12 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     steps::abandon(tx, &agent, "failed", FORGOTTEN)?;
     race::forget(tx, &agent)?;
     review::forget(tx, &agent)?;
+    review::unsay(tx, &agent, None)?;
     failures::forget(tx, &agent)?;
     super::memory::forget(tx, &agent, None)?;
     super::panels::forget(tx, &agent, None)?;
     super::results::forget(tx, &agent, None)?;
+    talk::forget(tx, &agent, None)?;
     super::pulls::forget(tx, &agent)?;
     tx.execute(
         "UPDATE work_items SET result_report_md=NULL,result_summary=NULL WHERE bound_agent_id=?",
@@ -886,6 +891,8 @@ fn empty_event(
         if let Some(turn) = turn {
             gates::forget(tx, &agent, Some(&turn))?;
             super::results::forget(tx, &agent, Some(&turn))?;
+            review::unsay(tx, &agent, Some(&turn))?;
+            talk::forget(tx, &agent, Some(&turn))?;
             super::pulls::forget(tx, &agent)?;
             super::memory::forget(tx, &agent, Some(&turn))?;
             super::panels::forget(tx, &agent, Some(&turn))?;
@@ -1003,7 +1010,8 @@ fn apply(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
             readers,
             ..
         } => {
-            let told = memory::told_that(tx, &agent.to_string(), None)?;
+            let mut told = memory::told_that(tx, &agent.to_string(), None)?;
+            told.extend(talk::told_that(tx, &agent.to_string(), None)?);
             for seal in seals {
                 forget_archive(tx, *agent, seal)?;
             }

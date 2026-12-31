@@ -299,9 +299,12 @@ fn a_private_question_is_answered_with_no_tools_and_kept_nowhere() {
     let new = ["bot", "create", "reader", "--specialty", specialty];
     good(&[&new[..], &["--projects", &project, "--harness", "codex"]].concat());
     good(&["bot", "set", "@sei", "--harness", "claude"]);
-    good(&["bot", "send", "reader", "KEPTWORD fake:edit"]);
     let db = rusqlite::Connection::open(home.join("space/sei.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
+    // At night its notes would be tidied up meanwhile.
+    let off = "UPDATE agents SET tidy_json='{\"off\":true}' WHERE slug='reader'";
+    assert_eq!(db.execute(off, []).unwrap(), 1);
+    good(&["bot", "send", "reader", "KEPTWORD fake:edit"]);
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
     let rows = || {
         let all = [

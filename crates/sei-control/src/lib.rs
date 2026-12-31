@@ -27,6 +27,7 @@ mod reach;
 mod remote;
 mod results;
 pub use provider::Config;
+mod talk;
 mod telemetry;
 pub mod terminal;
 pub mod transfer;

@@ -4876,6 +4876,9 @@ mod sdk;
 #[path = "exec/tasks.rs"]
 mod tasks;
 
+#[path = "exec/talk.rs"]
+mod talk;
+
 #[path = "exec/telemetry.rs"]
 mod telemetry;
 

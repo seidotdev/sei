@@ -136,6 +136,31 @@ pub(super) fn enqueue(
     entry(tx, id)
 }
 
+/// Sei itself has something for this agent. `sender` says what it is about.
+pub(super) fn by_host(
+    tx: &Transaction<'_>,
+    agent: &str,
+    sender: &str,
+    text: &str,
+    within: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        &format!(
+            "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_host,content,status,urgency,model_config_json,scope_json,created_at,updated_at)
+             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),'cli',?3,1,?4,'pending','queued',?5,?6,{NOW},{NOW})"
+        ),
+        (
+            new_id::<QueueItemId>("que_").to_string(),
+            agent,
+            sender,
+            text,
+            serde_json::to_string(&handoff::choice(tx, agent)?)?,
+            within,
+        ),
+    )?;
+    Ok(())
+}
+
 /// Whether the answers still need an input of their own is decided where it is accepted: a turn can
 /// take them along at any time.
 fn enqueue_answers(
@@ -863,7 +888,7 @@ pub(super) fn origin(
         (Some(id), None, false) => id.parse().ok().map(InputOrigin::Device),
         (None, Some(uid), false) => Some(InputOrigin::LocalUser(uid)),
         (None, None, true) => match sender {
-            Some(scope::GO) => Some(InputOrigin::Host {}),
+            Some(scope::GO | super::talk::WAKES) => Some(InputOrigin::Host {}),
             Some(sender) => super::links::origin(sender),
             None => Some(InputOrigin::Host {}),
         },

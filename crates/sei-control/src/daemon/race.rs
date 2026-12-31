@@ -70,6 +70,16 @@ pub(super) async fn start(
     Ok(json!(view))
 }
 
+/// Nothing begins that could look like it was found independently and was not.
+fn not_alone(e: SeiError) -> SeiError {
+    let message = format!(
+        "{}. Without a sandbox each candidate could see what the others do; `--no-sandbox` starts \
+         them all the same, in ordinary checkouts, and the race then says so",
+        e.message.trim_end_matches('.')
+    );
+    SeiError { message, ..e }
+}
+
 /// Give the Task to all of them. What keeps one from starting does not keep the others.
 pub(super) async fn begin(
     shared: &Arc<Shared>,
@@ -129,13 +139,20 @@ pub(super) async fn begin(
         Ok((commit, left))
     })
     .await?;
-    let sandbox = params["sandbox"] == true || of.outside;
+    // Ordinary checkouts share one Git repository, in which each could see what the others do.
+    let sandbox = params["sandbox"] != false || of.outside;
+    if sandbox && of.verify.is_none() {
+        let trial = (shared.workspaces).trial(project, own.clone(), true, commit.clone());
+        let trial = trial.await.map_err(not_alone)?;
+        shared.workspaces.end_trial(&trial).await;
+    }
     let check = match (of.verify.as_ref()).and_then(|check| check["command"].as_str()) {
         Some(command) => {
             // Frozen in a checkout of the start itself, not in the user's folder as it is now.
             let trial = (shared.workspaces)
                 .trial(project, own.clone(), sandbox, commit.clone())
-                .await?;
+                .await
+                .map_err(|e| if sandbox { not_alone(e) } else { e })?;
             let (command, root) = (command.to_owned(), trial.root.clone());
             let frozen = disk(move || freeze(&command, TIME_LIMIT, &root)).await;
             shared.workspaces.end_trial(&trial).await;

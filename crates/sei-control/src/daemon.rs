@@ -51,6 +51,7 @@ mod flows;
 mod guards;
 mod harnesses;
 mod interaction;
+mod talk;
 mod upkeep;
 pub(crate) use harnesses::prints;
 use harnesses::{Brought, Hold};
@@ -242,6 +243,8 @@ struct Shared {
     live: crate::live::Registry,
     /// The looks of checks that this daemon takes right now, by their duty.
     looks: Mutex<std::collections::HashSet<String>>,
+    /// Those for whom a question is answered right now.
+    asked: Mutex<std::collections::HashSet<String>>,
     reviewers: crate::provider::Reviewers,
     feed: crate::provider::Feed,
     /// Checks of one race run one after the other.
@@ -463,6 +466,9 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "session.link"
         | "session.recent"
         | "session.resume"
+        | "talk.allow"
+        | "talk.end"
+        | "talk.list"
         | "work_item.allow"
         | "work_item.approve"
         | "work_item.cancel"
@@ -594,6 +600,7 @@ fn harmless(method: &str) -> bool {
             | "project.inspect"
             | "checkpoint.diff"
             | "outbound.list"
+            | "talk.list"
             | "work_item.goals"
             | "session.outcomes"
             | "work_item.submitted"
@@ -906,7 +913,12 @@ pub async fn run(
 ) -> Result<(), DaemonError> {
     let config = crate::provider::Config::read(home).map_err(DaemonError::Config)?;
     crate::transfer::check_start(home).map_err(DaemonError::Init)?;
-    crate::programs::enter(home, replaces.as_deref()).map_err(DaemonError::Init)?;
+    if let Err(e) = crate::programs::enter(home, replaces.as_deref()) {
+        return Err(match replaces.is_none() && crate::programs::held(home) {
+            true => DaemonError::Incumbent,
+            false => DaemonError::Init(e),
+        });
+    }
     let taken = match &replaces {
         Some(generation) => Some(
             sei_link::local::take_over(home, generation)
@@ -1097,6 +1109,7 @@ pub async fn run(
         turns: Mutex::default(),
         live: crate::live::Registry::default(),
         looks: Mutex::default(),
+        asked: Mutex::default(),
         reviewers: config.review,
         feed: config.feed,
         races: Mutex::default(),
@@ -2130,6 +2143,7 @@ async fn one_turn(
     );
     host.brake = Some(shared.brake.subscribe());
     host.home = Some(&shared.path);
+    host.alarm = Some(&shared.alarm);
     host.daily = shared.daily;
     host.derived = Some(&shared.derived);
     host.desk = place
@@ -2412,6 +2426,15 @@ async fn run_turn(
             Err(e) => return not_sent(&e.message),
         }
     }
+    if !elsewhere {
+        match sei_store::TalkStore::team_news(&shared.store, session.physical_session_id, true)
+            .await
+        {
+            Ok(Some(news)) => told = format!("{}\n\n{told}", crate::talk::news(&news)),
+            Ok(None) => {}
+            Err(e) => return not_sent(&e.message),
+        }
+    }
     let attached = match session.prompt_event_id {
         Some(event) => attachments::of(shared, event).await,
         None => Ok(Vec::new()),
@@ -2435,10 +2458,10 @@ async fn run_turn(
         Some(project) => shared.store.outbound(project).await?,
         None => Vec::new(),
     };
-    if sei_store::TaskStore::way(&shared.store, session.session_id)
-        .await?
-        .is_some()
-    {
+    let looks = sei_store::TaskStore::way(&shared.store, session.session_id).await?;
+    let seat = sei_store::RaceStore::seat_of(&shared.store, session.session_id).await?;
+    // Through a service of the project one of several could see what another one left there.
+    if looks.is_some() || seat.is_some_and(|(_, seat)| seat.alone) {
         grants.retain(|grant| grant.as_str().starts_with("llm:"));
     }
     let mut wanted = shared.proxy.wanted(&place.choice.provider, &grants);
@@ -3268,6 +3291,12 @@ async fn handle(
                 (shared.store.link_sessions(session, id("other")?, on)).await?;
             }
             Ok(json!(shared.store.linked_sessions(session).await?))
+        }
+        "talk.allow" | "talk.end" | "talk.list" => {
+            let done = crate::talk::command(&shared.store, method, params).await?;
+            // Some wait for what was just taken back.
+            shared.alarm.notify_one();
+            Ok(done)
         }
         // Only a full ID stops work; a name could match the wrong Session.
         "session.stop" => stop(shared, params).await,

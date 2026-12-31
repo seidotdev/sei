@@ -552,7 +552,17 @@ static CHANGING: Mutex<()> = Mutex::new(());
 
 /// As [`create`], for a repository that is not the project's own folder. Its history stays apart.
 pub fn create_apart(source: &Path, at: &Path, branch: &str, base: &str) -> io::Result<Created> {
-    create_in(source, at, (branch, base), true)
+    create_in(source, at, (branch, base), true, false)
+}
+
+/// As one of the two, for a commit that no other sandbox may see: it is only in this one.
+pub fn create_alone(
+    source: &Path,
+    at: &Path,
+    of: (&str, &str),
+    apart: bool,
+) -> io::Result<Created> {
+    create_in(source, at, of, apart, true)
 }
 
 /// Make `at` a sandbox with the files of `source` as they are in `base`, on a new `branch`.
@@ -562,7 +572,7 @@ pub fn create_apart(source: &Path, at: &Path, branch: &str, base: &str) -> io::R
 // shortcut: files in Git LFS and submodules are not fetched; do that through the mirror when
 // a project needs it.
 pub fn create(source: &Path, at: &Path, branch: &str, base: &str) -> io::Result<Created> {
-    create_in(source, at, (branch, base), false)
+    create_in(source, at, (branch, base), false, false)
 }
 
 fn create_in(
@@ -570,6 +580,7 @@ fn create_in(
     at: &Path,
     (branch, base): (&str, &str),
     apart: bool,
+    alone: bool,
 ) -> io::Result<Created> {
     let _one = CHANGING.lock().unwrap();
     fs::create_dir_all(at)?;
@@ -583,7 +594,7 @@ fn create_in(
     if apart {
         fs::create_dir_all(sandbox.apart())?;
     }
-    match fill(&sandbox, source, branch, base) {
+    match fill(&sandbox, source, (branch, base), alone) {
         Ok(()) => Ok(Created::Sandbox),
         Err(e) => {
             let _ = sandbox.remove_dir();
@@ -593,7 +604,12 @@ fn create_in(
     }
 }
 
-fn fill(sandbox: &Sandbox, source: &Path, branch: &str, base: &str) -> io::Result<()> {
+fn fill(
+    sandbox: &Sandbox,
+    source: &Path,
+    (branch, base): (&str, &str),
+    alone: bool,
+) -> io::Result<()> {
     // What an attempt that did not finish left. Nothing ran in it.
     sandbox.remove_dir()?;
     for dir in [&sandbox.repo, &sandbox.home(), &sandbox.tmp()] {
@@ -608,23 +624,14 @@ fn fill(sandbox: &Sandbox, source: &Path, branch: &str, base: &str) -> io::Resul
         // Others borrow objects from it that no ref here names.
         git(&mirror, &["config", "gc.auto", "0"])?;
     }
-    git(
-        &mirror,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            // It may be a commit that no branch has.
-            "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
-            &source.to_string_lossy(),
-            &format!("+{commit}:refs/sei/base/{}", sandbox.key()),
-            "+refs/remotes/origin/*:refs/remotes/origin/*",
-        ],
-    )?;
+    // All sandboxes of the project can read what is in there.
+    let base = (!alone).then(|| format!("+{commit}:refs/sei/base/{}", sandbox.key()));
+    let all = "+refs/remotes/origin/*:refs/remotes/origin/*";
+    let refs: Vec<&str> = base.as_deref().into_iter().chain([all]).collect();
+    fetch(&mirror, &mirror, source, &refs)?;
     let outside = sandbox.dir.join(OUTSIDE);
     fs::write(&outside, "Nothing in this sandbox can read this.\n")?;
-    let filled = populate(sandbox, source, &mirror, &commit, branch);
+    let filled = populate(sandbox, source, &mirror, (&commit, branch), alone);
     if filled.is_err() {
         // Only a whole one may have it.
         fs::remove_file(&outside)?;
@@ -632,12 +639,31 @@ fn fill(sandbox: &Sandbox, source: &Path, branch: &str, base: &str) -> io::Resul
     filled
 }
 
+/// `at` is where Git runs: in a sandbox it could not read `source`.
+fn fetch(at: &Path, into: &Path, source: &Path, refs: &[&str]) -> io::Result<()> {
+    let (into, source) = (
+        format!("--git-dir={}", into.display()),
+        source.to_string_lossy(),
+    );
+    let how = [
+        &into,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        // It may be a commit that no branch has.
+        "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+        &source,
+    ];
+    git(at, &[&how, refs].concat()).map(drop)
+}
+
 fn populate(
     sandbox: &Sandbox,
     source: &Path,
     mirror: &Path,
-    commit: &str,
-    branch: &str,
+    (commit, branch): (&str, &str),
+    alone: bool,
 ) -> io::Result<()> {
     sandbox.check()?;
     let repo = &sandbox.repo;
@@ -649,6 +675,15 @@ fn populate(
         own.join("objects/info/alternates"),
         format!("{}\n", objects.display()),
     )?;
+    if alone {
+        // No program ran in there yet that could have left anything for Git to start.
+        fetch(
+            mirror,
+            &own,
+            source,
+            &[&format!("+{commit}:refs/remotes/sei/base")],
+        )?;
+    }
     let there = git(
         mirror,
         &[

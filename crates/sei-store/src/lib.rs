@@ -7,6 +7,6 @@ pub use sei_types::store::{
     FlowStore, HostStore, LibraryStore, LimitStore, LinkStore, MemoryStore, MirrorStore,
     NativeStore, NoteStore, PanelStore, PluginStore, ProjectStore, PullStore, PurgeStore,
     PushStore, QueueStore, RaceStore, ReachStore, ReplayStore, RequestStore, ResultStore,
-    ReviewStore, ScopeStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TaskStore,
-    TimelineStore, ToolStore, TraceStore, WorkspaceStore,
+    ReviewStore, ScopeStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TalkStore,
+    TaskStore, TimelineStore, ToolStore, TraceStore, WorkspaceStore,
 };

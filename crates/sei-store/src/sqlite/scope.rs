@@ -3,14 +3,10 @@
 //! scope from before anything is loaded: no project, one, or all of a Goal that it leads. A turn is
 //! given only what was said in turns whose scope is within its own, and goes on only in a thread of
 //! exactly its own.
-use super::{
-    Result, StoreError, StorePool, bots, handoff, memory,
-    project::{NOW, new_id},
-    queue,
-};
+use super::{Result, StoreError, StorePool, bots, memory, queue};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, EventId, PhysicalSessionId, ProjectId, QueueItemId, WorkItemId},
+    id::{AgentId, EventId, PhysicalSessionId, ProjectId, WorkItemId},
     store::{About, QueueEntry, QueueInput, ScopeStore, StoreResult, Within},
 };
 use std::collections::BTreeSet;
@@ -332,21 +328,13 @@ fn go(tx: &Transaction<'_>, turn: &str, goal: &str, project: &str) -> Result<()>
             objective.unwrap_or_default()
         ),
     };
-    tx.execute(
-        &format!(
-            "INSERT INTO agent_queue_items(id,agent_id,position,channel,sender_ref,origin_host,content,status,urgency,model_config_json,scope_json,created_at,updated_at)
-             VALUES(?1,?2,(SELECT coalesce(max(position),0)+1 FROM agent_queue_items WHERE agent_id=?2),'cli',?3,1,?4,'pending','queued',?5,?6,{NOW},{NOW})"
-        ),
-        (
-            new_id::<QueueItemId>("que_").to_string(),
-            &bot,
-            GO,
-            format!("{WENT} The Goal is {goal}. {what}"),
-            serde_json::to_string(&handoff::choice(tx, &bot)?)?,
-            &there,
-        ),
-    )?;
-    Ok(())
+    queue::by_host(
+        tx,
+        &bot,
+        GO,
+        &format!("{WENT} The Goal is {goal}. {what}"),
+        Some(&there),
+    )
 }
 
 impl ScopeStore for StorePool {

@@ -7,7 +7,7 @@ mod claude;
 mod codex;
 mod diary;
 pub use agui::{ASKS, PANEL, fits_answer};
-pub use diary::{CODE, LIBRARY, SHARED};
+pub use diary::{CODE, LIBRARY, SHARED, TEAM};
 pub mod installer;
 mod lines;
 mod pi;

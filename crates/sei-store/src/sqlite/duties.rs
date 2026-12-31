@@ -262,7 +262,13 @@ pub(super) fn changed(tx: &Transaction<'_>, item: &str, what: &str) -> Result<()
             Some(project) if !bots::allows(tx, &lead, project)? => "work it depends on".into(),
             _ => format!("the {kind} {item}"),
         };
-        look_once(tx, item, &own, &lead, &format!("a person changed {named}: {what}"))?;
+        look_once(
+            tx,
+            item,
+            &own,
+            &lead,
+            &format!("a person changed {named}: {what}"),
+        )?;
     }
     Ok(())
 }
@@ -278,21 +284,26 @@ pub(super) fn reviewed(tx: &Transaction<'_>, item: &str) -> Result<()> {
         .optional()?
         .flatten();
     match lead {
-        Some(lead) => look_once(tx, item, item, &lead, "the review that you asked for is there"),
+        Some(lead) => look_once(
+            tx,
+            item,
+            item,
+            &lead,
+            "the review that you asked for is there",
+        ),
         None => Ok(()),
     }
 }
 
+/// Nothing in it is open any more, and nobody held all of it together against what was wanted.
+pub(super) fn over(tx: &Transaction<'_>, item: &str, lead: &str) -> Result<()> {
+    look_once(tx, item, item, lead, "all of its parts are over")
+}
+
 /// Have `lead` look at `own` once because of `item`.
-fn look_once(
-    tx: &Transaction<'_>,
-    item: &str,
-    own: &str,
-    lead: &str,
-    why: &str,
-) -> Result<()> {
+fn look_once(tx: &Transaction<'_>, item: &str, own: &str, lead: &str, why: &str) -> Result<()> {
     let id = format!("dty_{}", ulid::Ulid::generate());
-        let new = tx.execute(
+    let new = tx.execute(
             &format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,trigger_item_id,trigger_key,lead_agent_id,status,created_at,updated_at)
              SELECT ?1,?2,?1,'exception',?3,'changed/'||?1,?4,'watching_batch',{NOW},{NOW}
              -- It has not even been told of the last one.
@@ -300,9 +311,9 @@ fn look_once(
                AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL)"),
             (&id, own, item, lead, why),
         )?;
-        if new > 0 {
-            wake(tx, &id, why)?;
-        }
+    if new > 0 {
+        wake(tx, &id, why)?;
+    }
     Ok(())
 }
 
@@ -801,6 +812,30 @@ pub(super) fn read_in(tx: &Transaction<'_>, lead: &str, turn: &str) -> Result<Ve
     ))?;
     let ids = query.query_map([lead, turn], |r| r.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What the lead was woken for about `work` or a part of it, as far as it read of it in this turn.
+pub(super) fn read_about(
+    tx: &Transaction<'_>,
+    lead: &str,
+    turn: &str,
+    work: &str,
+) -> Result<Vec<String>> {
+    let mut query = tx.prepare_cached(&format!(
+        "SELECT d.id FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id
+         WHERE {OF_TURN} AND d.read_at IS NOT NULL AND ?3 IN (w.id,w.parent_id,w.goal_id) ORDER BY d.id"
+    ))?;
+    let ids = query.query_map([lead, turn, work], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The lead still has to deal with `work` or a part of it.
+pub(super) fn with_lead(db: &Connection, work: &str) -> Result<bool> {
+    let mut query = db.prepare_cached(&format!(
+        "SELECT 1 FROM coordination_duties d JOIN work_items w ON w.id=d.work_item_id WHERE ?1 IN (w.id,w.parent_id,w.goal_id)
+           AND d.duty_kind IN ('batch_fanin','exception') AND d.status IN ('watching_batch','awaiting_fulfillment') AND NOT {IN_VAIN}"
+    ))?;
+    Ok(query.exists([work])?)
 }
 
 /// The turn suggests `task`, and what it has read by now is what that can be an answer to.

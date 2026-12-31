@@ -622,7 +622,12 @@ fn a_device_compares_a_race_and_decides_until_it_is_revoked() {
             "--race",
             "codex:good,codex:bad",
         ][..],
-        &["--verify", "sh tests/strict.sh", "--no-wait"],
+        &[
+            "--verify",
+            "sh tests/strict.sh",
+            "--no-wait",
+            "--no-sandbox",
+        ],
         &PASS,
         &[&prompt],
     ];

@@ -20,6 +20,7 @@ mod relay;
 mod remote;
 mod request;
 mod results;
+mod talk;
 mod tasks;
 mod telemetry;
 mod terminal;
@@ -121,6 +122,11 @@ enum Command_ {
     Results {
         #[command(subcommand)]
         action: results::Results,
+    },
+    /// Let agents tell and ask each other things, and see what they said.
+    Talk {
+        #[command(subcommand)]
+        action: talk::Talk,
     },
     /// See and answer what an agent that runs somewhere else asked for.
     Tool {
@@ -1267,6 +1273,7 @@ fn run() -> ExitCode {
             } => return library::run(&home, action).await,
             Command_::Project { action } => return project(&home, action).await.map_err(fail),
             Command_::Tool { action } => return tool::tool(&home, action).await.map_err(fail),
+            Command_::Talk { action } => return talk::talk(&home, action).await.map_err(fail),
             Command_::Results { action } => {
                 return results::results(&home, action).await.map_err(fail);
             }

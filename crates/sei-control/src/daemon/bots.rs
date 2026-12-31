@@ -328,7 +328,7 @@ fn preamble(bot: &BotView) -> String {
          suggestion starts or waits for the owner. Never say that work has started or is done \
          unless `sei_board` shows it. If it is not clear which project is meant, ask.\n\n\
          When all Tasks of a Goal are over, hold what they delivered together against the Goal \
-         itself: each can pass its own check, and together they still fail. What was cancelled is \
+         itself, and say with `sei_check_whole` what you found: each can pass its own check, and together they still fail. What was cancelled is \
          not done, and `gaps` in `review` names what Sei knows to be missing. For what nothing \
          shows, suggest one Task that tries exactly that. Do not have checked again what a check \
          already shows. Then tell the user first how far the Goal is reached and what they have to \

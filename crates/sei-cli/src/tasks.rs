@@ -985,9 +985,24 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 reviewed(review, |told| println!("{told}"));
             }
             if !json {
+                let whole = &found["whole"];
+                if whole["done"] == true {
+                    let names = whole["shown_by"].as_array().into_iter().flatten();
+                    let names: Vec<_> = names.filter_map(|one| one.as_str()).map(line).collect();
+                    println!(
+                        "its lead found that all of it together is what was wanted, shown by {}",
+                        names.join(", ")
+                    );
+                }
                 for gap in found["gaps"].as_array().into_iter().flatten() {
-                    let title = gap["title"].as_str().map(|title| format!("\"{}\" ", line(title)));
-                    println!("missing: {}{}", title.unwrap_or_default(), line(text(gap, "why")));
+                    let title = gap["title"]
+                        .as_str()
+                        .map(|title| format!("\"{}\" ", line(title)));
+                    println!(
+                        "missing: {}{}",
+                        title.unwrap_or_default(),
+                        line(text(gap, "why"))
+                    );
                 }
             }
             match review["verdict"].as_str() {

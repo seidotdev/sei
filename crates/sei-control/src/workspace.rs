@@ -120,6 +120,8 @@ pub struct Archived {
 
 /// How the directories of trials begin, beside those of workspaces.
 const TRIAL: &str = "check-";
+/// The same for one in a sandbox, whose name has to be 16 hexadecimal digits.
+const TRIAL_SANDBOX: &str = "00000000";
 
 /// See [`Workspaces::trial`].
 pub struct Trial {
@@ -567,7 +569,11 @@ impl Workspaces {
             },
         );
         project.root_path = repo;
-        let key = format!("{TRIAL}{}", ulid::Ulid::generate());
+        let of = ulid::Ulid::generate();
+        let key = match sandbox {
+            true => format!("{TRIAL_SANDBOX}{:08x}", of.random() as u32),
+            false => format!("{TRIAL}{of}"),
+        };
         let name = &from.name;
         let all = match sandbox {
             true => self.sandboxes(),
@@ -586,8 +592,8 @@ impl Workspaces {
         let source = from.repo.clone();
         let (at, branch) = (trial.root.clone(), trial.branch.clone());
         let made = making(move || match (sandbox, from.own) {
-            (true, true) => sandbox::create(&from.repo, &at, &branch, &commit),
-            (true, false) => sandbox::create_apart(&from.repo, &at, &branch, &commit),
+            // It may be what one of several made that do not know of each other.
+            (true, own) => sandbox::create_alone(&from.repo, &at, (&branch, &commit), !own),
             _ => checkout::create_worktree(&from.repo, &from.template, &at, &branch, &commit),
         });
         let ready = match made.await {
@@ -627,13 +633,16 @@ impl Workspaces {
 
     /// Remove the trials of a daemon that did not get to it.
     pub async fn end_trials(&self) -> Result<(), SeiError> {
-        for (all, below) in [(self.managed_root(), ""), (self.sandboxes(), "work")] {
+        for (all, below, how) in [
+            (self.managed_root(), "", TRIAL),
+            (self.sandboxes(), "work", TRIAL_SANDBOX),
+        ] {
             let left = blocking(move || {
                 let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
                 let mut left = Vec::new();
                 for project in list(&all) {
                     let trials = list(&project.path())
-                        .filter(|dir| dir.file_name().to_string_lossy().starts_with(TRIAL));
+                        .filter(|dir| dir.file_name().to_string_lossy().starts_with(how));
                     for dir in trials {
                         let name = project.file_name().to_string_lossy().into_owned();
                         let key = dir.file_name().to_string_lossy().into_owned();
