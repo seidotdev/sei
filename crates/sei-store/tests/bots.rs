@@ -16377,6 +16377,12 @@ mod whole {
         assert!(why(done("4", strict)).contains("had no part"));
         says(&s, strict, Verdict::Blocked);
         assert!(why(done("5", strict)).contains("had no part"));
+        // To have seen that nobody can tell is not enough there.
+        let seen = block_on(ReviewStore::review(&s.pool, strict)).unwrap().seen;
+        let seen = seen.unwrap();
+        let blocked =
+            block_on((s.pool).answer_task(None, "5s", strict, &WorkItemChange::Complete, &seen));
+        assert!(why(blocked).contains("had no part"));
         says(&s, strict, Verdict::Done);
         done("6", strict).unwrap();
 
@@ -16388,6 +16394,9 @@ mod whole {
         let view = block_on(ReviewStore::review(&s.pool, older)).unwrap();
         assert_eq!(view.required_from.as_deref(), Some("earlier"));
         assert!(why(done("7", older)).contains("--review off"));
+        needs(&s, "indeed", older, true);
+        let view = block_on(ReviewStore::review(&s.pool, older)).unwrap();
+        assert!(view.required && view.required_from.is_none());
         needs(&s, "no need", older, false);
         done("8", older).unwrap();
     }
