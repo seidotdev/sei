@@ -2,6 +2,7 @@
 use super::{
     Result, StoreError, StorePool, authorization,
     project::{NOW, new_id},
+    session::{prior_receipt, receipt},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -114,21 +115,9 @@ fn replay(
     req: &WorkspaceCreate,
 ) -> Result<Option<WorkspaceView>> {
     let key = caller_key(db, caller, Some(&req.project_id))?;
-    let prior: Option<(String, String, Option<String>)> = db
-        .query_row(
-            "SELECT method,payload_sha256,response_json FROM rpc_idempotency_receipts
-             WHERE kind='rpc' AND caller_key=? AND idempotency_key=? AND julianday(expires_at)>julianday('now')",
-            (&key, &req.idempotency_key),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((method, hash, id)) = prior else {
-        return Ok(None);
-    };
-    if method != METHOD || hash != digest(req)? {
-        return Err(StoreError::KeyConflict);
-    }
-    view(db, &id.ok_or(StoreError::Reconcile)?).map(Some)
+    let prior = prior_receipt(db, &key, &req.idempotency_key, METHOD, &digest(req)?)?;
+    let id: Option<WorkspaceId> = prior.map(|id| serde_json::from_str(&id)).transpose()?;
+    id.map(|id| view(db, &id.to_string())).transpose()
 }
 
 fn create(
@@ -208,13 +197,8 @@ fn create(
             req.managed,
         ),
     )?;
-    tx.execute(
-        "INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at)
-         VALUES('rpc',?,?,?,?,'completed',?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'))
-         ON CONFLICT(kind,caller_key,idempotency_key) DO UPDATE SET method=excluded.method,
-           payload_sha256=excluded.payload_sha256,response_json=excluded.response_json,expires_at=excluded.expires_at",
-        (&key, &req.idempotency_key, METHOD, digest(req)?, workspace.to_string()),
-    )?;
+    let digest = digest(req)?;
+    receipt(tx, &key, &req.idempotency_key, METHOD, &digest, &workspace)?;
     view(tx, &workspace.to_string())
 }
 

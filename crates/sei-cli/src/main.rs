@@ -21,6 +21,7 @@ mod remote;
 mod request;
 mod results;
 mod tasks;
+mod telemetry;
 mod terminal;
 mod tool;
 mod trace;
@@ -84,6 +85,11 @@ enum Command_ {
     Relay {
         #[command(subcommand)]
         action: relay::Relay,
+    },
+    /// See or choose what Sei tells its makers about how this Space is used.
+    Telemetry {
+        #[command(subcommand)]
+        action: telemetry::Telemetry,
     },
     /// Open this Space in a browser on this machine. That needs neither a sign-in nor the internet.
     Web {
@@ -1235,6 +1241,9 @@ fn run() -> ExitCode {
             Command_::Device { action } => return remote::device(&home, action).await.map_err(fail),
             Command_::Space { action } => return remote::space(&home, action).await.map_err(fail),
             Command_::Relay { action } => return relay::run(&home, action).await.map_err(fail),
+            Command_::Telemetry { action } => {
+                return telemetry::run(&home, action).await.map_err(fail);
+            }
             Command_::Web { port } => return web::run(&home, port).await.map_err(fail),
             Command_::Worker { action } => return worker::run(&home, action).await.map_err(fail),
             Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),
@@ -1532,19 +1541,6 @@ fn finish(result: Result<(), (u8, String)>) -> ExitCode {
     }
 }
 
-/// What coding agents set for the commands they run.
-const AGENTS: [&str; 9] = [
-    "SEI_CLI_RUN",
-    "CLAUDECODE",
-    "CODEX_SANDBOX",
-    "CODEX_SANDBOX_NETWORK_DISABLED",
-    "CODEX_THREAD_ID",
-    "CURSOR_AGENT",
-    "GEMINI_CLI",
-    "OPENCODE",
-    "PI_CODING_AGENT",
-];
-
 /// Whether a person started this command at a terminal and can see what it does. An agent's own
 /// commands carry its marker, also when it gives them a terminal.
 pub fn attended() -> bool {
@@ -1553,7 +1549,9 @@ pub fn attended() -> bool {
 }
 
 fn by_agent() -> bool {
-    AGENTS.iter().any(|name| std::env::var_os(name).is_some())
+    local::AGENTS
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
 }
 
 /// A completed turn succeeds only when the check it was asked to pass did pass.
@@ -2819,6 +2817,7 @@ async fn start(
     let mut connection = local::connect(home, false, Some(start))
         .await?
         .expect("started");
+    telemetry::tell(&mut connection).await;
     let generation = connection.generation().to_owned();
     connection
         .call(
@@ -3363,8 +3362,11 @@ async fn open(home: &Path) -> Result<Connection, LinkError> {
     match remote::chosen() {
         Some(name) => sei_link::spaces::connect(home, name).await,
         None => {
-            let connection = local::connect(home, true, Some(&launch)).await?;
-            Ok(connection.expect("started"))
+            let mut connection = local::connect(home, true, Some(&launch))
+                .await?
+                .expect("started");
+            telemetry::tell(&mut connection).await;
+            Ok(connection)
         }
     }
 }

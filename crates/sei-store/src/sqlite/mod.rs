@@ -82,6 +82,7 @@ mod search;
 pub use search::SearchDb;
 mod segment;
 mod settlement;
+pub mod telemetry;
 mod timeline;
 mod told;
 mod tools;

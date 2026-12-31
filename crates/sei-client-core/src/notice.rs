@@ -68,6 +68,9 @@ pub struct Request {
     /// Where it will probably answer on the networks it is in, for devices that are there too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<SocketAddr>,
+    /// The public key with which the Space would go on telling Sei's makers how it is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<String>,
 }
 
 /// What a package is and whom it is for, signed by the host it comes from.

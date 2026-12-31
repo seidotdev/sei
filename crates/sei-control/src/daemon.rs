@@ -83,6 +83,7 @@ mod requests;
 mod review;
 mod shown;
 mod tasks;
+mod telemetry;
 mod terminal;
 mod tools;
 mod tunnel;
@@ -278,6 +279,7 @@ struct Shared {
     webhooks: Option<std::net::SocketAddr>,
     funnel: Option<u16>,
     observe: crate::provider::Observe,
+    telemetry: telemetry::Telemetry,
     /// Why nothing here goes on, if so. It can be read all the same.
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
@@ -508,6 +510,10 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "session.move"
         | "space.address"
         | "space.set_relay"
+        | "telemetry.preview"
+        | "telemetry.set"
+        | "telemetry.status"
+        | "telemetry.told"
         | "tools.add"
         | "tools.approve"
         | "tools.list"
@@ -538,6 +544,9 @@ fn harmless(method: &str) -> bool {
             | "provider.list"
             | "device.list"
             | "relay.status"
+            | "telemetry.preview"
+            | "telemetry.set"
+            | "telemetry.status"
             | "worker.list"
             | "device.revoke"
             | "session.list"
@@ -908,6 +917,7 @@ pub async fn run(
     };
     let store = open(home, taken.is_some()).await?;
     // Every Space has its `@sei` from the start.
+    let begun_ms = telemetry::now_ms();
     let space = store.init_space().await.map_err(DaemonError::Init)?;
     crate::programs::entered(home, &store).map_err(DaemonError::Init)?;
     use sei_store::DeviceStore as _;
@@ -1042,6 +1052,8 @@ pub async fn run(
         }
         Some(_) => false,
     };
+    let copied = crate::transfer::histories(&home);
+    let telemetry = telemetry::Telemetry::new(&home, &store, &copied, &ambient, begun_ms);
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
@@ -1113,10 +1125,16 @@ pub async fn run(
         webhooks: config.webhooks,
         funnel: config.funnel,
         observe: config.observe,
+        telemetry,
         held,
-        copied: crate::transfer::histories(&home),
+        copied,
     });
     let sent = observe::prepare(&shared).await?;
+    // Started by hand or by the system, with an output that somebody reads or keeps.
+    if explicit && let Some(notice) = shared.telemetry.notice(&shared) {
+        eprintln!("{notice}");
+        (shared.telemetry.told(&shared)).map_err(DaemonError::Init)?;
+    }
     let remote = network::wanted(&shared).await.map_err(DaemonError::Init)?;
     let channels = channels::wanted(&shared).await.map_err(DaemonError::Init)?;
     shared.update(|life| (life.remote, life.channels) = (remote, channels));
@@ -1150,6 +1168,7 @@ pub async fn run(
     let looking = tokio::spawn(bot_files::watch(shared.clone()));
     let observing = tokio::spawn(observe::run(shared.clone(), sent));
     let telling = tokio::spawn(push::run(shared.clone()));
+    let counting = tokio::spawn(telemetry::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let tests = shared.ambient.contains_key("SEI_TEST_PROTOCOLS");
     (shared.protocols.start(&shared.path, tests).await).map_err(DaemonError::Io)?;
@@ -1202,6 +1221,7 @@ pub async fn run(
     observing.abort();
     let _ = observing.await;
     telling.abort();
+    counting.abort();
     waking.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
         loop {
@@ -1416,6 +1436,10 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         return;
     }
     let _guard = keep_alive.then(|| Departure(shared.clone()));
+    if params["telemetry"] == false {
+        shared.telemetry.unwanted();
+    }
+    let by_person = params["automation"] != true;
     let space = match sei_store::DeviceStore::space_id(&shared.store).await {
         Ok(space) => space,
         Err(e) => {
@@ -1431,6 +1455,9 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
         "space_id": space,
         "server_capabilities": [sei_link::rpc::STOP_TURN],
     });
+    if let (Caller::Local(_), Some(notice)) = (caller, shared.telemetry.notice(&shared)) {
+        ready["telemetry_notice"] = json!(notice);
+    }
     let ready = match caller {
         Caller::Local(_) => Ok(ready),
         Caller::Device(device) => network::greeting(&shared, device).await.map(|more| {
@@ -1496,6 +1523,7 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
                 continue;
             }
         };
+        request.by = by_person.then_some(caller);
         let streamed = match method.as_str() {
             "daemon.drain" => Some(drain(&mut stream, &shared, id.clone(), &params).await),
             "session.exec" | "session.resume" | "work_item.run_again" | "run.retry" => Some(
@@ -1533,7 +1561,15 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
             Some(false) => return,
             None => {}
         }
-        let result = carry_out(&view, &method, &params, idempotency_key).await;
+        let before = match by_person {
+            true => telemetry::before(&shared, &method, &params).await,
+            false => Value::Null,
+        };
+        let result = carry_out(&view, &method, &params, idempotency_key.clone()).await;
+        if by_person {
+            let asked = (method.as_str(), &params, idempotency_key.as_deref());
+            telemetry::saw(&shared, caller, asked, result.as_ref(), &before);
+        }
         let stop = method == "daemon.stop" && result.is_ok();
         if reply(&mut stream, id, result).await.is_err() {
             return;
@@ -1548,6 +1584,8 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
 struct Request {
     shared: Arc<Shared>,
     watching: bool,
+    /// Who asked for it, unless an agent did.
+    by: Option<Caller>,
 }
 
 impl Request {
@@ -1599,6 +1637,7 @@ fn admit(shared: &Arc<Shared>, method: &str) -> Result<Request, SeiError> {
     Ok(Request {
         shared: shared.clone(),
         watching: false,
+        by: None,
     })
 }
 
@@ -1764,12 +1803,18 @@ async fn exec_turn(
     key: Option<String>,
     request: &mut Request,
 ) -> bool {
+    let asked = key.clone();
     let accepted = match method {
         "session.resume" => accept_resume(shared, &params, key).await,
         "work_item.run_again" => tasks::accept_run(shared, &params, key, false).await,
         "run.retry" => tasks::accept_retry(shared, &params, key).await,
         _ => accept_exec(shared, &params, key).await,
     };
+    if let Some(by) = request.by {
+        let result = accepted.as_ref().map(|(result, _)| result);
+        let asked = (method, &params, asked.as_deref());
+        telemetry::saw(shared, by, asked, result, &Value::Null);
+    }
     let (mut result, launch) = match accepted {
         Ok(accepted) => accepted,
         Err(e) => return reply(stream, id, Err(e)).await.is_ok(),
@@ -3232,6 +3277,10 @@ async fn handle(
         "relay.collect" => relay::collect(shared, params).await,
         "relay.logout" => relay::logout(shared),
         "relay.status" => relay::status(shared).await,
+        "telemetry.status" => telemetry::status(shared),
+        "telemetry.preview" => telemetry::preview(shared),
+        "telemetry.set" => telemetry::set(shared, params),
+        "telemetry.told" => telemetry::told(shared),
         "device.pair_create" => network::invite(shared, params, None).await,
         "device.list" => network::list(shared).await,
         "worker.list" => hosts::list(shared).await,

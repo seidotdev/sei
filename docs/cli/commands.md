@@ -957,6 +957,7 @@ When you release a stop, nothing starts again by itself. A turn that was suspend
 | `sei diary search "<words>" [--agent <id>] [--from <day>] [--to <day>] [--limit <N>] [--json]` | Find text in what you and your agents said, across all Sessions and Bots or in one, newest first: 20 results, at most 100. Every word must match; punctuation is literal, and Chinese works from one character. Days are `YYYY-MM-DD` in this machine's time zone, or the one in `time_zone = "Europe/Paris"` in the Space's `config.toml`. Tool output is not searched. The index is `search.db`; it can be deleted while the daemon is stopped, and Sei makes it again. Of an archived stretch only the title and the last report are found |
 | `sei diary read --agent <id> [--date <day>] [--before-seq <seq>] [--limit <N>] [--json]` | Show what one Session or Bot said and did, newest first: messages, and one line for each tool call and result. A page holds up to 100 entries and 16 KB; when there is more, the command says which `--before-seq` goes on. Agents have the same view as a tool, limited to their own Session since its last reset: they can look up earlier messages, and open large command output in parts of up to 16 KB |
 | `sei diary erase-event <event-id> [--allow [--vendor-transcripts] \| --grant <permission-id>]` | Empty one event for good; `sei logs --positions` lists the IDs. Without an option it only shows what would go and what it does not reach. `--allow` permits exactly that, once, within 15 minutes, and prints the permission's ID. `--grant` then purges it; the same again tells how that ended. Both need somebody at a terminal of this machine who types what is asked, and exit `3` otherwise. An archived event is refused. [What a purge does](../guide/security.md#purging) |
+| `sei telemetry status\|preview\|on\|off [--json]` | See or choose [what Sei tells its makers](#product-telemetry) about how this Space is used |
 | `sei trace <task\|run\|session> [--limit <N>] [--json]` | [Show where time and tokens went](#where-time-and-tokens-went), step by step |
 | `sei debug replay <session-id\|name> [--json]` | [Go through a Session's stored history again](#going-through-a-history-again), also when it is archived. No model is asked and nothing runs |
 | `sei corpus export --format eval\|sft\|dpo --out <folder> [--project <id>] [--json]` | [Write finished work to a file as examples](#examples-from-finished-work) for evaluating or training a model |
@@ -979,6 +980,35 @@ metrics = "127.0.0.1:9464"   # Prometheus reads /metrics here
 - Restart the daemon after changing `[observe]`. Traces start with new turns. Sei retries a backlog only while the same collector address stays configured. Changing the address, starting with OTLP off, or upgrading from a checkpoint without an address discards the export backlog. Your local history stays intact. After a crash, some spans may arrive twice with the same IDs.
 - Prometheus counters cover the whole local history. Both exports keep the model labels `gpt-5.4`, `claude-sonnet-4-6` and `unknown`. All other names appear as `custom`, with counters combined per harness. Use `sei usage` or `sei trace` locally to see the original names.
 - For vendor CLIs, set opt-outs in the environment that starts the daemon or remote Worker. Restart it after a change. Sei passes through `DO_NOT_TRACK`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` and `OTEL_SDK_DISABLED` when set to `1` or `true`. It passes through `CLAUDE_CODE_ENABLE_TELEMETRY` and `GEMINI_TELEMETRY_ENABLED` when set to `0` or `false`. Each CLI determines which values it supports. These settings do not control `[observe]`.
+
+### Product telemetry
+
+This version of Sei has nowhere to send product telemetry, so it counts and sends none. `sei telemetry status` says so. The rules below already hold for the versions that will.
+
+- **You are told first.** Before anything is counted, the first command prints on stderr what is shared, who receives it, for how long, and how to turn it off. A service that starts by itself writes it to its log. A command that an agent runs does not count as telling you. What happened before is never counted, also after an upgrade.
+- **Any one ban is enough.** `sei telemetry status` names each that applies:
+
+| What stops it | How |
+|---|---|
+| You, for this Space | `sei telemetry off`. It goes with the Space when you move, copy or back it up, and an upgrade does not change it |
+| You, for all that you start | `DO_NOT_TRACK=1` or `SEI_TELEMETRY=0` in the environment. A command with one of them also stops a daemon that already runs, until that daemon ends |
+| Offline mode | `sei daemon start --offline` |
+| Your organization, for a machine | `telemetry = false` in `/etc/sei/policy.toml`, or `C:\ProgramData\Sei\policy.toml` on Windows. A policy that Sei cannot read, or that says something it does not know, stops it too |
+
+- **Off deletes.** `sei telemetry off` deletes what waits here to be sent, and the random number of this Space. `sei telemetry on` begins with a new number, and only what happens from then on counts.
+- **You can look first.** `sei telemetry preview` shows exactly what waits. It sends nothing.
+- **It waits here until it can go.** Without a network, or while the service is away, it stays in a file of the Space for up to 90 days and 32 MB. After that the oldest runs go first, then what people did, and the totals of days last. On a full disk nothing new is kept, and work goes on. A Session that you purge takes along what waits about it.
+- **It has a key of its own.** The first time that something is sent, Sei registers a random number and the public half of a key that is used for nothing else. There is no account. A Space that you move or recover goes on under the same number with a new key, and the old key is no longer good. A copy or a backup gets neither the number nor what waited.
+
+What a version that sends it would share:
+
+- **What a person did**, one line each: made a Space, project, Bot, Goal, Task or Session, checked a harness, paired a device, enabled a plugin, changed who leads a Task or what it belongs to, set a schedule, answered a suggestion or a question, and accepted or delivered work. A question says only its kind and yes, no or other.
+- **Runs, by day**: for each run its outcome, attempts, time, tokens, harness, and family of models, such as `claude-opus`. What agents and programs do is in these and in the totals of the day only.
+- **The health of Sei itself**: updates, a rollback, a recovery, and which kind of command failed with which kind of error.
+
+Each has the version of Sei, the kind of system, the time, and random numbers in place of the Space, Goal, Task, Session and run. It has no text, name, path or real ID. [This file](../../crates/sei-store/src/sqlite/telemetry.json) lists each field with every value it can have. Sei drops an event that has anything else in it. A UTC day on which anything forbade it, even for a while, has no totals.
+
+This has nothing to do with `[observe]`, which is your own monitoring, or with what the coding CLIs send to their makers.
 
 ### Going through a history again
 

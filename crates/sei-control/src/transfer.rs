@@ -60,6 +60,8 @@ struct Manifest {
     signing: String,
     handoff: Signed,
     moves: Vec<Signed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    telemetry: Option<crate::telemetry::Passed>,
     files: Vec<File>,
 }
 
@@ -176,6 +178,7 @@ pub fn receive(home: &Path) -> Result<String, SeiError> {
                 transfer: ulid::Ulid::generate().to_string(),
                 keys: Host::open(&home).map_err(failed)?.keys(),
                 addresses: crate::daemon::will_answer(Config::read(&home).map_err(failed)?.listen),
+                telemetry: Some(crate::telemetry::await_space(&home)?),
             };
             keep(&home, REQUEST, &request)?;
             request
@@ -202,6 +205,7 @@ pub fn cancel(home: &Path) -> Result<String, SeiError> {
         // Without its key, no package for this request opens a Space here any more.
         forget(home, identity::FILE)?;
         forget(home, identity::BEFORE)?;
+        crate::telemetry::await_no_more(home)?;
         clear(home)?;
         forget(home, REQUEST)?;
     }
@@ -298,6 +302,9 @@ pub fn export(home: &Path, file: &Path, passphrase: &str, to: To) -> Result<(), 
                 sha256: HEXLOWER.encode(&hash.finalize()),
             });
         }
+        let telemetry = (to.as_ref())
+            .filter(|_| kind == Kind::Move)
+            .and_then(|to| crate::telemetry::pass(home, to.telemetry.as_deref()));
         let handoff = Handoff {
             kind,
             space_id: facts.space_id,
@@ -309,6 +316,7 @@ pub fn export(home: &Path, file: &Path, passphrase: &str, to: To) -> Result<(), 
             signing: host.keys().signing,
             handoff: handoff.sign(&host.signing).map_err(failed)?,
             moves: moves(home)?,
+            telemetry,
             files,
         };
         write_package(file, passphrase, &manifest, &sources).map_err(failed)
@@ -464,6 +472,7 @@ pub fn import(
         && Receipt::open(&receipt, &to.keys.signing)
             .is_ok_and(|r| r.accepted && r.transfer == to.transfer)
     {
+        crate::telemetry::take(&home, manifest.telemetry);
         forget(&home, REQUEST)?;
         remove(&home.join(INCOMING)).map_err(failed)?;
         let text = encode(RECEIPT_PREFIX, &receipt).map_err(failed)?;
@@ -527,6 +536,7 @@ pub fn import(
         }
         // Which program it had is of the machine that it came from.
         crate::programs::choose(&home)?;
+        crate::telemetry::take(&home, manifest.telemetry);
         forget(&home, CANCELLED)?;
         forget(&home, REQUEST)?;
         remove(&stage).map_err(failed)?;
@@ -538,6 +548,7 @@ pub fn import(
     sei_os::fs::folder(&history).map_err(failed)?;
     let name = format!("{}-{transfer}", handoff.space_id);
     fs::rename(&stage, history.join(name)).map_err(failed)?;
+    crate::telemetry::take(&home, None);
     forget(&home, CANCELLED)?;
     forget(&home, REQUEST)?;
     Ok(Imported::Copied {
@@ -700,6 +711,7 @@ pub fn complete(home: &Path, receipt: &str) -> Result<bool, SeiError> {
         };
         let host = Host::open(home).map_err(failed)?;
         keep(home, RETIRED, &handoff.sign(&host.signing).map_err(failed)?)?;
+        sei_store::sqlite::telemetry::Telemetry::erase(home)?;
         return Ok(false);
     }
     // As long as the request is there, a start would stop it again.
@@ -768,7 +780,12 @@ pub async fn recover(home: &Path, code: &str) -> Result<(), SeiError> {
     forget(home, crate::daemon::CERTIFICATE)?;
     forget(home, identity::BEFORE)?;
     forget(home, identity::FILE)?;
-    forget(home, RECOVERY)
+    forget(home, RECOVERY)?;
+    // It is no reason to stop here. What cannot be read sends nothing.
+    if let Err(e) = crate::telemetry::recovered(home) {
+        crate::log!("sei: {}", e.message);
+    }
+    Ok(())
 }
 
 /// Whose request a text is, to compare by eye.

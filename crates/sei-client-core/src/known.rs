@@ -293,6 +293,7 @@ mod tests {
                 transfer: "one".into(),
                 keys: keys(&next),
                 addresses: there.clone(),
+                telemetry: None,
             }),
             snapshot: String::new(),
         };

@@ -5,7 +5,7 @@ use super::{
     project::{NOW, new_id},
     seal, steps,
 };
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     event::{
         Capture, Completeness, EventContent, Message, Observation, Outcome, Phase, Source, Subject,
@@ -63,13 +63,13 @@ fn replayed(
 
 /// The response stored for a key that is still remembered.
 pub(super) fn prior_receipt(
-    tx: &Transaction<'_>,
+    db: &Connection,
     caller_key: &str,
     key: &str,
     method: &str,
     digest: &str,
 ) -> Result<Option<String>> {
-    let prior: Option<(String, String, Option<String>)> = tx
+    let prior: Option<(String, String, Option<String>)> = db
         .query_row(
             "SELECT method,payload_sha256,response_json FROM rpc_idempotency_receipts
              WHERE kind='rpc' AND caller_key=? AND idempotency_key=? AND julianday(expires_at)>julianday('now')",

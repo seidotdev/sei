@@ -107,6 +107,27 @@ impl LinkError {
     }
 }
 
+/// What coding agents set for the commands they run.
+pub const AGENTS: [&str; 9] = [
+    "SEI_CLI_RUN",
+    "CLAUDECODE",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "OPENCODE",
+    "PI_CODING_AGENT",
+];
+
+/// Whether an environment says that Sei tells nobody how it is used.
+pub fn untracked(of: impl Fn(&str) -> Option<String>) -> bool {
+    let is = |name: &str, any: [&str; 2]| {
+        of(name).is_some_and(|value| any.iter().any(|v| value.trim().eq_ignore_ascii_case(v)))
+    };
+    is("DO_NOT_TRACK", ["1", "true"]) || is("SEI_TELEMETRY", ["0", "false"])
+}
+
 /// A connection that completed `session.hello`.
 pub struct Connection {
     stream: Near,
@@ -146,6 +167,17 @@ impl Connection {
     async fn hello(&mut self, keep_alive: bool) -> Result<Value, LinkError> {
         let mut hello = rpc::hello("cli", env!("CARGO_PKG_VERSION"));
         hello["keep_alive"] = json!(keep_alive);
+        if untracked(|name| std::env::var(name).ok()) {
+            hello["telemetry"] = json!(false);
+        }
+        // Neither does anybody sit at a build machine.
+        if AGENTS
+            .iter()
+            .chain(&["CI"])
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            hello["automation"] = json!(true);
+        }
         let ready = (self.exchange("session.hello", hello, None, &mut |_| {})).await?;
         rpc::fits(&ready)?;
         Ok(ready)

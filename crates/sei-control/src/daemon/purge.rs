@@ -147,6 +147,9 @@ async fn run(
         }
     }
     let there = hosts::held_by(shared, review.scope.readers()).await?;
+    if let PurgeTarget::Session { session, .. } = request.target {
+        telemetry::forget(shared, session);
+    }
     let done = shared.store.purge(caller, &request).await;
     drop(held);
     // Runs and inputs that would have been told it are over.

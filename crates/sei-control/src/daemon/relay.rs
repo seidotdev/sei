@@ -40,8 +40,12 @@ fn asks(space: &Signer, login: &[u8; 16], time: Option<u64>, service: &str) -> V
 }
 
 /// Its status and answer, or why there is none.
-async fn post(shared: &Shared, path: &str, body: &Value) -> Result<(u16, Value), String> {
-    let service = &shared.network.service;
+pub(super) async fn post(
+    shared: &Shared,
+    service: &str,
+    path: &str,
+    body: &Value,
+) -> Result<(u16, Value), String> {
     let url: url::Url = (format!("{service}{path}").parse()).map_err(|_| "no valid address")?;
     let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
     let request = Request::post(path)
@@ -137,7 +141,8 @@ pub(super) async fn login(shared: &View) -> Result<Value, SeiError> {
         .transport;
     let login = sei_crypto::random::<16>().map_err(internal)?;
     let asks = asks(space, &login, Some(now()), &network.service);
-    let (status, said) = (post(shared, "/v1/login", &asks).await).map_err(|e| unusable(&e))?;
+    let (status, said) =
+        (post(shared, &network.service, "/v1/login", &asks).await).map_err(|e| unusable(&e))?;
     // It goes to a terminal.
     let fits = |code: &&str| {
         let known = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-';
@@ -184,7 +189,7 @@ pub(super) async fn collect(shared: &View, params: &Value) -> Result<Value, SeiE
             if shared.providers.offline() {
                 return Err(offline());
             }
-            match post(shared, "/v1/certificate", &asks).await {
+            match post(shared, &shared.network.service, "/v1/certificate", &asks).await {
                 Ok((200, said)) => return Ok(said),
                 // Nobody has confirmed it yet, or nobody can say so now.
                 Ok((202 | 429 | 500.., _)) | Err(_) => {}

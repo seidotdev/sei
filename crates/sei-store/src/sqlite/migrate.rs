@@ -378,7 +378,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 53] = [
+const LATER: [&str; 55] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -432,6 +432,8 @@ const LATER: [&str; 53] = [
     include_str!(concat!(env!("OUT_DIR"), "/0052_library.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0053_pulls.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0054_chosen_program.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0055_telemetry_choice.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0056_receipts_are_json.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -496,6 +498,30 @@ pub(super) fn check_sidecars(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_was_kept_as_plain_text_becomes_json() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        for step in &LATER[..steps(56)] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute_batch(
+            r#"INSERT INTO rpc_idempotency_receipts(kind,caller_key,idempotency_key,method,payload_sha256,state,response_json,expires_at) VALUES
+              ('rpc','host','one','workspace.create','d','completed','wks_one','later'),
+              ('rpc','host','two','work_item.create','d','completed','{"id":"wrk_two"}','later'),
+              ('rpc','host','three','work_item.create','d','pending',NULL,'later');"#,
+        )
+        .unwrap();
+        install_schema(&mut db, 56).unwrap();
+        let mut kept = db
+            .prepare("SELECT response_json FROM rpc_idempotency_receipts ORDER BY seq")
+            .unwrap();
+        let kept = kept.query_map([], |r| r.get(0)).unwrap();
+        let kept: Vec<Option<String>> = kept.map(|one| one.unwrap()).collect();
+        let is = [Some(r#""wks_one""#), Some(r#"{"id":"wrk_two"}"#), None];
+        assert_eq!(kept, is.map(|one| one.map(Into::into)));
+    }
 
     #[test]
     fn upgrading_duties_keeps_the_exact_open_deliveries() {

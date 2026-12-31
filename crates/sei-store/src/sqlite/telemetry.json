@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "event": {"id": "id", "at": "time", "space": "id", "version": "version", "os": ["macos", "linux", "windows", "other"], "arch": ["x86_64", "aarch64", "other"]},
+  "props": {
+    "space_created": {},
+    "project_added": {"surface": ["local", "device"]},
+    "harness_configured": {"surface": ["local", "device"], "harness": ["codex", "claude", "pi", "opencode", "other"]},
+    "device_paired": {"device": ["ios", "android", "desktop", "web", "cli", "companion"]},
+    "worker_connected": {"os": ["macos", "linux", "windows", "other"]},
+    "remote_action_completed": {"action": ["message", "work", "decision", "session", "setup"]},
+    "plugin_enabled": {"surface": ["local", "device"]},
+    "bot_created": {"surface": ["local", "device"]},
+    "goal_created": {"surface": ["local", "device"], "goal": "id"},
+    "task_created": {"surface": ["local", "device"], "goal": "id", "task": "id"},
+    "session_started": {"surface": ["local", "device"], "session": "id", "harness": ["codex", "claude", "pi", "opencode", "other"]},
+    "task_reassigned": {"surface": ["local", "device"], "goal": "id", "task": "id"},
+    "work_relationship_changed": {"surface": ["local", "device"], "relation": ["goal", "dependency"], "task": "id", "from": "id", "to": "id"},
+    "patrol_enabled": {"surface": ["local", "device"], "starts": ["time", "event"], "goal": "id", "task": "id"},
+    "follow_up_requested": {"surface": ["local", "device"], "about": ["pull_request"], "goal": "id", "task": "id"},
+    "suggestion_accepted": {"surface": ["local", "device"], "goal": "id", "task": "id"},
+    "suggestion_rejected": {"surface": ["local", "device"], "goal": "id", "task": "id"},
+    "standing_answer_changed": {"surface": ["local", "device"], "about": ["start_work", "push", "tools", "requests"]},
+    "gate_answered": {"surface": ["local", "device"], "about": ["gate", "stopped", "missed", "failed", "delivery", "result", "pull_request", "rules", "tool", "other"], "answer": ["yes", "no", "other"]},
+    "task_accepted": {"surface": ["local", "device"], "goal": "id", "task": "id"},
+    "delivery_completed": {"goal": "id", "task": "id"},
+    "update_completed": {"from": "version"},
+    "update_rolled_back": {"from": "version"},
+    "recovery_completed": {},
+    "operation_failed": {"surface": ["local", "device"], "action": ["message", "work", "decision", "session", "setup"], "error": ["internal", "conflict", "refused", "unreachable", "storage", "budget", "provider", "offline", "busy", "other"]},
+    "run_daily": {"goal": "id", "task": "id", "session": "id", "run": "id", "harness": ["codex", "claude", "pi", "opencode", "other"], "model": ["claude-fable", "claude-opus", "claude-sonnet", "claude-haiku", "gpt", "gemini", "grok", "deepseek", "qwen", "kimi", "glm", "unknown", "other"], "outcome": ["completed", "failed", "faulted", "cancelled", "skipped", "open"], "attempts": {"max": 1000000000}, "retries": {"max": 1000000000}, "duration_ms": {"max": 1000000000000000}, "usage": ["reported", "partial", "missing"], "input_tokens": {"max": 1000000000000000}, "output_tokens": {"max": 1000000000000000}, "cached_tokens": {"max": 1000000000000000}, "model_calls": {"max": 1000000000}},
+    "space_daily": {"runs": {"by": [["codex", "claude", "pi", "opencode", "other"], ["completed", "failed", "faulted", "cancelled", "skipped", "open"]], "max": 1000000000}, "retries": {"max": 1000000000}, "sessions": {"by": [["codex", "claude", "pi", "opencode", "other"]], "max": 1000000000}, "goals_created": {"by": [["person", "automation"]], "max": 1000000000}, "tasks_created": {"by": [["person", "automation"]], "max": 1000000000}, "deliveries": {"by": [["sent", "failed", "unknown"]], "max": 1000000000}, "usage": ["reported", "partial", "missing"], "input_tokens": {"max": 1000000000000000}, "output_tokens": {"max": 1000000000000000}, "cached_tokens": {"max": 1000000000000000}}
+  }
+}

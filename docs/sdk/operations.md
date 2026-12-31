@@ -379,6 +379,10 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `relay.login` | command | `system.control` * |  | Ask for a code with which the Owner lets this Space use the official relay |
 | `relay.collect` | command | `system.control` * | `login`, `until`, `interval?` | Wait until the Owner has confirmed that code, and use the relay from then on. The arguments are from the answer of `relay.login`. Ask again with the same ones if this breaks off |
 | `relay.logout` | command | `system.control` * |  | Leave the official relay. Everything that is paired stays |
+| `telemetry.status` | query | `system.control` * |  | Whether Sei [tells its makers how this Space is used](../cli/commands.md#product-telemetry): `active`, and in `stopped_by` each `reason` why not |
+| `telemetry.preview` | query | `system.control` * |  | The same, with all that waits to be sent as `events`. It sends nothing |
+| `telemetry.set` | command | `system.control` * | `on` | Turn it on or off for this Space |
+| `telemetry.told` | command | `system.control` * |  | The `notice` of `telemetry.status` was shown to the Owner. Nothing is counted before |
 | `worker.list` | query | `system.control` * |  | The machines that run Sessions |
 | `worker.drain` | command | `system.control` * | `worker`, `undo?` | Give one no more turns |
 | `worker.remove` | command | `system.control` * | `worker`, `force?` | Let it go |

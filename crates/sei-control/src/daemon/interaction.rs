@@ -393,7 +393,12 @@ pub(super) async fn ask(
 ) -> Result<Value, SeiError> {
     let _request = admit(shared, method)?;
     let view = view(shared, caller, method, &mut params).await?;
-    carry_out(&view, method, &params, own_id(caller, method, key)).await
+    let before = telemetry::before(shared, method, &params).await;
+    let key = own_id(caller, method, key);
+    let result = carry_out(&view, method, &params, key.clone()).await;
+    let asked = (method, &params, key.as_deref());
+    telemetry::saw(shared, caller, asked, result.as_ref(), &before);
+    result
 }
 
 /// A request whose answer comes in pieces, on a connection of its own.

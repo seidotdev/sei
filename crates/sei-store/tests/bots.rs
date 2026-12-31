@@ -16146,3 +16146,156 @@ mod pulls {
         assert!(why(p.runs("once more", Some(&id))).contains("purged"));
     }
 }
+
+/// The totals that the makers of Sei may get of a day.
+mod totals {
+    use super::*;
+    use sei_store::sqlite::telemetry::{Happened, Telemetry};
+
+    fn cut() -> i64 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let now = jiff::Timestamp::now().as_millisecond();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        now
+    }
+
+    fn of(s: &Space, from: i64, to: i64) -> (Vec<Value>, Value) {
+        let mut all = s.pool.telemetry_day(from, to, false).unwrap();
+        // Everything in it fits the contract, or it would not be kept.
+        let home = tempfile::tempdir().unwrap();
+        let mut file =
+            Telemetry::begin(home.path(), Some("key".into()), false, from, "0.2.0").unwrap();
+        file.close_day(1, all.clone()).unwrap();
+        assert_eq!(file.waiting().unwrap().len(), all.len());
+        let space = all.pop().unwrap();
+        assert_eq!(space.name, "space_daily");
+        (
+            all.into_iter().map(|one: Happened| one.props).collect(),
+            space.props,
+        )
+    }
+
+    #[test]
+    fn a_run_is_counted_on_each_day_that_it_did_something_and_ends_on_one() {
+        let s = space();
+        let zero = cut();
+        let bot = s.create(&draft("lead", &[s.a])).unwrap().id;
+        let goal = s.goal("ship");
+        let work = s.add(&task(&s, "alone"));
+        s.suggests(bot, "look", true, None, &[(s.a, "suggested")]);
+        let run = s.run(work, "first").unwrap();
+        let id = run.run_id.to_string();
+        let one = cut();
+        let (runs, space) = of(&s, zero, one);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (&runs[0]["run"], &runs[0]["outcome"]),
+            (&json!(id), &json!("open"))
+        );
+        assert_eq!(
+            (&runs[0]["attempts"], &runs[0]["goal"]),
+            (&json!(1), &Value::Null)
+        );
+        assert_eq!(space["runs"], json!({ "codex.open": 1 }));
+        assert_eq!(space["goals_created"], json!({ "person": 1 }));
+        assert_eq!(
+            space["tasks_created"],
+            json!({ "person": 1, "automation": 1 })
+        );
+
+        // The next day it fails, joins a Goal, and is tried again.
+        let join = WorkItemChange::Update {
+            uses: vec![],
+            not_uses: vec![],
+            depends_on: vec![],
+            not_depends_on: vec![],
+            goal_id: Some(goal),
+            max_open: None,
+            max_drafts: None,
+            budget: None,
+            share_results: None,
+        };
+        s.ran(run, Outcome::Failed);
+        s.set("join", work, join).unwrap();
+        let again = block_on(s.pool.run_task(
+            &StoreCaller::Host,
+            &RunRequest {
+                idempotency_key: "retry".into(),
+                request: json!({}),
+                task_id: work,
+                revision: view_of(&s, work).revision,
+                workspace_id: None,
+                choice: None,
+                fresh_context: None,
+                reviewed: false,
+                retry: Some(id.clone()),
+                batch: None,
+                for_lead: false,
+                scheduled_at: None,
+                launch: json!({ "place": "here" }),
+            },
+        ))
+        .unwrap();
+        s.ran(again, Outcome::Succeeded);
+        // Another run in the same Session is another one.
+        let other = s.run(work, "second").unwrap();
+        s.ran(other, Outcome::Failed);
+        let two = cut();
+        // Counted only now, the first day is what it was.
+        assert_eq!(of(&s, zero, one).0[0]["outcome"], "open");
+        let (runs, space) = of(&s, one, two);
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let first = runs.iter().find(|run| run["run"] == json!(id)).unwrap();
+        let second = runs.iter().find(|run| run["run"] != json!(id)).unwrap();
+        assert_eq!(
+            (&first["outcome"], &second["outcome"]),
+            (&json!("completed"), &json!("failed"))
+        );
+        assert_eq!(
+            (&first["attempts"], &first["retries"]),
+            (&json!(1), &json!(1))
+        );
+        assert_eq!(
+            (&second["attempts"], &second["retries"]),
+            (&json!(1), &json!(0))
+        );
+        assert_eq!(
+            (&first["goal"], &first["session"]),
+            (&json!(goal), &second["session"])
+        );
+        // Nobody said what it took. That is not nothing.
+        assert_eq!(
+            (&first["usage"], &first["input_tokens"]),
+            (&json!("missing"), &Value::Null)
+        );
+        assert_eq!(
+            space["runs"],
+            json!({ "codex.completed": 1, "codex.failed": 1 })
+        );
+        assert_eq!(
+            (&space["retries"], &space["tasks_created"]),
+            (&json!(1), &json!({}))
+        );
+
+        // Nothing happens on a day that nobody was here.
+        assert_eq!(s.pool.telemetry_day(two, cut(), false).unwrap(), []);
+    }
+
+    #[test]
+    fn many_runs_are_one_line_each_and_no_deed_of_a_person() {
+        let s = space();
+        let zero = cut();
+        for n in 0..50 {
+            let work = s.add(&task(&s, &format!("task {n}")));
+            let run = s.run(work, &format!("run {n}")).unwrap();
+            s.ran(run, Outcome::Succeeded);
+        }
+        let to = cut();
+        let (runs, space) = of(&s, zero, to);
+        assert_eq!(
+            (runs.len(), &space["runs"]),
+            (50, &json!({ "codex.completed": 50 }))
+        );
+        assert_eq!(s.pool.telemetry_since(zero).unwrap(), []);
+    }
+}
