@@ -215,6 +215,12 @@ fn a_harness_of_a_plugin_gets_work_once_it_was_seen_to_do_all_that_it_must() {
     let session = said["session"]["session_id"].as_str().unwrap().to_owned();
     let made = |name: &str| fs::read_to_string(e.at.1.join(name)).unwrap_or_default();
     assert_eq!(made("made"), "one\n");
+    // Its program is in `~/.local/bin`. What others keep near that is not shown to it.
+    let keys = e.dir.path().join(".local/share/other/auth.json");
+    fs::create_dir_all(keys.parent().unwrap()).unwrap();
+    fs::write(&keys, "synth-login").unwrap();
+    e.done(&e.work(&format!("run: cat {} > seen", keys.display())));
+    assert_eq!(made("seen"), "");
     let plain = ["exec", "--project", &e.project, "--harness", NAME];
     let said = e.refused(&[&plain[..], &["--model", "m1", "run: true"]].concat());
     assert!(

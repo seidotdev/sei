@@ -362,9 +362,13 @@ impl Sandbox {
             return;
         }
         let owner = std::env::home_dir().and_then(|home| home.canonicalize().ok());
-        // Never a directory that also holds the user's files or this Space.
+        // Never a directory that also holds the user's files or logins, or this Space.
+        let shows = |home: &PathBuf, dir: &Path| {
+            let crosses = |mine: PathBuf| dir.starts_with(&mine) || mine.starts_with(dir);
+            home.starts_with(dir) || PRIVATE.iter().any(|name| crosses(home.join(name)))
+        };
         let apart = |dir: &&Path| {
-            !own.starts_with(dir) && !owner.as_ref().is_some_and(|home| home.starts_with(dir))
+            !own.starts_with(dir) && !owner.as_ref().is_some_and(|home| shows(home, dir))
         };
         let packages = program
             .ancestors()
@@ -373,6 +377,10 @@ impl Sandbox {
         let installed = packages
             .last()
             .or_else(|| parent.filter(|dir| dir.ends_with("bin"))?.parent());
+        // What scripts there load. The rest of it is of everything else that the user runs.
+        let lib = installed.filter(|dir| dir.ends_with(".local"));
+        let lib = lib.map(|dir| dir.join("lib")).filter(|lib| lib.is_dir());
+        needs.read.extend(lib.filter(|lib| apart(&lib.as_path())));
         needs
             .read
             .push(installed.filter(apart).unwrap_or(program).to_owned());
