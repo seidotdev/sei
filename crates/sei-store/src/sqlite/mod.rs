@@ -53,6 +53,7 @@ mod origins;
 mod owner;
 mod patrols;
 mod project;
+mod pulls;
 mod purge;
 mod push;
 mod queue;

@@ -288,7 +288,14 @@ fn event(tx: &Transaction<'_>, came: &ChannelView, new: &ChannelEvent) -> Result
     if known {
         return Ok(EventFact::Known);
     }
-    let (fact, became) = taken(tx, id, channel, new, again)?;
+    let (mut fact, mut became) = taken(tx, id, channel.clone(), new, again)?;
+    // A Session follows its own pull request without a Task that waits for the event.
+    if !again
+        && super::pulls::happened(tx, &channel, new, became == "own")?
+        && fact == EventFact::Ignored
+    {
+        (fact, became) = (EventFact::Runs(1), "started");
+    }
     let text = |text: &str| short(text, 200).to_owned();
     let mut kept = json!(EventView {
         at: new.at.clone(),
@@ -348,6 +355,7 @@ fn taken(
             false => super::flows::begins(tx, &channel.channel_id, new)?,
         };
     kind = kind || super::flows::names(tx, &channel.channel_id, new)?;
+    let asks = !known && !own && super::pulls::wants(tx, &channel, new)?;
     let unwanted = match () {
         () if tasks.len() < fitting => "own",
         () if kind => "no_match",
@@ -355,7 +363,7 @@ fn taken(
     };
     let why = match () {
         () if own => Some("own"),
-        () if tasks.is_empty() && !flows => Some(unwanted),
+        () if tasks.is_empty() && !flows && !asks => Some(unwanted),
         () if !known && new.sender.ends_with("[bot]") => Some("bot"),
         () => None,
     };

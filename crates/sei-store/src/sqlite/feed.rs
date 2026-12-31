@@ -566,6 +566,7 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
         .chain(tools::cards(db)?)
         .chain(super::flows::cards(db)?)
         .chain(super::requests::cards(db)?)
+        .chain(super::pulls::cards(db)?)
         .chain(super::results::cards(db)?)
         .chain(super::files::cards(db)?)
         .chain(super::folder::cards(db)?)

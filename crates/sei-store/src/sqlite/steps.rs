@@ -726,6 +726,7 @@ impl StorePool {
                     .chain(super::schedule::next(db)?)
                     .chain(handed::next(db)?)
                     .chain(super::flows::next(db)?)
+                    .chain(super::pulls::next(db)?)
                     .min() else {
                     return Ok(None);
                 };

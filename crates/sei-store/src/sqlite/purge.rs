@@ -793,6 +793,7 @@ fn forget_session(tx: &Transaction<'_>, agent: AgentId) -> Result<()> {
     super::memory::forget(tx, &agent, None)?;
     super::panels::forget(tx, &agent, None)?;
     super::results::forget(tx, &agent, None)?;
+    super::pulls::forget(tx, &agent)?;
     tx.execute(
         "UPDATE work_items SET result_report_md=NULL,result_summary=NULL WHERE bound_agent_id=?",
         [&agent],
@@ -885,6 +886,7 @@ fn empty_event(
         if let Some(turn) = turn {
             gates::forget(tx, &agent, Some(&turn))?;
             super::results::forget(tx, &agent, Some(&turn))?;
+            super::pulls::forget(tx, &agent)?;
             super::memory::forget(tx, &agent, Some(&turn))?;
             super::panels::forget(tx, &agent, Some(&turn))?;
             super::calls::forget(tx, &agent, &turn)?;

@@ -629,7 +629,8 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     if req.retry.is_none() && req.scheduled_at.is_none() && !req.for_lead {
         followup::again(tx, &req.task_id.to_string())?;
     }
-    if req.scheduled_at.is_none() && !req.for_lead {
+    let pull = req.request["pull"].as_str();
+    if req.scheduled_at.is_none() && !req.for_lead && pull.is_none() {
         // A person has it run now, whatever let it start.
         super::routes::by(tx, &req.task_id.to_string(), None)?;
     }
@@ -682,6 +683,15 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         prompt.push_str("\n\n");
         prompt.push_str(&places);
     }
+    let of = match (pull, &req.retry) {
+        (Some(pull), None) => Some(super::pulls::take(tx, pull, &id, &run_id)?),
+        (_, Some(run)) => super::pulls::again(tx, &id, run)?,
+        _ => None,
+    };
+    if let Some(of) = of {
+        prompt.push_str("\n\n");
+        prompt.push_str(&of);
+    }
     // One that begins anew is not told what was before.
     if task.bound.is_some()
         && req.fresh_context.is_none()
@@ -714,6 +724,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
                 }
                 format!("schedule:{at}")
             }
+            None if pull.is_some() => format!("event:{}", req.idempotency_key),
             None => format!("manual:{caller_key}:{}", req.idempotency_key),
         };
         tx.execute(
@@ -994,6 +1005,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             led_to: Vec::new(),
             delegated: None,
             waits: Vec::new(),
+            pulls: Vec::new(),
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -1015,6 +1027,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         view.led_to = followup::led_to(db, &view.id)?;
         view.delegated = handed::of(db, &view.id)?;
         view.waits = duties::waits(db, &view.id)?;
+        view.pulls = super::pulls::of(db, &view.id)?;
         view.runs = runs(db, &view.id)?;
         view.budget = budget::of(db, &view.id)?;
         view.depends_on = needs

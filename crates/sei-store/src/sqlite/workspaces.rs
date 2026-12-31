@@ -196,8 +196,8 @@ fn create(
     let workspace: WorkspaceId = new_id("wks_");
     tx.execute(
         &format!(
-            "INSERT INTO workspaces(id,project_id,host_id,checkout_id,title,created_at,updated_at)
-             VALUES(?,?,?,?,?,{NOW},{NOW})"
+            "INSERT INTO workspaces(id,project_id,host_id,checkout_id,title,auto_archive_on_merge,created_at,updated_at)
+             VALUES(?,?,?,?,?,?,{NOW},{NOW})"
         ),
         (
             workspace.to_string(),
@@ -205,6 +205,7 @@ fn create(
             host_id,
             checkout,
             req.title.trim(),
+            req.managed,
         ),
     )?;
     tx.execute(

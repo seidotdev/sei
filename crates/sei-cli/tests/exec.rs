@@ -4796,6 +4796,9 @@ mod channels;
 #[path = "exec/library.rs"]
 mod library;
 
+#[path = "exec/pulls.rs"]
+mod pulls;
+
 #[path = "exec/mail.rs"]
 mod mail;
 

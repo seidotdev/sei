@@ -73,6 +73,7 @@ mod previews;
 mod prompter;
 mod protocols;
 pub(crate) mod proxy;
+mod pulls;
 mod purge;
 mod push;
 mod queue;
@@ -244,6 +245,8 @@ struct Shared {
     feed: crate::provider::Feed,
     /// Checks of one race run one after the other.
     races: Mutex<std::collections::HashMap<sei_types::id::WorkItemId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held while branches of pull requests are compared.
+    comparing: Arc<tokio::sync::Mutex<()>>,
     /// Told whenever another run may rest, or fewer do.
     alarm: Notify,
     /// Told whenever a queued input may have changed.
@@ -468,6 +471,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "work_item.edit"
         | "work_item.end"
         | "work_item.failures"
+        | "work_item.follow_pull"
         | "work_item.lead"
         | "work_item.look"
         | "work_item.note_failure"
@@ -1082,6 +1086,7 @@ pub async fn run(
         reviewers: config.review,
         feed: config.feed,
         races: Mutex::default(),
+        comparing: Arc::default(),
         alarm: Notify::new(),
         queues: Default::default(),
         drafts: Default::default(),
@@ -3333,6 +3338,7 @@ async fn handle(
         "project.apply" => deliveries::apply(shared, params).await,
         "work_item.schedule" => tasks::schedule(shared, params, key).await,
         "work_item.unwatch" => tasks::unwatch(shared, params, key).await,
+        "work_item.follow_pull" => tasks::follow(shared, params).await,
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update"
         | "work_item.look" | "work_item.allow" | "work_item.end" | "work_item.lead"
         | "work_item.resume" | "work_item.edit" => tasks::change(shared, method, params, key).await,
@@ -3667,34 +3673,9 @@ async fn handle(
         }
         "workspace.settle" => shared.workspaces.settle(workspace_id(params)?).await,
         "workspace.archive" => {
-            let workspace = workspace_id(params)?;
-            let here = |loaded: &Loaded| loaded.runtime.session.workspace_id == Some(workspace);
-            for session in shared.slots.keys() {
-                if params["force"] != true
-                    && let Some(mut lease) = shared.slots.try_acquire(&session)
-                    && let Some(loaded) = lease.loaded()
-                    && here(loaded)
-                    && loaded.hold.count() > 0
-                {
-                    return Err(error(
-                        ErrorCode::Conflict,
-                        &format!("Session {session} still has background work here; stop it first"),
-                    ));
-                }
-            }
-            release(shared, here).await;
-            let archived = shared
-                .workspaces
-                .archive(
-                    &StoreCaller::Host,
-                    workspace_id(params)?,
-                    // Every local connection passed the same-user check at accept.
-                    Some(LOCAL_OWNER),
-                    params["reason"].as_str().unwrap_or_default(),
-                    params["force"].as_bool().unwrap_or(false),
-                )
-                .await?;
-            serde_json::to_value(archived).map_err(internal)
+            let reason = params["reason"].as_str().unwrap_or_default();
+            let force = params["force"] == true;
+            remove_workspace(shared, workspace_id(params)?, reason, force).await
         }
         "checkpoint.list" => {
             let list = shared.store.checkpoints(workspace_id(params)?).await?;
@@ -3951,6 +3932,41 @@ pub(crate) fn program_name(harness: &str) -> Option<&'static str> {
     })
 }
 
+/// Remove a workspace, and its folder where Sei made that and nothing would be lost with it.
+async fn remove_workspace(
+    shared: &Arc<Shared>,
+    workspace: sei_types::id::WorkspaceId,
+    reason: &str,
+    force: bool,
+) -> Result<Value, SeiError> {
+    let here = |loaded: &Loaded| loaded.runtime.session.workspace_id == Some(workspace);
+    for session in shared.slots.keys() {
+        if !force
+            && let Some(mut lease) = shared.slots.try_acquire(&session)
+            && let Some(loaded) = lease.loaded()
+            && here(loaded)
+            && loaded.hold.count() > 0
+        {
+            return Err(error(
+                ErrorCode::Conflict,
+                &format!("Session {session} still has background work here; stop it first"),
+            ));
+        }
+    }
+    release(shared, here).await;
+    // Every local connection passed the same-user check at accept.
+    let archived = (shared.workspaces)
+        .archive(
+            &StoreCaller::Host,
+            workspace,
+            Some(LOCAL_OWNER),
+            reason,
+            force,
+        )
+        .await?;
+    serde_json::to_value(archived).map_err(internal)
+}
+
 /// Show how a project works, after changing what the request names.
 async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     let known = [
@@ -3962,6 +3978,7 @@ async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
         "any_harness",
         "goes_on_after_limit",
         "quiet",
+        "follows_pulls",
         "add_repository",
         "drop_repository",
         "instructions",
@@ -3999,6 +4016,7 @@ async fn settings(shared: &Shared, params: &Value) -> Result<Value, SeiError> {
     for (name, to) in [
         ("goes_on_after_limit", &mut to.goes_on_after_limit),
         ("quiet", &mut to.quiet),
+        ("follows_pulls", &mut to.follows_pulls),
     ] {
         if !params[name].is_null() {
             let said = params[name].as_bool();

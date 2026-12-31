@@ -356,6 +356,13 @@ fn show(found: &Value) {
         for (what, plan) in details["plan"].as_object().into_iter().flatten() {
             println!("    {what}: {}", line(&plan.to_string()));
         }
+        if card["kind"] == "pull" {
+            println!(
+                "    {}",
+                line(details["reason"].as_str().unwrap_or_default())
+            );
+            println!("    {}", crate::tasks::pull(&details["pull"]));
+        }
         if card["kind"] == "doubt" {
             quote(details["summary"].as_str().unwrap_or_default());
             for task in details["tasks"].as_array().into_iter().flatten() {

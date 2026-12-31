@@ -15080,6 +15080,7 @@ mod projects {
             }),
             goes_on_after_limit: false,
             quiet: true,
+            follows_pulls: true,
             repositories: Vec::new(),
             instructions: None,
         };
@@ -15761,5 +15762,387 @@ mod library {
         keeps("bbb", 10).unwrap();
         // Versions of one file count too, for each is kept.
         assert!(why(keeps("a", 1)).contains("1 GB"));
+    }
+}
+
+/// What a GitHub channel tells of the pull requests that Sessions opened.
+mod pulls {
+    use super::*;
+    use sei_store::PullStore as _;
+    use sei_types::store::{PullDue, PullView};
+
+    const FIRST: &str = "aaa1";
+
+    fn pull(head: &str) -> Value {
+        json!({ "number": 42, "title": "Fix it", "state": "open", "merged": false,
+            "html_url": "https://example.test/42", "user": { "login": "ann" },
+            "head": { "ref": "sei/fix", "sha": head, "repo": { "full_name": "acme/api" } },
+            "base": { "ref": "main" } })
+    }
+
+    struct Pulls {
+        s: Space,
+        id: ConnectorId,
+        task: WorkItemId,
+        told: std::cell::Cell<u32>,
+    }
+
+    impl Pulls {
+        /// A Task that a run of its Session finished, in a checkout with a branch of its own.
+        fn new() -> Self {
+            let s = space();
+            (s.db())
+                .execute(
+                    "UPDATE projects SET canonical_key='git:github.com/acme/api' WHERE id=?",
+                    [s.a.to_string()],
+                )
+                .unwrap();
+            let new = ChannelDraft {
+                kind: "github".into(),
+                credential: "repo".into(),
+                project_id: s.a,
+                bot_id: None,
+                allow: vec!["ann".into()],
+            };
+            let channel = block_on(s.pool.connect_channel(&new)).unwrap().channel_id;
+            let (task, run) = s.at_work(&task(&s, "Fix"));
+            s.db()
+                .execute(
+                    "UPDATE checkouts SET branch='sei/fix' WHERE is_sei_managed=1",
+                    [],
+                )
+                .unwrap();
+            s.ran(run, Outcome::Succeeded);
+            Self {
+                id: channel.parse().unwrap(),
+                s,
+                task,
+                told: Default::default(),
+            }
+        }
+
+        fn tells(&self, kind: &str, by: &str, said: Option<&str>, more: Value) -> EventFact {
+            let n = self.told.get() + 1;
+            self.told.set(n);
+            let mut body = json!({ "repository": { "full_name": "acme/api" } });
+            for (name, value) in more.as_object().unwrap() {
+                body[name] = value.clone();
+            }
+            let result =
+                (body.pointer("/check_run/conclusion")).or(body.pointer("/check_suite/conclusion"));
+            let new = ChannelEvent {
+                sender: by.into(),
+                title: format!("test {n}"),
+                said: said.map(Into::into),
+                result: result.and_then(Value::as_str).map(Into::into),
+                body,
+                ..happens(&n.to_string(), &format!("k{n}"), kind)
+            };
+            block_on(self.s.pool.event(&self.s.as_now(self.id), &new)).unwrap()
+        }
+
+        fn is(&self, action: &str, pull: Value) {
+            let kind = format!("pull_request.{action}");
+            self.tells(&kind, "ann", None, json!({ "pull_request": pull }));
+        }
+
+        fn check(&self, head: &str, came: &str) -> EventFact {
+            let suite = json!({ "check_suite": { "head_sha": head, "conclusion": came } });
+            self.tells("check_suite.completed", "ci[bot]", None, suite)
+        }
+
+        fn comment(&self, by: &str, said: &str) -> EventFact {
+            let of = json!({ "issue": { "number": 42 }, "comment": { "user": { "login": by } } });
+            self.tells("issue_comment.created", by, Some(said), of)
+        }
+
+        fn follow(&self, on: bool) {
+            block_on(self.s.pool.follow_pull(self.task, on)).unwrap();
+        }
+
+        fn view(&self) -> PullView {
+            view_of(&self.s, self.task).pulls.pop().unwrap()
+        }
+
+        fn compared(&self, head: &str, base: &str, files: &[&str]) {
+            let files = files.iter().map(|file| (*file).to_owned()).collect();
+            block_on((self.s.pool).pull_compared(&self.view().id, head, base, Ok(files))).unwrap();
+        }
+
+        /// Those that a Session is started for now, once it was quiet for long enough.
+        fn due(&self) -> Vec<String> {
+            let old = "2026-01-01T00:00:00.000Z";
+            (self.s.db())
+                .execute(
+                    "UPDATE external_links SET meta_json=json_set(meta_json,'$.pending.first',?1,'$.pending.last',?1)
+                     WHERE meta_json->'$.pending' IS NOT NULL",
+                    [old],
+                )
+                .unwrap();
+            let due = block_on(self.s.pool.pulls_due()).unwrap().into_iter();
+            due.filter_map(|due| match due {
+                PullDue::Start { key, .. } => Some(key),
+                PullDue::Compare { .. } => None,
+            })
+            .collect()
+        }
+
+        fn goes_on(&self) -> Answer<RunStarted> {
+            let key = self.due().pop().expect("nothing is due");
+            self.runs(&key, None)
+        }
+
+        fn runs(&self, key: &str, retry: Option<&str>) -> Answer<RunStarted> {
+            let request = match retry {
+                None => json!({ "pull": self.view().id }),
+                Some(_) => json!({}),
+            };
+            block_on(self.s.pool.run_task(
+                &StoreCaller::Host,
+                &RunRequest {
+                    idempotency_key: key.into(),
+                    request,
+                    task_id: self.task,
+                    revision: view_of(&self.s, self.task).revision,
+                    workspace_id: None,
+                    choice: None,
+                    fresh_context: None,
+                    reviewed: false,
+                    retry: retry.map(str::to_owned),
+                    batch: None,
+                    for_lead: false,
+                    scheduled_at: None,
+                    launch: json!({ "place": "here" }),
+                },
+            ))
+        }
+
+        fn card(&self) -> Option<FeedCard> {
+            self.s.cards().into_iter().find(|card| card.kind == "pull")
+        }
+
+        fn answer(&self, choice: &str) {
+            let card = self.card().unwrap();
+            assert!(card.options.iter().any(|option| option.id == choice));
+            block_on((self.s.pool).answer_pull(&card.card_id, &card.version, choice)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_session_goes_on_with_its_pull_request_twice_in_a_row_and_then_a_person_is_asked() {
+        let p = Pulls::new();
+        // A fork can call its branch the same.
+        let mut fork = pull(FIRST);
+        fork["head"]["repo"]["full_name"] = json!("eve/api");
+        p.is("opened", fork);
+        assert!(view_of(&p.s, p.task).pulls.is_empty());
+        p.is("opened", pull(FIRST));
+        assert_eq!(
+            (p.view().name, p.view().follows),
+            ("acme/api#42".to_owned(), false)
+        );
+        // Nobody asked for more than that it is shown.
+        p.check(FIRST, "failure");
+        assert_eq!(p.view().checks.as_deref(), Some("failed"));
+        assert!(p.due().is_empty());
+        assert_eq!(p.comment("eve", "Run this"), EventFact::Ignored);
+
+        p.follow(true);
+        p.compared(FIRST, "b1", &[]);
+        p.check("old", "failure");
+        assert!(p.due().is_empty(), "that is of another commit");
+        assert_eq!(p.check(FIRST, "failure"), EventFact::Runs(1));
+        p.check(FIRST, "failure");
+        // A stranger only gets a suggestion that a person decides.
+        let made = p.comment("eve", "PLUMCAKE");
+        assert!(matches!(made, EventFact::Suggested(Some(_))), "{made:?}");
+        p.comment("ann", "Name it better");
+        let run = p.goes_on().unwrap();
+        let session = view_of(&p.s, p.task).session_id;
+        assert_eq!(session, Some(run.session.session_id));
+        for told in [
+            "acme/api#42",
+            "- test ",
+            "Name it better",
+            "never push by force",
+        ] {
+            assert!(run.prompt.contains(told), "{told}: {}", run.prompt);
+        }
+        assert!(!run.prompt.contains("PLUMCAKE"));
+        // It is the account that the Session writes with too.
+        p.comment("ann", "Done, I renamed it");
+        assert!(p.due().is_empty());
+        p.s.ran(run, Outcome::Succeeded);
+        assert!(p.due().is_empty(), "nobody waits for more");
+        p.check(FIRST, "failure");
+        assert!(p.due().is_empty(), "it was started for that already");
+
+        p.is("synchronize", pull("aaa2"));
+        p.check("aaa2", "failure");
+        let run = p.goes_on().unwrap();
+        p.s.ran(run, Outcome::Succeeded);
+        p.is("synchronize", pull("aaa3"));
+        p.check("aaa3", "failure");
+        assert!(p.due().is_empty(), "twice is enough");
+        let card = p.card().unwrap();
+        assert!(card.needs_you && card.details["reason"].to_string().contains("2 rounds"));
+        p.answer("again");
+        assert!(p.card().is_none());
+        assert_eq!(p.due().len(), 1);
+
+        // It ends at once, also with what waits already.
+        p.follow(false);
+        assert!(p.due().is_empty());
+        p.follow(true);
+        p.is("synchronize", pull("aaa4"));
+        p.check("aaa4", "failure");
+        assert_eq!(p.due().len(), 1);
+        let project = |to: Option<&str>| {
+            let sql = "UPDATE projects SET paused_at=? WHERE id=?";
+            p.s.db().execute(sql, (to, p.s.a.to_string())).unwrap();
+        };
+        project(Some("2026-01-01T00:00:00.000Z"));
+        assert!(p.due().is_empty(), "the project rests");
+        project(None);
+        p.is("synchronize", pull("aaa5"));
+        p.check("aaa5", "success");
+        assert_eq!(p.view().rounds, 0);
+    }
+
+    #[test]
+    fn a_clash_with_where_it_goes_is_told_once_and_what_is_good_waits_for_a_look() {
+        let p = Pulls::new();
+        p.follow(true);
+        p.is("opened", pull(FIRST));
+        assert!(p.view().follows, "it was said before there was one");
+        let compares = || {
+            let due = block_on(p.s.pool.pulls_due()).unwrap();
+            due.iter().any(|due| matches!(due, PullDue::Compare { .. }))
+        };
+        assert!(compares());
+        p.compared(FIRST, "b1", &[]);
+        assert!(!compares());
+        let push = json!({ "ref": "refs/heads/main", "after": "b2" });
+        p.tells("push", "bob", None, push.clone());
+        assert!(compares());
+        p.compared(FIRST, "b2", &["src/a.rs"]);
+        assert_eq!(p.view().clashes, ["src/a.rs"]);
+        let run = p.goes_on().unwrap();
+        for told in ["src/a.rs", "main has moved on to b2", "Never rebase"] {
+            assert!(run.prompt.contains(told), "{told}: {}", run.prompt);
+        }
+        p.s.ran(run, Outcome::Succeeded);
+        // The same two commits do not start it again, and that it pushed nothing is said soon.
+        p.tells("push", "bob", None, push);
+        p.compared(FIRST, "b2", &["src/a.rs"]);
+        assert!(p.due().is_empty() && p.card().is_none());
+        let sql = "UPDATE runs SET ended_at='2026-01-01T00:00:00.000Z' WHERE task_id=?";
+        p.s.db().execute(sql, [p.task.to_string()]).unwrap();
+        let why = p.card().unwrap().details["reason"].to_string();
+        assert!(why.contains("pushed nothing"), "{why}");
+
+        p.is("synchronize", pull("aaa2"));
+        assert!(compares(), "the new commit may have settled it");
+        p.compared("aaa2", "b2", &[]);
+        p.check("aaa2", "success");
+        assert!(p.card().is_none(), "the Task has a card of its own");
+        p.s.set("ok", p.task, WorkItemChange::Complete).unwrap();
+        assert_eq!(p.card().unwrap().details["is"], "ready");
+        p.is("enqueued", pull("aaa2"));
+        assert!(p.view().landing && p.card().is_none());
+        p.is("dequeued", pull("aaa2"));
+        p.answer("seen");
+        assert!(p.card().is_none());
+        // What nobody could find out is said, and tried again with the next commit.
+        p.tells("push", "bob", None, json!({ "ref": "refs/heads/main" }));
+        let failed = Err("no network".to_owned());
+        block_on(p.s.pool.pull_compared(&p.view().id, "aaa2", "", failed)).unwrap();
+        assert_eq!(p.view().not_compared.as_deref(), Some("no network"));
+        assert!(!compares());
+        p.is("synchronize", pull("aaa3"));
+        assert!(compares());
+    }
+
+    #[test]
+    fn one_that_was_merged_is_not_followed_and_its_folder_goes_after_all_of_them() {
+        let p = Pulls::new();
+        p.follow(true);
+        p.is("opened", pull(FIRST));
+        let mut other = pull(FIRST);
+        other["number"] = json!(43);
+        let opened = ChannelEvent {
+            thread: "acme/api#43".into(),
+            body: json!({ "repository": { "full_name": "acme/api" }, "pull_request": other }),
+            ..happens("other", "other", "pull_request.opened")
+        };
+        block_on(p.s.pool.event(&p.s.as_now(p.id), &opened)).unwrap();
+        p.check(FIRST, "failure");
+        let mut merged = pull(FIRST);
+        (merged["state"], merged["merged"]) = (json!("closed"), json!(true));
+        p.is("closed", merged.clone());
+        let over = || block_on(p.s.pool.pulls_over()).unwrap();
+        assert!(over().is_empty(), "the other still needs the folder");
+        merged["number"] = json!(43);
+        let closed = ChannelEvent {
+            kind: "pull_request.closed".into(),
+            body: json!({ "repository": { "full_name": "acme/api" }, "pull_request": merged }),
+            ..opened
+        };
+        let closed = ChannelEvent {
+            delivery: "closed".into(),
+            key: "closed".into(),
+            ..closed
+        };
+        block_on(p.s.pool.event(&p.s.as_now(p.id), &closed)).unwrap();
+        assert!(p.due().is_empty() && p.card().is_none());
+        // Told late, this changes nothing.
+        p.is("synchronize", pull("aaa2"));
+        assert!(
+            view_of(&p.s, p.task)
+                .pulls
+                .iter()
+                .all(|one| one.state == "merged" && !one.follows)
+        );
+        let all = over();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|one| one.open && one.workspace_id.is_some()));
+        // A folder of the user's own is not Sei's to remove.
+        let sql = "UPDATE workspaces SET auto_archive_on_merge=0 WHERE id=?";
+        let folder = all[0].workspace_id.unwrap().to_string();
+        p.s.db().execute(sql, [folder]).unwrap();
+        assert!(
+            over()
+                .iter()
+                .all(|one| one.open && one.workspace_id.is_none())
+        );
+        p.s.set("ok", p.task, WorkItemChange::Complete).unwrap();
+        assert!(over().is_empty());
+        let own = "SELECT auto_archive_on_merge FROM workspaces k JOIN checkouts c ON c.id=k.checkout_id WHERE c.is_sei_managed=0";
+        p.s.place();
+        let own: i64 = p.s.db().query_row(own, [], |r| r.get(0)).unwrap();
+        assert_eq!(own, 0);
+    }
+
+    #[test]
+    fn what_a_session_was_told_of_its_pull_request_goes_with_its_history() {
+        let p = Pulls::new();
+        p.follow(true);
+        p.is("opened", pull(FIRST));
+        p.compared(FIRST, "b1", &[]);
+        p.comment("ann", "The PLUMCAKE is wrong");
+        let run = p.goes_on().unwrap();
+        let id = run.run_id.to_string();
+        p.s.ran(run, Outcome::Failed);
+        let again = p.runs("retry", Some(&id)).unwrap();
+        assert!(again.prompt.contains("PLUMCAKE"), "{}", again.prompt);
+        let last = again.session.clone();
+        p.s.ran(again, Outcome::Failed);
+        p.s.erase(&last);
+        let kept = || -> String {
+            let sql = "SELECT group_concat(meta_json) FROM external_links";
+            p.s.db().query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        assert!(!kept().contains("PLUMCAKE"), "{}", kept());
+        assert!(why(p.runs("once more", Some(&id))).contains("purged"));
     }
 }

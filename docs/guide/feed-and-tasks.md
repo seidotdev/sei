@@ -365,6 +365,29 @@ The first one has to be completed, and it has to be delivered before the second 
 
 If a Task turns out to need another one first, nothing more goes out: Sei checks what it depends on again right before it delivers, pushes or publishes. The work stays.
 
+### Pull requests that agents open
+
+A pull request that an agent opened from the branch that Sei made for its Task is shown with that Task, in `sei tasks board`: whether its checks passed, whether it clashes with the branch it is to go into, and whether it waits in a merge queue. Sei learns of all that from a [GitHub channel](../cli/commands.md#events) of the project. Without one it knows nothing of pull requests. Have GitHub send pull requests, reviews, both kinds of comments, check suites or workflow runs, and pushes.
+
+The agent can also go on with it by itself. That is off until you turn it on:
+
+```bash
+sei project settings <project-id> --follow-pulls on   # for Tasks that open one from now on
+sei tasks follow <task-id> on                         # for one Task; `off` ends it at once
+```
+
+Then the same Session goes on, within the budget of the Task, for three reasons only:
+
+- **Checks of its newest commit failed.**
+- **Somebody whom the channel's `--allow` names** asked for changes or wrote a comment there. What anybody else writes becomes a suggestion that you decide, and starts nothing.
+- **The branch it is to go into has moved on, and both clash.** Sei fetches both from `origin` with your Git login and tries it in a folder of its own, so nothing of it is in your repository. The agent is told to merge that branch into its own, to run the check of the Task, and to push only if that passes. It is told never to rebase or to push by force, and to push nothing if it cannot tell which side is right.
+
+What came within 15 seconds is told together. The same reason does not start it twice for the same commit. After two rounds in a row that did not settle it, or if one pushed nothing, you get a card. The rounds count anew once the checks pass, or when you say in the card that it goes on. While the project is paused, nothing starts.
+
+Sei never merges a pull request, and following one gives the agent no permission that it did not have. What it is told about force pushes is an instruction, so protect branches that matter at GitHub too.
+
+**After you merged it**, the Task counts as done, unless its own check failed. Once no other pull request and no other Task needs it, Sei removes the worktree that it made, if every commit there was pushed and nothing in it is uncommitted. Otherwise it stays, and `sei tasks board` says why. A folder of your own is never removed.
+
 ### Pull requests and merge queues
 
 > Planned, apart from what a project's [outbound permissions](../cli/commands.md#credentials-that-sei-keeps) allow now.

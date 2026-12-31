@@ -84,6 +84,77 @@ pub fn branch(root: &Path) -> io::Result<Option<String>> {
     Ok((code == 0).then_some(name))
 }
 
+/// The files that clash between `branch` and `base` as they are now where `repo` was cloned from,
+/// with the commits that both have there. `dir` is a repository of Sei's own for that: neither the
+/// user's one nor a checkout sees anything of it.
+pub fn clashes(
+    dir: &Path,
+    repo: &Path,
+    branch: &str,
+    base: &str,
+) -> io::Result<(String, String, Vec<String>)> {
+    if !dir.join("HEAD").exists() {
+        sei_os::fs::home(dir)?;
+        git(dir, &["init", "-q", "--bare", "--template="])?;
+    }
+    // What the user's repository has is not fetched once more.
+    let objects = git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    fs::write(dir.join("objects/info/alternates"), format!("{objects}\n"))?;
+    let from = git(repo, &["remote", "get-url", "origin"])?;
+    let mut fetch = process::git(dir)?;
+    // The address can hold a credential, which nobody else is to see in the list of processes.
+    fetch
+        .envs([
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "remote.origin.url"),
+            ("GIT_CONFIG_VALUE_0", &from),
+            // Nobody is there to answer.
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GCM_INTERACTIVE", "never"),
+            ("SSH_ASKPASS_REQUIRE", "never"),
+        ])
+        .envs(std::env::var_os("SSH_AUTH_SOCK").map(|agent| ("SSH_AUTH_SOCK", agent)))
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "fetch.fsckObjects=true",
+        ])
+        .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"])
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "origin",
+        ])
+        .arg(format!("+refs/heads/{branch}:refs/sei/head"))
+        .arg(format!("+refs/heads/{base}:refs/sei/base"))
+        .stdin(Stdio::null());
+    let done = fetch.output()?;
+    if !done.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&done.stderr).trim().to_owned(),
+        ));
+    }
+    let gone = || io::Error::other("the branch is not there any more");
+    let head = commit_at(dir, "refs/sei/head")?.ok_or_else(gone)?;
+    let onto = commit_at(dir, "refs/sei/base")?.ok_or_else(gone)?;
+    let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages"];
+    let (code, said) = asked(dir, &[&args[..], &[&head, &onto]].concat(), &[1])?;
+    let files = said.lines().skip(1).filter(|_| code == 1);
+    let files = files.map(str::to_owned).collect();
+    Ok((head, onto, files))
+}
+
 /// What became of two pieces of work that were put together.
 pub enum Together {
     Commit(String),

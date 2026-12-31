@@ -903,6 +903,9 @@ pub struct ProjectSettings {
     pub goes_on_after_limit: bool,
     /// Whether what is merely done is not worth a notice. What waits for an answer always is.
     pub quiet: bool,
+    /// Whether the Sessions of new Tasks go on with their pull requests by themselves.
+    #[serde(default)]
+    pub follows_pulls: bool,
     /// What other repositories on this machine belong to it, beside the folder of the project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<Repository>,
@@ -3428,6 +3431,91 @@ pub struct WorkItemView {
     pub delegated: Option<DelegatedBy>,
     /// What Sei waits for on its behalf, or on that of a Goal's Tasks.
     pub waits: Vec<WaitView>,
+    /// Those that its Session opened.
+    pub pulls: Vec<PullView>,
+}
+
+/// A pull request that a Session opened from its own branch, as far as the service told of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PullView {
+    pub id: String,
+    pub url: String,
+    /// Such as `acme/api#42`.
+    pub name: String,
+    pub title: String,
+    /// `open`, `draft`, `merged` or `closed`.
+    pub state: String,
+    pub branch: String,
+    pub base: String,
+    pub head: String,
+    /// What the checks of the newest commit came to, if that is known: `passed` or `failed`.
+    pub checks: Option<String>,
+    /// It waits for its turn in the merge queue of the service.
+    pub landing: bool,
+    /// The files that clash with the branch it is to go into.
+    pub clashes: Vec<String>,
+    /// Why nobody knows whether there are any.
+    pub not_compared: Option<String>,
+    /// Its Session goes on by itself after failed checks, a request of the owner or a clash.
+    pub follows: bool,
+    /// How often it did so since the checks last passed.
+    pub rounds: u32,
+    /// Why its folder was not removed once it was merged.
+    pub kept_folder: Option<String>,
+}
+
+/// What is to be done now about a pull request that is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PullDue {
+    /// Try whether its branch still goes together with `base`.
+    Compare {
+        id: String,
+        repo: String,
+        /// The repository on this machine.
+        path: String,
+        branch: String,
+        head: String,
+        base: String,
+    },
+    /// Start its Session again.
+    Start {
+        id: String,
+        task_id: crate::id::WorkItemId,
+        key: String,
+        /// What the last run was given.
+        pass_env: Value,
+    },
+}
+
+/// One that was merged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullOver {
+    pub id: String,
+    pub task_id: crate::id::WorkItemId,
+    /// Nobody accepted yet what the Task delivered. Whoever merged it did.
+    pub open: bool,
+    /// Whose folder goes now.
+    pub workspace_id: Option<crate::id::WorkspaceId>,
+}
+
+pub trait PullStore {
+    async fn pulls_due(&self) -> StoreResult<Vec<PullDue>>;
+    /// `files` clash between `head` and the commit `base`, none if they go together, or nobody could
+    /// find out.
+    async fn pull_compared(
+        &self,
+        id: &str,
+        head: &str,
+        base: &str,
+        files: Result<Vec<String>, String>,
+    ) -> StoreResult<()>;
+    async fn pull_stuck(&self, id: &str, why: &str) -> StoreResult<()>;
+    /// Whether the Task's Session goes on with its pull requests by itself.
+    async fn follow_pull(&self, task: crate::id::WorkItemId, on: bool) -> StoreResult<()>;
+    async fn answer_pull(&self, id: &str, seen: &str, choice: &str) -> StoreResult<()>;
+    async fn pulls_over(&self) -> StoreResult<Vec<PullOver>>;
+    /// Its work is closed. `kept` says why its folder stays.
+    async fn pull_tidied(&self, id: &str, kept: Option<&str>) -> StoreResult<()>;
 }
 
 /// One result that a Task works from, in the version that somebody chose.

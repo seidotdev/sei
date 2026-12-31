@@ -498,13 +498,13 @@ fn set_listed(
 }
 
 pub(super) fn settings(db: &rusqlite::Connection, id: &str) -> Result<ProjectSettings> {
-    type Row = (String, Option<String>, bool, bool, Option<String>);
-    let (title, works_on, asks, quiet, instructions): Row = db
+    type Row = (String, Option<String>, bool, bool, Option<String>, bool);
+    let (title, works_on, asks, quiet, instructions, follows_pulls): Row = db
         .query_row(
-            "SELECT title,default_model_json,coalesce(meta_json->>'$.asks_after_limit',0),coalesce(meta_json->>'$.quiet',0),instructions_md
+            "SELECT title,default_model_json,coalesce(meta_json->>'$.asks_after_limit',0),coalesce(meta_json->>'$.quiet',0),instructions_md,coalesce(meta_json->>'$.follows_pulls',0)
              FROM projects WHERE id=? AND deleted_at IS NULL",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
@@ -515,6 +515,7 @@ pub(super) fn settings(db: &rusqlite::Connection, id: &str) -> Result<ProjectSet
             .transpose()?,
         goes_on_after_limit: !asks,
         quiet,
+        follows_pulls,
         repositories: others(db, id)?,
         instructions,
     })
@@ -610,6 +611,7 @@ fn set_settings(
         }
     }
     set_listed(tx, id, "asks_after_limit", &!to.goes_on_after_limit)?;
+    set_listed(tx, id, "follows_pulls", &to.follows_pulls)?;
     set_listed(tx, id, "quiet", &to.quiet)
 }
 

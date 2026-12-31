@@ -233,6 +233,16 @@ async fn decide(view: &View, params: &Value, key: String) -> Result<Value, SeiEr
         view.alarm.notify_one();
         return Ok(json!({ "result": id, "holds": holds }));
     }
+    if card.kind == "pull" {
+        let store = match device(view) {
+            None => view.store.clone(),
+            Some(_) if choice == "seen" => acting(view, &card, false).await?.store,
+            Some(device) => asking(view, device, "work_item.follow_pull").await?,
+        };
+        sei_store::PullStore::answer_pull(&store, id, seen, choice).await?;
+        view.alarm.notify_one();
+        return Ok(json!({ "card_id": id, "goes_on": choice == "again" }));
+    }
     if card.kind == "rules" {
         let store = match device(view) {
             None => view.store.clone(),
@@ -308,6 +318,7 @@ fn more(card: &FeedCard, choice: &str) -> Option<&'static str> {
         _ if matches!(card.kind.as_str(), "rules" | "file") => Some("bot.change_files"),
         _ if card.kind == "notes" => Some("bot.tidy_memory"),
         "holds" | "wrong" if card.kind == "doubt" => Some("result.judge"),
+        "again" | "leave" if card.kind == "pull" => Some("work_item.follow_pull"),
         "resume" if card.kind == "check" => Some("work_item.resume"),
         "resume" if hears.is_some() && hears != card.project_id.as_deref() => {
             Some("work_item.schedule")

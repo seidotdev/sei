@@ -218,6 +218,16 @@ pub enum Tasks {
     /// more or asks about each suggestion again, a suggestion that nobody answered for two weeks,
     /// or a schedule.
     Resume { task: String },
+    /// Whether the Task's agent goes on by itself with a pull request that it opened from its own
+    /// branch: after failed checks, after what you ask for there, and when the branch it is to go
+    /// into has moved on and both clash. At most twice in a row; then you are asked. It never merges.
+    ///
+    /// Sei learns of all that from a GitHub channel of the project. See `sei channel`.
+    Follow {
+        task: String,
+        #[arg(value_name = "on|off", value_parser = crate::on_off)]
+        on: bool,
+    },
     /// Begin nothing new for a Goal: no check, no suggestion, no next time of a schedule. What was
     /// approved is still carried out.
     End { goal: String },
@@ -644,6 +654,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 for one in item["waits"].as_array().into_iter().flatten() {
                     println!("    {}", later(one));
                 }
+                for one in item["pulls"].as_array().into_iter().flatten() {
+                    println!("    {}", pull(one));
+                }
                 for one in item["deliveries"].as_array().into_iter().flatten() {
                     let to = text(one, "line");
                     let told = match text(one, "state") {
@@ -914,6 +927,11 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         Tasks::Resume { task } => {
             by_a_person().map_err(fail)?;
             change(home, "work_item.resume", json!({ "work_item_id": task })).await
+        }
+        Tasks::Follow { task, on } => {
+            by_a_person().map_err(fail)?;
+            let params = json!({ "work_item_id": task, "on": on });
+            change(home, "work_item.follow_pull", params).await
         }
         Tasks::End { goal } => change(home, "work_item.end", json!({ "work_item_id": goal })).await,
         Tasks::Race {
@@ -1390,6 +1408,49 @@ pub async fn runs(home: &Path, action: Runs) -> Result<(), (u8, String)> {
         );
     }
     Ok(())
+}
+
+/// Where a pull request is, in one line.
+pub(crate) fn pull(one: &Value) -> String {
+    let mut told = format!(
+        "pull request {} is {}",
+        text(one, "name"),
+        text(one, "state")
+    );
+    if one["landing"] == true {
+        told.push_str(", and waits for its turn to be merged");
+    }
+    if let Some(checks) = one["checks"].as_str().filter(|_| one["state"] != "merged") {
+        told.push_str(&format!("; its checks {checks}"));
+    }
+    let clashes: Vec<_> = (one["clashes"].as_array().into_iter().flatten())
+        .filter_map(|file| file.as_str())
+        .map(line)
+        .collect();
+    if !clashes.is_empty() {
+        told.push_str(&format!(
+            "; clashes with {} in {}",
+            text(one, "base"),
+            clashes.join(", ")
+        ));
+    }
+    if let Some(why) = one["not_compared"].as_str() {
+        told.push_str(&format!(
+            "; not compared with {}: {}",
+            text(one, "base"),
+            line(why)
+        ));
+    }
+    if one["follows"] == true {
+        told.push_str(&format!(
+            "; the agent goes on with it by itself, {} rounds so far",
+            one["rounds"]
+        ));
+    }
+    if let Some(why) = one["kept_folder"].as_str() {
+        told.push_str(&format!("; its folder is still there: {}", line(why)));
+    }
+    format!("{told}  {}", line(text(one, "url")))
 }
 
 async fn board(home: &Path, only: Option<&str>) -> Result<Vec<Value>, (u8, String)> {

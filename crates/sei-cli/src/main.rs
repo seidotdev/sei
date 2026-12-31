@@ -944,6 +944,10 @@ enum Project {
         /// Whether you get no notice of what is merely done. What waits for you always gives one.
         #[arg(long, value_name = "on|off", value_parser = on_off)]
         quiet: Option<bool>,
+        /// Whether agents go on by themselves with the pull requests that they open, in Tasks that open
+        /// one from now on. `sei tasks follow` says so for one Task, and says what it means.
+        #[arg(long, value_name = "on|off", value_parser = on_off)]
+        follow_pulls: Option<bool>,
         /// Add another Git repository on this machine to the project, by the path of its folder. It
         /// goes by the name of that folder, and Tasks can then work in it.
         #[arg(long, value_name = "PATH")]
@@ -3177,12 +3181,13 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             any_harness,
             after_limit,
             quiet,
+            follow_pulls,
             add_repo,
             drop_repo,
             instructions,
             no_instructions,
         } => {
-            let on_off = after_limit.or(quiet).is_some();
+            let on_off = after_limit.or(quiet).or(follow_pulls).is_some();
             let repositories = add_repo.is_some() || drop_repo.is_some();
             let says = no_instructions || instructions.is_some();
             if any_harness || name.is_some() || harness.is_some() || on_off || repositories || says
@@ -3196,7 +3201,7 @@ async fn project(home: &Path, action: Project) -> Result<(), LinkError> {
             let params = json!({ "project_id": project_id, "title": name, "harness": harness,
                 "model": model, "effort": effort, "any_harness": any_harness,
                 "goes_on_after_limit": after_limit, "quiet": quiet,
-                "add_repository": add_repo, "drop_repository": drop_repo,
+                "follows_pulls": follow_pulls, "add_repository": add_repo, "drop_repository": drop_repo,
                 "instructions": instructions, "no_instructions": no_instructions });
             ("project.settings", params, None)
         }

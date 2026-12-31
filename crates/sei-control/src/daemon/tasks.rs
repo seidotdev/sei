@@ -488,7 +488,67 @@ pub(super) async fn board(shared: &Shared, params: &Value) -> Result<Value, SeiE
         let from = shared.store.work_from(event).await?;
         all.retain(|one| from.contains(&one.id));
     }
-    Ok(json!(all))
+    let cards = shared.store.cards(None).await?;
+    let shown = all.iter().map(|one| {
+        let mut shown = json!(one);
+        if one.kind == "task" {
+            shown["group"] = group(one, &cards);
+        }
+        shown
+    });
+    Ok(json!(shown.collect::<Vec<_>>()))
+}
+
+/// Where a Task stands in the overview of its project, and why there.
+fn group(task: &WorkItemView, cards: &[sei_types::store::FeedCard]) -> Value {
+    let is = |name: &str, why: Option<&str>| json!({ "name": name, "why": why });
+    let its: Vec<_> = cards
+        .iter()
+        .filter(|card| card.needs_you && card.work_item_id.as_ref() == Some(&task.id))
+        .collect();
+    let review = |card: &&&sei_types::store::FeedCard| {
+        card.kind == "review" || card.kind == "pull" && card.details["is"] == "ready"
+    };
+    if !its.is_empty() {
+        // What holds work up comes before what only waits to be looked at.
+        let all = its.iter().filter(review).count() == its.len();
+        return is("needs_you", Some(if all { "review" } else { "decision" }));
+    }
+    let open = |pull: &&sei_types::store::PullView| matches!(pull.state.as_str(), "open" | "draft");
+    let last = task.runs.first().filter(|run| run.outcome.is_none());
+    if let Some(run) = last {
+        let phase = run.steps.last().map(|step| step.phase.as_str());
+        return match phase {
+            Some("sleeping") => is("waiting", Some("limit")),
+            _ => is("working", None),
+        };
+    }
+    if task.pulls.iter().filter(open).any(|pull| pull.landing) {
+        return is("waiting", Some("landing"));
+    }
+    if task.lifecycle != "open" {
+        return match task.pulls.iter().any(|pull| open(&pull)) {
+            true => is("idle", Some("pull_request")),
+            false => is("settled", None),
+        };
+    }
+    let later = (task.schedule.as_ref()).is_some_and(|schedule| schedule.next_run_at.is_some());
+    match () {
+        () if later => is("waiting", Some("time")),
+        () if task.held_back.is_some() => is("waiting", task.held_back.as_deref()),
+        () if task.runs.is_empty() => is("waiting", Some("start")),
+        () => is("idle", None),
+    }
+}
+
+/// Whether the Session of a Task goes on with its pull requests by itself.
+pub(super) async fn follow(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let id = item(params, "work_item_id")?.ok_or_else(|| invalid("a full Task ID is required"))?;
+    let on = params["on"].as_bool();
+    let on = on.ok_or_else(|| invalid("it is either on or off"))?;
+    sei_store::PullStore::follow_pull(&shared.store, id, on).await?;
+    shared.alarm.notify_one();
+    Ok(json!({ "work_item_id": id, "follows": on }))
 }
 
 pub(super) async fn goals(shared: &Shared) -> Result<Value, SeiError> {
@@ -548,7 +608,7 @@ pub(super) async fn accept_run(
     accept(shared, params, key, task, None, None, for_lead).await
 }
 
-async fn accept(
+pub(super) async fn accept(
     shared: &Shared,
     params: &Value,
     key: Option<String>,
@@ -718,6 +778,9 @@ async fn accept(
     // Added only when asked for, so older receipts keep their digest.
     if !params["effort"].is_null() {
         asked["effort"] = params["effort"].clone();
+    }
+    if !params["pull"].is_null() {
+        asked["pull"] = params["pull"].clone();
     }
     let request = RunRequest {
         idempotency_key: key,
@@ -1152,6 +1215,7 @@ async fn due(
     }
     race::look(shared).await?;
     review::look(shared).await?;
+    super::pulls::look(shared).await?;
     flows::look(shared).await?;
     requests::look(shared).await?;
     attention::guess(shared).await?;
