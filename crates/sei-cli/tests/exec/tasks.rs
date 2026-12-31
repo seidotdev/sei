@@ -37,6 +37,19 @@ pub(super) fn ended(dir: &Path, task: &str) -> Vec<String> {
     runs.iter().map(of).collect()
 }
 
+/// The daemon of this Space dies at once.
+pub(super) fn crash(dir: &Path) {
+    let all = Command::new("ps").args(["-axo", "pid=,command="]).output();
+    let all = text(&all.unwrap().stdout);
+    let home = dir.join("space").display().to_string();
+    let ours = |line: &&str| line.contains(&home) && line.contains("daemon run");
+    let line = all.lines().find(ours).unwrap().trim().to_owned();
+    let pid = line.split(' ').next().unwrap().parse().unwrap();
+    let pid = nix::unistd::Pid::from_raw(pid);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+    wait_for("the daemon to be gone", || daemon_gone(dir));
+}
+
 pub(super) fn ready() -> (tempfile::TempDir, String, PathBuf, Resident) {
     ready_with(&[])
 }
@@ -577,15 +590,7 @@ fn a_run_rests_until_its_limit_is_over_and_goes_on_after_a_crash_or_until_it_is_
     assert!(run(dir, &task, &[]).2.contains("under way"));
 
     // The daemon dies just when the time had come, before the turn was opened.
-    let all = Command::new("ps").args(["-axo", "pid=,command="]).output();
-    let all = text(&all.unwrap().stdout);
-    let home = dir.join("space").display().to_string();
-    let ours = |line: &&str| line.contains(&home) && line.contains("daemon run");
-    let line = all.lines().find(ours).unwrap().trim().to_owned();
-    let pid = line.split(' ').next().unwrap().parse().unwrap();
-    let pid = nix::unistd::Pid::from_raw(pid);
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
-    wait_for("the daemon to be gone", || daemon_gone(dir));
+    crash(dir);
     let db = rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
     let woken = "UPDATE run_steps SET phase='pending',next_wake_at=NULL WHERE phase='sleeping'";
     assert_eq!(db.execute(woken, []).unwrap(), 1);

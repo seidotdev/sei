@@ -1,6 +1,6 @@
 //! What agents tell and ask each other, through the real CLI, daemon and Worker.
 use super::{
-    tasks::{create, ended, ready, run, tasks},
+    tasks::{crash, create, ended, ready, run, tasks},
     *,
 };
 use serde_json::{Value, json};
@@ -44,9 +44,25 @@ fn who_asks_another_one_and_waits_goes_on_with_what_that_one_may_tell() {
     let room = dir.join("space/bots/aside");
     fs::create_dir_all(&room).unwrap();
     let answer = json!({ "can": true, "text": "It is wide_lock.", "used": [], "pass_on": null });
-    fs::write(room.join("answers"), answer.to_string()).unwrap();
     let first = asks("Fix it");
     assert_eq!(run(dir, &first, &["--no-wait"]).0, 0);
+    // The daemon dies while one waits and nobody could answer yet. Nothing of that is lost or done twice.
+    let db = || rusqlite::Connection::open(dir.join("space/sei.db")).unwrap();
+    let waits = "SELECT count(*) FROM talk_messages WHERE state='open' AND tries=1";
+    wait_for("the first try", || {
+        let one = db().query_row(waits, [], |r| r.get::<_, i64>(0));
+        one.is_ok_and(|one| one == 1)
+    });
+    crash(dir);
+    fs::write(room.join("answers"), answer.to_string()).unwrap();
+    let soon = "UPDATE talk_messages SET again_at=NULL WHERE state='open'";
+    assert_eq!(db().execute(soon, []).unwrap(), 1);
+    let up = command(dir, "hang", &["daemon", "start"])
+        .env("FAKE_TURNS_LOG", &log)
+        .env("SYNTH_SECRET", SECRET)
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "{}", text(&up.stderr));
     wait_for("the answer to be used", || {
         ended(dir, &first) == ["completed"]
     });
