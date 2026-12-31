@@ -997,6 +997,7 @@ This version of Sei has nowhere to send product telemetry, so it counts and send
 
 - **Off deletes.** `sei telemetry off` deletes what waits here to be sent, and the random number of this Space. `sei telemetry on` begins with a new number, and only what happens from then on counts.
 - **You can look first.** `sei telemetry preview` shows exactly what waits. It sends nothing.
+- **You can have it deleted.** What was sent is found by the `number` in `sei telemetry status`, and by nothing else. Copy it before you turn telemetry off, because that deletes it here.
 - **It waits here until it can go.** Without a network, or while the service is away, it stays in a file of the Space for up to 90 days and 32 MB. After that the oldest runs go first, then what people did, and the totals of days last. On a full disk nothing new is kept, and work goes on. A Session that you purge takes along what waits about it.
 - **It has a key of its own.** The first time that something is sent, Sei registers a random number and the public half of a key that is used for nothing else. There is no account. A Space that you move or recover goes on under the same number with a new key, and the old key is no longer good. A copy or a backup gets neither the number nor what waited.
 

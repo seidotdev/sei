@@ -30,6 +30,7 @@ npm ci && npx wrangler d1 migrations apply DB --local && npx wrangler dev
 | Stop one Space | `UPDATE registrations SET revoked_at=datetime('now') WHERE space='<its distinct ID at the analysis>'`. It stops sending and does not come back under that number. |
 | See what is missing from the figures | `SELECT date(day*86400,'unixepoch'),what,events FROM counts`. `later` comes in the next days or the next period, `over_budget`, `over_quota` and `drop_…` never. |
 | Go on after the analysis said that it is full | Raise the limit there and `MONTH_EVENTS` here, then `UPDATE budget SET closed=0`. |
+| Delete what a Space sent | Its owner names the `number` of `sei telemetry status`. The distinct ID at the analysis is what `ALIAS_KEY=… node -e 'import("./index.js").then(async (it) => console.log(await it.alias(process.env, process.argv[1], "space", "")))' <number>` says. Delete the events with it there, and its row in `registrations` |
 | Change the analysis | Another `forward` in `index.js`. No Space notices. |
 | Change `ALIAS_KEY` | Do not, unless it got out. Every Space and its work gets new numbers, so nothing is linked across that day. Delete `registrations` too, and note the day at the analysis. |
 

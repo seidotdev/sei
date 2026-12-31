@@ -91,7 +91,7 @@ async function opened(signed, purpose) {
 }
 
 /** What stands for this at the analysis. Only this service can say which is which. */
-async function alias(env, space, kind, id) {
+export async function alias(env, space, kind, id) {
   const secret = new TextEncoder().encode(env.ALIAS_KEY);
   const hmac = { name: "HMAC", hash: "SHA-256" };
   const key = await crypto.subtle.importKey("raw", secret, hmac, false, ["sign"]);

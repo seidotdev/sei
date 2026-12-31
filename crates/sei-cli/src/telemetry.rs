@@ -85,6 +85,9 @@ fn show(is: &Value) {
         let at = jiff::Timestamp::from_millisecond(ms.as_i64()?).ok()?;
         Some(at.strftime("%Y-%m-%d").to_string())
     };
+    if let Some(number) = is["number"].as_str() {
+        println!("number       {number}");
+    }
     if let Some(waiting) = is["waiting"].as_i64().filter(|n| *n > 0) {
         let expires = day(&is["first_expires_ms"]).unwrap_or_default();
         println!("waiting      {waiting}; the oldest is deleted unsent on {expires}");

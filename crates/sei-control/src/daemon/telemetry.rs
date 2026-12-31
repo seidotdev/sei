@@ -272,7 +272,10 @@ pub(super) fn status(shared: &View) -> Result<Value, SeiError> {
         "notice": NOTICE });
     if let Ok(Some(file)) = &*telemetry.file.lock().unwrap() {
         let state = file.state().map_err(|e| unreadable(&e))?;
-        is["on"] = json!(state.on && !telemetry.off.load(Ordering::Relaxed));
+        let on = state.on && !telemetry.off.load(Ordering::Relaxed);
+        is["on"] = json!(on);
+        // Whoever wants what was sent to be deleted has to be able to say which it is.
+        is["number"] = json!(on.then_some(state.space));
         is["since_ms"] = json!(state.since_ms);
         let queued = file.queued(now_ms()).map_err(|e| unreadable(&e))?;
         is["waiting"] = json!(queued.waiting);

@@ -638,6 +638,7 @@ fn what_waits_is_sent_as_it_was_and_what_is_off_is_never_sent() {
     wait_for("it to be over here", || preview(home).len() == 1);
     assert_eq!(service.is().events[0], first[0]);
     let is = status(home, &[]);
+    assert_eq!(is["number"], first[0]["space"]);
     assert_eq!((&is["waiting"], &is["later"]), (&json!(1), &json!(1)));
     assert_eq!(is["failing"], Value::Null);
     service.is().says.clear();
