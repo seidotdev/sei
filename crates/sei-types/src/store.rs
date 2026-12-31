@@ -6389,8 +6389,6 @@ pub struct ToAnswer {
     pub question: Question,
     /// All that it may be answered from.
     pub material: serde_json::Value,
-    /// Its history up to this event too, if whoever asks may know all of that.
-    pub record: Option<(crate::id::AgentId, i64)>,
     /// Whom it can be passed on to, with their names.
     pub others: Vec<(String, String)>,
     pub choice: Option<Choice>,

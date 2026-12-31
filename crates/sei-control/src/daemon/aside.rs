@@ -255,7 +255,7 @@ async fn prepared(view: &View, params: &Value) -> Result<Asked, SeiError> {
         prompt.push_str(&format!("<board>\n{board:#}\n</board>\n\n"));
     }
     if beside {
-        let record = record(&view.store, about, SHOWN, &within, None).await?;
+        let record = record(&view.store, about, SHOWN, &within).await?;
         prompt.push_str(&format!("<record>\n{}\n</record>\n\n", record));
     }
     let earlier = (earlier.iter())
@@ -356,16 +356,15 @@ fn told(bot: Option<&BotView>, target: &SessionSummary, beside: bool) -> String 
 
 /// The newest part of what a conversation holds, as text, oldest first. It is read as it is now:
 /// from archives too, and without what was erased. Only what was said in turns that knew of nothing
-/// but what is `within`, and nothing after the event `until`.
+/// but what is `within`.
 pub(super) async fn record(
     store: &StorePool,
     source: AgentId,
     shown: usize,
     within: &Within,
-    until: Option<i64>,
 ) -> Result<String, SeiError> {
     let mut parts: Vec<String> = Vec::new();
-    let (mut size, mut before, mut left_out) = (0, until.map(|until| until + 1), None);
+    let (mut size, mut before, mut left_out) = (0, None, None);
     'all: loop {
         let query = DiaryQuery {
             source,

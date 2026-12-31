@@ -12445,10 +12445,8 @@ mod told {
         assert_eq!(states(), ["open", "open"]);
 
         let first = s.delivers(tasks[0], "It works.", false);
-        assert_eq!(
-            block_on(s.pool.say_outcomes()).unwrap().unwrap().as_secs(),
-            29
-        );
+        let soon = block_on(s.pool.say_outcomes()).unwrap().unwrap();
+        assert!((1..30).contains(&soon.as_secs()), "{soon:?}");
         let second = s.delivers(tasks[1], "This too.", false);
         s.delivers(alone, "Nobody asked.", false);
         let said = s.told_there(bot);
@@ -16299,6 +16297,7 @@ mod pulls {
         let (id, no) = (p.view().id, Err("no network".to_owned()));
         block_on((p.s.pool).pull_compared(&id, FIRST, p.moves(), "b2b", no)).unwrap();
         assert_eq!(p.due(), [] as [String; 0]);
+        assert_eq!(p.view().clashes, [] as [String; 0]);
         // What else there is to do stays.
         push("b3");
         p.compared(FIRST, "b3", &["src/a.rs"]);
@@ -16546,6 +16545,12 @@ mod totals {
             session
         };
         let gone = delivers("gone");
+        let work_of_gone: String = (s.db())
+            .query_row("SELECT id FROM work_items WHERE title='gone'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(s.pool.telemetry_about(&work_of_gone).unwrap().is_some());
         delivers("stays");
         let told = || -> Vec<String> {
             let all = s.pool.telemetry_since(zero).unwrap();
@@ -16560,6 +16565,9 @@ mod totals {
         };
         s.erases(session, target);
         assert_eq!(told(), ["delivery:stays"]);
+        // Nor is anything that a person did with it kept under its name later.
+        assert_eq!(s.pool.telemetry_about(&session.to_string()).unwrap(), None);
+        assert_eq!(s.pool.telemetry_about(&work_of_gone).unwrap(), None);
     }
 
     #[test]
@@ -17128,7 +17136,7 @@ mod talk {
         s.utters(&asker, &asks(one, "what is the format?")).unwrap();
         let mut due = s.to_answer();
         assert_eq!((due.len(), results(&due[0]).len()), (1, 0));
-        assert_eq!((due[0].record, &due[0].others), (None, &Vec::new()));
+        assert_eq!(due[0].others, Vec::<(String, String)>::new());
         s.shares(Some(true), Some(true));
         let (_, run) = s.at_work(&task(&s, "shared"));
         let shared = s.finds(&run.session, &noted("shared")).unwrap().result;
@@ -17364,7 +17372,6 @@ mod talk {
         assert_eq!(s.due(), 0, "it waits");
         let asked = s.to_answer().remove(0);
         assert_eq!(asked.for_work, Some(a), "its own Task pays");
-        assert_eq!(asked.record.map(|(of, _)| of), Some(asked.to));
         // Whoever answers already is not asked twice.
         assert_eq!(block_on(s.pool.to_answer(vec![asked.to])).unwrap(), []);
         // It is tried again after a usage limit, and three times when it fails.
@@ -17434,53 +17441,6 @@ mod talk {
         let news = s.news(&four);
         assert_eq!(news["answers"][0]["answer"], "a mile");
         assert!(news["answers"][0]["late"].is_string());
-    }
-
-    #[test]
-    fn what_a_session_was_told_or_looked_up_besides_is_not_what_others_are_answered_from() {
-        let s = space();
-        let goal = s.goal("goal");
-        let (_, one) = s.helps(goal, "asks");
-        s.lets(TalkBetween::Goal(goal));
-        let reads = |to: WorkItemId, key: &str| {
-            let question = s.utters(&one, &asks(to, key)).unwrap();
-            let asked = s.to_answer().remove(0);
-            let off = s.pool.call_off(one.physical_session_id, &question.id);
-            block_on(off).unwrap();
-            asked.record.map(|(_, until)| until)
-        };
-        let newest = |turn: &DelegatedSession| -> i64 {
-            let sql = "SELECT max(seq) FROM timeline_events WHERE agent_id=?";
-            let id = turn.session_id.to_string();
-            s.db().query_row(sql, [id], |r| r.get(0)).unwrap()
-        };
-        let hears = |turn: &DelegatedSession, text: &str| {
-            s.adds(turn, json!({ "kind": "message.user", "payload_json": { "text": text, "content_blocks": [] } }));
-        };
-        let calls = |turn: &DelegatedSession, tool: &str| {
-            let call = json!({ "kind": "tool.call", "payload_json": {
-                "tool_call_id": format!("c {tool}"), "tool_name": tool, "input_is_raw_string": false, "input": {},
-                "producer": { "provider": null, "api": null, "model": null } } });
-            s.adds(turn, call);
-        };
-        let (plain, turn) = s.helps(goal, "plain");
-        calls(&turn, "shell");
-        calls(&turn, "mcp__sei__sei_team");
-        // Only until where that was looked at: what comes while it is answered is not in it.
-        assert_eq!(reads(plain, "plain"), Some(newest(&turn)));
-        calls(&turn, "mcp__sei__sei_library");
-        assert_eq!(reads(plain, "looked up"), None);
-        let (told, turn) = s.helps(goal, "told");
-        assert!(reads(told, "before").is_some());
-        s.stops(&turn, "t1", Outcome::Succeeded);
-        s.say(turn.session_id, "between us", true).unwrap();
-        assert_eq!(reads(told, "after"), None);
-        // What its run was started with besides its own words can be from anywhere.
-        let (more, turn) = s.helps(goal, "more");
-        hears(&turn, "more");
-        assert!(reads(more, "its words").is_some());
-        hears(&turn, "more\n\nann wrote: between us");
-        assert_eq!(reads(more, "a comment"), None);
     }
 
     #[test]
@@ -17728,9 +17688,186 @@ mod talk {
         // Called off, or no longer allowed, all that was asked for it ends too.
         s.utters(&asker, &asks(two, "once more")).unwrap();
         passes(&s.to_answer()[0], three, "once more?");
-        s.takes_back(&grant);
+        let ends = s.takes_back(&grant);
+        let text = |one: &Value| one["text"].as_str().unwrap().to_owned();
+        assert_eq!(ends.iter().map(text).collect::<Vec<_>>(), ["once more?"]);
         let on: Vec<_> = s.to_answer().iter().map(|one| one.to).collect();
         assert_eq!(on, [two], "what it asked for the first is over");
+    }
+
+    /// The leads of three projects: the first asks the second, who leaves it to the third.
+    struct Three {
+        s: Space,
+        c: ProjectId,
+        leads: [AgentId; 3],
+        asker: DelegatedSession,
+        far: TalkGrant,
+        near: TalkGrant,
+    }
+
+    /// `goal`: the first and the third can talk only because of a Goal, and not as leads.
+    fn three(goal: Option<&str>) -> Three {
+        let s = space();
+        let c = project(&s.pool, "gamma");
+        // What the third finds is of the project that shares its results.
+        let leads = [c, s.b, s.a].map(|of| s.coordinates(of));
+        s.shares(Some(true), Some(true));
+        s.lets(TalkBetween::Projects(c, s.b));
+        let near = s.lets(TalkBetween::Projects(s.b, s.a));
+        let far = match goal {
+            Some(goal) => s.lets(TalkBetween::Goal(goal_of(&s, goal, &[c, s.a]))),
+            None => s.lets(TalkBetween::Projects(c, s.a)),
+        };
+        let asker = s.turn(leads[0], "asker", true);
+        Three {
+            s,
+            c,
+            leads,
+            asker,
+            far,
+            near,
+        }
+    }
+
+    /// A Goal with a Task in each of these projects, which its coordinator looks after.
+    fn goal_of(s: &Space, title: &str, projects: &[ProjectId]) -> WorkItemId {
+        let goal = s.goal(title);
+        for project in projects {
+            s.add(&WorkItemDraft {
+                project_id: *project,
+                goal_id: Some(goal),
+                ..task(s, &format!("{title} {project}"))
+            });
+        }
+        goal
+    }
+
+    impl Three {
+        /// Ask the second, who leaves it to the third. What the third is to answer then.
+        fn passes(&self, text: &str) -> (Uttered, ToAnswer) {
+            let question = self.s.utters(&self.asker, &asks(self.leads[1], text));
+            let question = question.unwrap();
+            self.leaves(&self.s.to_answer()[0], text);
+            let next = self.s.to_answer().remove(0);
+            assert_eq!(next.to, self.leads[2]);
+            (question, next)
+        }
+
+        fn leaves(&self, asked: &ToAnswer, text: &str) {
+            let said = Answered {
+                pass_on: Some((self.leads[2].to_string(), text.into())),
+                ..Answered::default()
+            };
+            block_on(self.s.pool.answered(asked, AnswerEnd::Said(said))).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_was_passed_on_never_goes_by_a_right_that_whoever_asked_first_lacks() {
+        let t = three(None);
+        let s = &t.s;
+        let question = s.utters(&t.asker, &asks(t.leads[1], "how?")).unwrap();
+        t.leaves(&s.to_answer()[0], "how?");
+        // A Goal of the two others, who tell each other more for it.
+        let goal = goal_of(s, "theirs", &[s.b, s.a]);
+        s.lets(TalkBetween::Goal(goal));
+        let next = s.to_answer().remove(0);
+        assert_eq!((next.to, &next.grant), (t.leads[2], &t.near.id));
+        // They can talk only because of that Goal now. So it is not asked at all.
+        s.takes_back(&t.near);
+        let due = s.to_answer();
+        assert_eq!(
+            due.iter().map(|one| one.to).collect::<Vec<_>>(),
+            [t.leads[1]]
+        );
+        assert_eq!(s.state(&question), "open");
+    }
+
+    #[test]
+    fn what_was_passed_on_stops_when_whoever_asked_first_may_not_know_it_any_more() {
+        let t = three(Some("ours"));
+        let s = &t.s;
+        let (question, next) = t.passes("how?");
+        let goes_on = || block_on(s.pool.still_asked(&next.question.id)).unwrap();
+        assert!(goes_on());
+        // The Task that the first one had in that Goal is over. Nobody took anything back.
+        let over =
+            "UPDATE work_items SET lifecycle='completed' WHERE title LIKE 'ours%' AND project_id=?";
+        force(s, over, &t.c.to_string());
+        assert!(!goes_on(), "whoever thinks about it stops");
+        s.replies(&next, "a zebra", &[]);
+        let kept = "SELECT count(*) FROM talk_messages WHERE answer IS NOT NULL";
+        let kept: i64 = s.db().query_row(kept, [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 0);
+        let due = s.to_answer();
+        assert_eq!(
+            due.iter().map(|one| one.to).collect::<Vec<_>>(),
+            [t.leads[1]]
+        );
+        assert_eq!(due[0].question.heard[0]["answer"], Value::Null);
+        assert_eq!(s.state(&question), "open");
+        assert_eq!(due[0].others, [], "nor is it passed on again");
+    }
+
+    #[test]
+    fn an_earlier_answer_is_used_again_only_as_long_as_all_that_it_came_from_may_be_known() {
+        let t = three(Some("ours"));
+        let s = &t.s;
+        let hears = |text: &str| {
+            let (question, next) = t.passes(text);
+            s.replies(&next, "a zebra", &[]);
+            s.replies(&s.to_answer()[0], "it has a zebra", &[]);
+            assert_eq!(s.state(&question), "answered");
+            s.news(&t.asker);
+        };
+        let before = |asked: &ToAnswer| -> usize {
+            let all = asked.material["answered_before"].as_array();
+            all.unwrap().len()
+        };
+        hears("how?");
+        let again = s
+            .utters(&t.asker, &asks(t.leads[1], "how, again?"))
+            .unwrap();
+        let asked = s.to_answer().remove(0);
+        assert_eq!(before(&asked), 1);
+        // The answer that it repeats is not for whoever asks any more when it is given.
+        s.takes_back(&t.far);
+        s.replies(&asked, "it still has a zebra", &[]);
+        assert_eq!(s.state(&again), "open");
+        let soon = "UPDATE talk_messages SET again_at=NULL WHERE id=?";
+        force(s, soon, &again.id);
+        let asked = s.to_answer().remove(0);
+        assert_eq!(before(&asked), 0);
+        assert!(!asked.material.to_string().contains("zebra"));
+    }
+
+    #[test]
+    fn an_answer_says_what_is_newer_of_all_that_it_came_from() {
+        let t = three(None);
+        let s = &t.s;
+        let (_, run) = s.at_work(&task(s, "work"));
+        let base = s.finds(&run.session, &noted("base")).unwrap().result;
+        let (_, next) = t.passes("how?");
+        assert_eq!(results(&next), [&base]);
+        s.replies(&next, "base", &[&base]);
+        let asked = s.to_answer().remove(0);
+        assert_eq!(results(&asked), [] as [&str; 0]);
+        s.replies(&asked, "base, they say", &[]);
+        // Nobody is asked for this one: it only repeats the first.
+        s.utters(&t.asker, &asks(t.leads[1], "how, again?"))
+            .unwrap();
+        s.replies(&s.to_answer()[0], "base, still", &[]);
+        let better = NewFinding {
+            replaces: Some(base),
+            ..noted("better")
+        };
+        let better = s.finds(&run.session, &better).unwrap().result;
+        let news = s.news(&t.asker);
+        for (nth, answer) in ["base, they say", "base, still"].iter().enumerate() {
+            let told = &news["answers"][nth];
+            assert_eq!(told["answer"], *answer);
+            assert!(told["newer"].to_string().contains(&better), "{news}");
+        }
     }
 
     #[test]

@@ -592,6 +592,7 @@ fn compared(
         Err(why) => {
             // The next change of either branch has it tried again.
             link.kept.unknown = Some(short(&why, 300).into());
+            link.kept.clash = None;
             return keep(tx, &link);
         }
     };

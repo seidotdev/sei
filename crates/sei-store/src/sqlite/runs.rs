@@ -295,16 +295,6 @@ pub(super) fn create(
     Ok(id)
 }
 
-/// What a Task asks for, in its own words.
-pub(super) fn words(title: String, objective: Option<String>, done_when: Option<String>) -> String {
-    let done = done_when.map(|done| format!("It is done when:\n{done}"));
-    let all: Vec<_> = [Some(title), objective, done]
-        .into_iter()
-        .flatten()
-        .collect();
-    all.join("\n\n")
-}
-
 /// A Task that may run now.
 struct Runnable {
     revision: i64,
@@ -326,12 +316,10 @@ struct Runnable {
 
 impl Runnable {
     fn prompt(&self) -> String {
-        let mut text = words(
-            self.title.clone(),
-            self.objective.clone(),
-            self.done_when.clone(),
-        );
+        let mut text = self.title.clone();
         for part in [
+            self.objective.clone(),
+            (self.done_when.as_ref()).map(|done| format!("It is done when:\n{done}")),
             self.material.clone(),
             self.handed.clone(),
             schedule::tell(&self.definition["events"]),

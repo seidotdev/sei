@@ -72,10 +72,10 @@ fn who_asks_another_one_and_waits_goes_on_with_what_that_one_may_tell() {
         on.contains("It is wide_lock.") && on.contains("what you waited for is settled"),
         "{on}"
     );
-    // It was made from what the other one found and did, and from nothing else.
+    // It was made from what the other one found, and from nothing else.
     let asked = fs::read_to_string(room.join("asked")).unwrap();
     assert!(
-        asked.contains("holds it for 2 s") && asked.contains("<record>") && !asked.contains(SECRET),
+        asked.contains("holds it for 2 s") && !asked.contains(SECRET),
         "{asked}"
     );
     let all = good(&["talk", "list", "--json"]);

@@ -496,12 +496,14 @@ impl StorePool {
     }
 
     /// What an event says about this project, Session, Bot, Task or Goal, if it is there.
+    /// Nothing of what was purged.
     pub fn telemetry_about(&self, id: &str) -> Result<Option<About>> {
         self.read(|db| {
             let sql = format!(
-                "SELECT {at},NULL,NULL,NULL,0 FROM projects WHERE id=?1
+                "SELECT * FROM (SELECT {at},NULL,NULL,NULL,0 FROM projects WHERE id=?1
                  UNION ALL SELECT {at},kind,NULL,model_config_json->>'$.provider',0 FROM agents WHERE id=?1
-                 UNION ALL SELECT {at},kind,goal_id,NULL,plan_status='draft' FROM work_items WHERE id=?1",
+                 UNION ALL SELECT {at},kind,goal_id,NULL,plan_status='draft' FROM work_items WHERE id=?1)
+                 WHERE NOT EXISTS(SELECT 1 FROM runs WHERE (task_id=?1 OR agent_id=?1) AND definition_snapshot_json->>'$.purged'=1)",
                 at = ms("created_at")
             );
             let about = db.query_row(&sql, [id], |r| {

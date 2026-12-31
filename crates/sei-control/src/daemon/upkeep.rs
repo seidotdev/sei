@@ -52,7 +52,7 @@ async fn asked(
     let none = || error(ErrorCode::Conflict, "@sei has no harness");
     let choice = sei.choice.ok_or_else(none)?;
     prepare(shared, None, &choice.provider, false, &Value::Null).await?;
-    let record = aside::record(&shared.store, look.about, RECORD, &None, None).await?;
+    let record = aside::record(&shared.store, look.about, RECORD, &None).await?;
     let (cwd, limits) = aside::room(shared)?;
     let asked = aside::Asked {
         about: look.sei,

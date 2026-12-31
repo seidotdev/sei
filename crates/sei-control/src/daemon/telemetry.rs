@@ -95,6 +95,8 @@ pub(super) struct Telemetry {
     halt: tokio::sync::watch::Sender<u64>,
     /// How many are being purged. Meanwhile nothing is counted from what is here, and nothing is sent.
     purging: AtomicUsize,
+    /// How often that began.
+    purges: AtomicUsize,
     /// Why it does not arrive, if it does not.
     failing: Mutex<Option<String>>,
 }
@@ -140,6 +142,7 @@ impl Telemetry {
             file: Mutex::new(file),
             halt: tokio::sync::watch::channel(0).0,
             purging: AtomicUsize::new(0),
+            purges: AtomicUsize::new(0),
             failing: Mutex::new(None),
         }
     }
@@ -574,6 +577,7 @@ pub(super) struct Purging<'a>(&'a Telemetry);
 impl Telemetry {
     pub fn purging(&self) -> Purging<'_> {
         self.purging.fetch_add(1, Ordering::SeqCst);
+        self.purges.fetch_add(1, Ordering::SeqCst);
         self.halt.send_modify(|halt| *halt += 1);
         Purging(self)
     }
@@ -769,7 +773,7 @@ pub(super) fn saw(
     let telemetry = &shared.telemetry;
     let Some(action) = action(method) else { return };
     // Before it is asked whether it counts: turned off and on after that, it is of before.
-    let now = now_ms();
+    let (now, purges) = (now_ms(), telemetry.purges.load(Ordering::SeqCst));
     if telemetry.to.is_none() || !telemetry.counts(shared) {
         return;
     }
@@ -815,7 +819,20 @@ pub(super) fn saw(
     let keep = |key: String, name, props: Option<Value>| {
         let Some(mut props) = props else { return };
         props["surface"] = json!(surface);
-        telemetry.keep(&key, name, now, props);
+        if let Ok(Some(file)) = &mut *telemetry.file.lock().unwrap() {
+            // What this is about can have been purged since it was looked up.
+            if telemetry.purges.load(Ordering::SeqCst) != purges {
+                return;
+            }
+            logged(file.keep(
+                &key,
+                Happened {
+                    name,
+                    at_ms: now,
+                    props,
+                },
+            ));
+        }
     };
     // Something new, under its own ID. What was there before is not new because somebody names it again.
     let new = |name: &'static str, id: &Value, props: Option<Value>| {
@@ -893,13 +910,15 @@ pub(super) fn saw(
             let changed = |list: &str| params[list].as_array().is_some_and(|all| !all.is_empty());
             let to = &params["goal_id"];
             if !to.is_null() && *to != before["goal"] {
-                let props =
-                    json!({ "relation": "goal", "task": task, "from": before["goal"], "to": to });
-                keep(once("goal"), "work_relationship_changed", Some(props));
+                let props = about(task).map(|(task, _)| {
+                    json!({ "relation": "goal", "task": task, "from": before["goal"], "to": to })
+                });
+                keep(once("goal"), "work_relationship_changed", props);
             }
             if changed("depends_on") || changed("not_depends_on") {
-                let props = json!({ "relation": "dependency", "task": task });
-                keep(once("needs"), "work_relationship_changed", Some(props));
+                let props =
+                    about(task).map(|(task, _)| json!({ "relation": "dependency", "task": task }));
+                keep(once("needs"), "work_relationship_changed", props);
             }
         }
         "work_item.schedule" if params["off"] != true => {

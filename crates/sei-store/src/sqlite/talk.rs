@@ -3,8 +3,7 @@
 //! said gives no right, starts no work and is no word of the user. A question is answered beside the
 //! conversation of whoever is asked, from what whoever asks may know, and ends in exactly one way.
 use super::{
-    Result, StoreError, StorePool, bots, budget, estop, project::NOW, queue, race, results, runs,
-    scope,
+    Result, StoreError, StorePool, bots, budget, estop, project::NOW, queue, race, results, scope,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
@@ -93,15 +92,22 @@ struct Seat {
 }
 
 /// `for_work`: what the one that begins works on, if that is known.
-fn seat(db: &Connection, from: &str, to: &str, for_work: Option<&str>) -> Result<Option<Seat>> {
+/// `has`: the grant that it goes by already, which it keeps as long as that holds.
+fn seat(
+    db: &Connection,
+    from: &str,
+    to: &str,
+    for_work: Option<&str>,
+    has: Option<&str>,
+) -> Result<Option<Seat>> {
     let seats = seats();
     Ok(db
         .prepare_cached(&format!(
             "SELECT f.grant_id,f.goal_id,f.project_id,t.work_id,t.project_id FROM {seats} f JOIN {seats} t ON t.grant_id=f.grant_id
              WHERE f.agent_id=?1 AND t.agent_id=?2 AND ?1<>?2 AND (?3 IS NULL OR f.work_id IS NULL OR f.work_id=?3)
-             ORDER BY f.goal_id IS NULL,f.grant_id,t.work_id IS NULL,t.work_id DESC LIMIT 1"
+             ORDER BY f.grant_id IS ?4 DESC,f.goal_id IS NULL,f.grant_id,t.work_id IS NULL,t.work_id DESC LIMIT 1"
         ))?
-        .query_row((from, to, for_work), |r| {
+        .query_row((from, to, for_work, has), |r| {
             Ok(Seat {
                 grant: r.get(0)?,
                 goal: r.get(1)?,
@@ -196,12 +202,11 @@ struct Message {
     made_of: Value,
     created_at: String,
     settled_at: Option<String>,
-    relies: Vec<(String, String)>,
 }
 
 const ROW: &str = "SELECT m.id,m.kind,m.grant_id,m.from_agent,m.from_project,m.from_work,m.to_agent,m.to_project,m.to_work,m.turn,m.text,
       coalesce(m.results_json,'[]'),m.state,m.parent,m.root_agent,m.for_work,m.wakes,m.deadline_at,m.tries,m.answer,m.late,
-      coalesce(m.made_of_json,'{}'),m.created_at,m.settled_at,coalesce(m.relies_json,'[]') FROM talk_messages m";
+      coalesce(m.made_of_json,'{}'),m.created_at,m.settled_at FROM talk_messages m";
 
 fn message(r: &Row<'_>) -> rusqlite::Result<Message> {
     let list = |at| {
@@ -233,7 +238,6 @@ fn message(r: &Row<'_>) -> rusqlite::Result<Message> {
         made_of: list(21)?,
         created_at: r.get(22)?,
         settled_at: r.get(23)?,
-        relies: serde_json::from_value(list(24)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
 
@@ -343,7 +347,7 @@ fn end(tx: &Transaction<'_>, grant: &str) -> Result<Vec<Value>> {
     let mut all = Vec::new();
     for one in messages(tx, &of, [grant])? {
         let from = one.from_work.as_deref();
-        let mut other = seat(tx, &one.from_agent, &one.to_agent, from)?;
+        let mut other = seat(tx, &one.from_agent, &one.to_agent, from, None)?;
         // An answer was made from all that the other right let it be made from, and nobody can tell any
         // more what of that is in it.
         if one.answer.is_some() {
@@ -371,24 +375,87 @@ fn end(tx: &Transaction<'_>, grant: &str) -> Result<Vec<Value>> {
             None => revoke(tx, &one)?,
         }
     }
-    // What was passed on, although whoever waits for it could not ask for it themselves any more.
-    let of = "m.state IN ('open','answered') AND EXISTS(SELECT 1 FROM json_each(m.relies_json) r WHERE r.value->>1=?)";
-    for one in messages(tx, of, [grant])? {
-        all.push(json!({ "id": one.id, "kind": one.kind, "from": name(tx, &one.from_agent)?, "to": name(tx, &one.to_agent)?,
-            "text": one.text, "stays": false }));
-        revoke(tx, &one)?;
+    // What was passed on for somebody who is not told yet, and could not ask for it themselves any more.
+    let of = format!(
+        "m.parent IS NOT NULL AND m.state IN ('open','answered') AND m.id IN (WITH RECURSIVE down(id) AS (
+             SELECT m.id FROM talk_messages m WHERE m.parent IS NULL AND m.kind='question' AND (m.state='open' OR {UNTOLD})
+             UNION SELECT c.id FROM talk_messages c JOIN down ON c.parent=down.id)
+           SELECT id FROM down)"
+    );
+    for one in messages(tx, &of, [])? {
+        if !covered(tx, &one)? {
+            all.push(json!({ "id": one.id, "kind": one.kind, "from": name(tx, &one.from_agent)?, "to": name(tx, &one.to_agent)?,
+                "text": one.text, "stays": false }));
+            revoke(tx, &one)?;
+        }
     }
     Ok(all)
 }
 
-/// Whether all that wait for this one, which was passed on, could still ask for it themselves.
-fn relied(db: &Connection, one: &Message) -> Result<bool> {
-    for (agent, grant) in &one.relies {
-        if !sits(db, grant, agent)? || !sits(db, grant, &one.to_agent)? {
+/// Whether whoever asked this could ask `to` for the same by themselves, now. Those of a Goal may know
+/// more than any other grant lets others hear, so for that one has to be of the same.
+fn covers(db: &Connection, grant: &str, to: &str, asked: &Message) -> Result<bool> {
+    // Nobody asks themselves, so it never comes back to one that waits for it.
+    if asked.from_agent == to {
+        return Ok(false);
+    }
+    let of_goal: bool = db
+        .prepare_cached("SELECT goal_id IS NOT NULL FROM talk_grants WHERE id=?")?
+        .query_row([grant], |r| r.get(0))?;
+    match of_goal {
+        true => sits(db, grant, &asked.from_agent),
+        false => Ok(seat(db, &asked.from_agent, to, asked.from_work.as_deref(), None)?.is_some()),
+    }
+}
+
+/// The same of all that wait for this one, if it was passed on.
+fn covered(db: &Connection, one: &Message) -> Result<bool> {
+    for asked in chain(db, one)? {
+        if asked.id != one.id && !covers(db, &one.grant, &one.to_agent, &asked)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// What is newer now than what the answer to `one` draws on: what it was made from, what others said
+/// for it, and the earlier answers that it could repeat. Nothing at all, if any of that does not count
+/// any more, or one of those in `by`, who hear it, may not know it.
+fn holds(db: &Connection, one: &Message, by: &[Message]) -> Result<Option<Vec<Value>>> {
+    let all = messages(
+        db,
+        "m.id IN (WITH RECURSIVE of(id) AS (SELECT ?
+             UNION SELECT c.id FROM of JOIN talk_messages c ON c.parent=of.id AND (c.state='answered' OR c.answer IS NOT NULL)
+             UNION SELECT j.value FROM of JOIN talk_messages b ON b.id=of.id JOIN json_each(b.made_of_json,'$.before') j)
+           SELECT id FROM of)",
+        [&one.id],
+    )?;
+    let reader = by.iter().find_map(|asked| asked.from_work.as_deref());
+    let mut newer = Vec::new();
+    for each in all {
+        if each.answer.is_none() {
+            return Ok(None);
+        }
+        for asked in by.iter().filter(|asked| asked.id != each.id) {
+            if !covers(db, &each.grant, &each.to_agent, asked)? {
+                return Ok(None);
+            }
+        }
+        let of = results::Between {
+            goal: db
+                .prepare_cached("SELECT goal_id FROM talk_grants WHERE id=?")?
+                .query_row([&each.grant], |r| r.get(0))?,
+            grant: each.grant.clone(),
+            project: each.to_project.clone(),
+        };
+        for result in strings(&each.made_of["inputs"]) {
+            let Some((_, shown)) = results::told(db, &of, &result, reader)? else {
+                return Ok(None);
+            };
+            newer.extend(shown.get("newer").cloned());
+        }
+    }
+    Ok(Some(newer))
 }
 
 /// Do it, or only find out what comes of it.
@@ -520,7 +587,7 @@ fn say(tx: &Transaction<'_>, turn: &str, key: &str, what: &Say) -> Result<Uttere
         ));
     }
     let to = whom(tx, &what.to)?;
-    let seat = seat(tx, &me.agent, &to, me.work.as_deref())?.ok_or(NOBODY)?;
+    let seat = seat(tx, &me.agent, &to, me.work.as_deref(), None)?.ok_or(NOBODY)?;
     if !me.holds(seat.to_project.as_deref())? {
         return Err(StoreError::CannotRun(
             "this turn is not about the project of that one",
@@ -720,36 +787,16 @@ fn settled(db: &Connection, one: &Message) -> Result<Value> {
     let mut all = json!({ "id": one.id, "asked": one.to_agent, "name": name(db, &one.to_agent)?, "question": one.text,
         "state": one.state, "at": one.settled_at });
     let gone = "what this was answered from does not count any more, or is not for you; ask again";
-    let relied = relied(db, one)?;
-    let Some(answer) = one.answer.as_ref().filter(|_| relied) else {
-        if one.state == "answered" {
+    let newer = match &one.answer {
+        Some(_) => holds(db, one, &chain(db, one)?)?,
+        None => None,
+    };
+    let (Some(answer), Some(newer)) = (&one.answer, newer) else {
+        if one.state == "answered" || one.answer.is_some() {
             all["gone"] = json!(gone);
         }
         return Ok(all);
     };
-    for other in messages(db, "m.parent=? AND m.state='answered'", [&one.id])? {
-        if settled(db, &other)?["answer"].is_null() {
-            all["gone"] = json!(gone);
-            return Ok(all);
-        }
-    }
-    let goal = db
-        .prepare_cached("SELECT goal_id FROM talk_grants WHERE id=?")?
-        .query_row([&one.grant], |r| r.get(0))?;
-    let of = results::Between {
-        goal,
-        grant: one.grant.clone(),
-        project: one.to_project.clone(),
-    };
-    let mut newer = Vec::new();
-    for result in one.made_of["inputs"].as_array().into_iter().flatten() {
-        let result = result.as_str().unwrap_or_default();
-        let Some((_, shown)) = results::told(db, &of, result, one.from_work.as_deref())? else {
-            all["gone"] = json!(gone);
-            return Ok(all);
-        };
-        newer.extend(shown.get("newer").cloned());
-    }
     if !newer.is_empty() {
         all["newer"] = json!(newer);
     }
@@ -943,9 +990,15 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
          AND (m.deadline_at<={NOW} OR NOT EXISTS(SELECT 1 FROM talk_messages c WHERE c.parent=m.id AND c.state='open')) ORDER BY m.created_at,m.id"
     );
     let now: String = tx.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
-    for one in messages(tx, &open, [])? {
+    // Whoever left it to one that is over now can go on.
+    let mut freed = false;
+    let mut over = |one: &Message, state: &str| {
+        freed |= one.parent.is_some();
+        settle(tx, one, state, None)
+    };
+    for mut one in messages(tx, &open, [])? {
         if one.deadline.as_ref().is_some_and(|until| *until <= now) {
-            settle(tx, &one, "expired", None)?;
+            over(&one, "expired")?;
             continue;
         }
         let closed = |work: &str| -> Result<bool> {
@@ -953,11 +1006,12 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
             Ok(!tx.prepare_cached(open)?.exists([work])?)
         };
         if one.from_work.as_deref().map(closed).transpose()? == Some(true) {
-            settle(tx, &one, "cancelled", None)?;
+            over(&one, "cancelled")?;
             continue;
         }
-        let Some(seat) = seat(tx, &one.from_agent, &one.to_agent, one.from_work.as_deref())? else {
-            settle(tx, &one, "revoked", None)?;
+        let (work, has) = (one.from_work.as_deref(), Some(one.grant.as_str()));
+        let Some(seat) = seat(tx, &one.from_agent, &one.to_agent, work, has)? else {
+            over(&one, "revoked")?;
             continue;
         };
         if seat.grant != one.grant {
@@ -965,6 +1019,11 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
                 "UPDATE talk_messages SET grant_id=? WHERE id=?",
                 (&seat.grant, &one.id),
             )?;
+            one.grant.clone_from(&seat.grant);
+        }
+        if !covered(tx, &one)? {
+            over(&one, "revoked")?;
+            continue;
         }
         // Nobody who is stopped or paused answers, or whose work a person took over: the question stays
         // until it may be, or its time is up.
@@ -979,7 +1038,7 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
         if let Some(work) = &one.for_work
             && budget::used_up(tx, work)?.is_some()
         {
-            settle(tx, &one, "no_budget", None)?;
+            over(&one, "no_budget")?;
             continue;
         }
         let to: AgentId = parsed(&one.to_agent)?;
@@ -993,12 +1052,6 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
         if busy.contains(&to) || all.iter().any(|of| of.to == to) {
             continue;
         }
-        let record = match &seat.goal {
-            Some(goal) if seat.to_work.is_some() && seat.from_project == seat.to_project => {
-                may_read(tx, &one.to_agent, goal, &seat.grant)?
-            }
-            _ => None,
-        };
         let mut choice = bots::choice(tx, &one.to_agent)?;
         if !(choice.as_ref()).is_some_and(|c| ["codex", "claude"].contains(&c.provider.as_str()))
             && let Some(lead) = tx.query_row(
@@ -1010,11 +1063,16 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
             choice = bots::choice(tx, &lead)?;
         }
         let material = material(tx, &seat, &one)?;
+        // All that it is shown: what it says that it used can leave something out.
+        let ids = |of: &str, id: &str| -> Vec<Value> {
+            let all = material[of].as_array().into_iter().flatten();
+            all.map(|one| one[id].clone()).collect()
+        };
         // To erase something of what it reads takes this away, and what is said from it does not count.
         tx.execute(
             "UPDATE talk_messages SET made_of_json=? WHERE id=?",
             (
-                json!({ "agents": behind(tx, &one, &material)? }).to_string(),
+                json!({ "agents": behind(tx, &one, &material)?, "inputs": ids("results", "result"), "before": ids("answered_before", "id") }).to_string(),
                 &one.id,
             ),
         )?;
@@ -1027,10 +1085,12 @@ fn due(tx: &Transaction<'_>, busy: &[AgentId]) -> Result<Vec<ToAnswer>> {
             for_work: one.for_work.as_deref().map(parsed).transpose()?,
             question,
             material,
-            record: record.map(|until| (to, until)),
             others: passes_to(tx, &one)?,
             choice,
         });
+    }
+    if freed {
+        return due(tx, busy);
     }
     Ok(all)
 }
@@ -1070,56 +1130,6 @@ fn behind(db: &Connection, one: &Message, material: &Value) -> Result<BTreeSet<S
     }
     Ok(agents)
 }
-
-/// Up to which event the history of this Session can be read, if all of it until then is known to be
-/// of its Tasks for this Goal: it was told the words of those and nothing else, none of it is from
-/// another conversation, and it looked nothing up that whoever asks might not see. What comes later
-/// was not looked at here.
-fn may_read(db: &Connection, agent: &str, goal: &str, grant: &str) -> Result<Option<i64>> {
-    let other = db
-        .prepare_cached(&format!(
-            "SELECT 1 FROM work_items w WHERE w.bound_agent_id=?1 AND (w.goal_id IS NOT ?2 OR w.held_ref IS NOT NULL OR {}
-               OR EXISTS(SELECT 1 FROM work_origins o WHERE o.work_item_id=w.id AND o.quote IS NOT NULL))
-             UNION ALL SELECT 1 FROM agent_queue_items WHERE agent_id=?1
-             UNION ALL SELECT 1 FROM talk_messages WHERE (to_agent=?1 OR from_agent=?1) AND grant_id<>?3
-             UNION ALL SELECT 1 FROM agents WHERE id=?1 AND (kind<>'session' OR status='archived')
-             UNION ALL SELECT 1 FROM physical_sessions p WHERE p.agent_id=?1 AND NOT EXISTS(SELECT 1 FROM run_attempts t WHERE t.physical_session_id=p.id)
-             UNION ALL SELECT 1 FROM session_seals WHERE agent_id=?1
-             UNION ALL SELECT 1 FROM timeline_events WHERE agent_id=?1 AND (codec<>0 OR kind NOT IN ({OWN})
-               OR kind='tool.call' AND payload_json->>'$.tool_name' GLOB '*sei_*'
-               AND payload_json->>'$.tool_name' NOT GLOB '*sei_team' AND payload_json->>'$.tool_name' NOT GLOB '*sei_share_finding')",
-            results::OUTSIDE
-        ))?
-        .exists((agent, goal, grant))?;
-    if other {
-        return Ok(None);
-    }
-    let mut told = db.prepare_cached(
-        "SELECT e.payload_json->>'$.text',r.definition_snapshot_json FROM timeline_events e
-         LEFT JOIN run_attempts t ON t.physical_session_id=e.physical_session_id LEFT JOIN runs r ON r.id=t.run_id
-         WHERE e.agent_id=? AND e.kind='message.user'",
-    )?;
-    let mut told = told.query([agent])?;
-    while let Some(r) = told.next()? {
-        let (text, asked): (Option<String>, Option<String>) = (r.get(0)?, r.get(1)?);
-        let asked: Value = serde_json::from_str(asked.as_deref().unwrap_or("null"))?;
-        let part = |name: &str| asked[name].as_str().map(str::to_owned);
-        let words =
-            part("title").map(|title| runs::words(title, part("objective"), part("done_when")));
-        if text.is_none() || text != words {
-            return Ok(None);
-        }
-    }
-    Ok(db.query_row(
-        "SELECT max(seq) FROM timeline_events WHERE agent_id=?",
-        [agent],
-        |r| r.get(0),
-    )?)
-}
-
-/// What a history has in it that is a Session's own: what it was told is looked at by itself.
-const OWN: &str = "'message.user','message.assistant','message.thinking','tool.call','tool.result','execution.observed',
-    'native.confirmed','checkpoint','plan','error','compaction','gate.opened'";
 
 /// What an answer may be made from: nothing that whoever asks could not read as well.
 fn material(db: &Connection, seat: &Seat, one: &Message) -> Result<Value> {
@@ -1162,14 +1172,14 @@ fn before(db: &Connection, seat: &Seat, one: &Message) -> Result<Vec<Message>> {
          AND (m.from_agent=?5 OR NOT EXISTS(SELECT 1 FROM talk_messages c WHERE c.parent=m.id)) ORDER BY m.settled_at DESC,m.id DESC LIMIT 50",
         (&one.to_agent, &seat.grant, &seat.from_project, &one.id, &one.from_agent),
     )?;
-    let asker = one.from_work.as_deref();
-    let mut holds = Vec::new();
+    let by = chain(db, one)?;
+    let mut good = Vec::new();
     for one in all.drain(..) {
-        if holds.len() < BEFORE && fresh(db, seat, &one.made_of["inputs"], asker)? {
-            holds.push(one);
+        if good.len() < BEFORE && holds(db, &one, &by)?.is_some_and(|newer| newer.is_empty()) {
+            good.push(one);
         }
     }
-    Ok(holds)
+    Ok(good)
 }
 
 /// Whether each of these results can still be told, and is the newest of its kind.
@@ -1220,39 +1230,18 @@ fn passes_to(db: &Connection, one: &Message) -> Result<Vec<(String, String)>> {
         .query_map([&one.to_agent], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut others = Vec::new();
-    for other in all {
-        if relies(db, one, &above, &other)?.is_some() {
-            others.push((other.clone(), name(db, &other)?));
+    'all: for other in all {
+        let Some(via) = seat(db, &one.to_agent, &other, None, None)? else {
+            continue;
+        };
+        for asked in &above {
+            if !covers(db, &via.grant, &other, asked)? {
+                continue 'all;
+            }
         }
+        others.push((other.clone(), name(db, &other)?));
     }
     Ok(others)
-}
-
-/// By which grant each of those `above` could ask `other` themselves, if all of them can. One who
-/// answers for a Goal may know more than another grant lets others hear, so they have to be of it too.
-fn relies(
-    db: &Connection,
-    one: &Message,
-    above: &[Message],
-    other: &str,
-) -> Result<Option<Vec<(String, String)>>> {
-    let Some(via) = seat(db, &one.to_agent, other, None)? else {
-        return Ok(None);
-    };
-    let mut all = Vec::new();
-    for asked in above {
-        // Nobody asks themselves, so it never comes back to one that waits for it.
-        let Some(own) = seat(db, &asked.from_agent, other, asked.from_work.as_deref())? else {
-            return Ok(None);
-        };
-        let grant = match via.goal {
-            Some(_) if !sits(db, &via.grant, &asked.from_agent)? => return Ok(None),
-            Some(_) => via.grant.clone(),
-            None => own.grant,
-        };
-        all.push((asked.from_agent.clone(), grant));
-    }
-    Ok(Some(all))
 }
 
 /// Keep what came of it, if that is still for whoever asked.
@@ -1269,30 +1258,24 @@ fn answered(tx: &Transaction<'_>, asked: &ToAnswer, end: &AnswerEnd) -> Result<(
         return Ok(());
     }
     let from = one.from_work.as_deref();
-    let seat = match seat(tx, &one.from_agent, &one.to_agent, from)? {
-        None if late => return Ok(()),
-        None => return settle(tx, &one, "revoked", None),
-        // Another grant may cover it, but not what was read for this answer.
-        Some(other) if other.grant != asked.grant => return Ok(()),
-        Some(seat) => seat,
+    // Who may not hear it any more, or only because of another grant than what was read for this, is
+    // looked at anew: then it is over, or somebody begins again.
+    let seat = match seat(tx, &one.from_agent, &one.to_agent, from, Some(&asked.grant))? {
+        Some(seat) if seat.grant == asked.grant && covered(tx, &one)? => seat,
+        _ => return Ok(()),
     };
     // Something that it was made from was erased, taken back or changed meanwhile, and what was said can
     // repeat it.
-    let shown = |of: &str| asked.material[of].as_array().cloned().unwrap_or_default();
-    let mut gone = one.made_of["agents"].is_null() || heard(tx, &one.id)? != asked.question.heard;
-    let results: BTreeSet<String> = (shown("results").iter())
-        .filter_map(|one| Some(one["result"].as_str()?.to_owned()))
-        .collect();
-    // All that it was shown: what it says it used can leave something out.
-    let mut inputs = results.clone();
+    let mut gone = one.made_of["agents"].is_null()
+        || heard(tx, &one.id)? != asked.question.heard
+        || !fresh(tx, &seat, &one.made_of["inputs"], from)?;
+    let by = chain(tx, &one)?;
     let mut inherited = BTreeSet::new();
-    for earlier in shown("answered_before") {
-        let earlier = self::one(tx, earlier["id"].as_str().unwrap_or_default())?;
-        gone |= earlier.answer.is_none();
-        inputs.extend(strings(&earlier.made_of["inputs"]));
+    for earlier in strings(&one.made_of["before"]) {
+        let earlier = self::one(tx, &earlier)?;
+        gone |= holds(tx, &earlier, &by)?.is_none_or(|newer| !newer.is_empty());
         inherited.extend(strings(&earlier.made_of["results"]));
     }
-    gone |= !fresh(tx, &seat, &json!(inputs), from)?;
     let end = if gone { &AnswerEnd::NotNow } else { end };
     let wait = |more: i64| {
         tx.execute(
@@ -1330,16 +1313,13 @@ fn answered(tx: &Transaction<'_>, asked: &ToAnswer, end: &AnswerEnd) -> Result<(
         false => "cannot",
     };
     // Only what it was shown.
-    let used = (answer.used.iter()).filter(|one| results.contains(*one));
+    let shown: BTreeSet<String> = strings(&one.made_of["inputs"]).collect();
+    let used = (answer.used.iter()).filter(|one| shown.contains(*one));
     // It can repeat an earlier answer, and does not say so.
     let used: BTreeSet<String> = used.cloned().chain(inherited).collect();
     tx.execute(
-        "UPDATE talk_messages SET made_of_json=json_set(made_of_json,'$.results',json(?),'$.inputs',json(?)) WHERE id=?",
-        (
-            json!(used).to_string(),
-            json!(inputs).to_string(),
-            &one.id,
-        ),
+        "UPDATE talk_messages SET made_of_json=json_set(made_of_json,'$.results',json(?)) WHERE id=?",
+        (json!(used).to_string(), &one.id),
     )?;
     if late {
         if state == "answered" {
@@ -1355,14 +1335,13 @@ fn answered(tx: &Transaction<'_>, asked: &ToAnswer, end: &AnswerEnd) -> Result<(
 
 /// Ask another one for the same answer, within the same time and from the same budget.
 fn pass_on(tx: &Transaction<'_>, one: &Message, to: &str, text: &str) -> Result<()> {
-    let seat = seat(tx, &one.to_agent, to, None)?.ok_or(StoreError::Reconcile)?;
-    let relies = relies(tx, one, &chain(tx, one)?, to)?.ok_or(StoreError::Reconcile)?;
+    let seat = seat(tx, &one.to_agent, to, None, None)?.ok_or(StoreError::Reconcile)?;
     let text = text.trim();
     tx.execute(
         &format!(
             "INSERT INTO talk_messages(id,kind,grant_id,from_agent,from_project,to_agent,to_project,to_work,turn,request_key,text,state,
-               parent,relies_json,root_agent,for_work,deadline_at,created_at)
-             VALUES(?,'question',?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,{NOW})"
+               parent,root_agent,for_work,deadline_at,created_at)
+             VALUES(?,'question',?,?,?,?,?,?,?,?,?,'open',?,?,?,?,{NOW})"
         ),
         rusqlite::params![
             format!("msg_{}", ulid::Ulid::generate()),
@@ -1376,7 +1355,6 @@ fn pass_on(tx: &Transaction<'_>, one: &Message, to: &str, text: &str) -> Result<
             format!("pass/{}", one.id),
             &text[..text.floor_char_boundary(TEXT)],
             one.id,
-            json!(relies).to_string(),
             one.root_agent,
             one.for_work,
             one.deadline,
@@ -1496,11 +1474,12 @@ impl TalkStore for StorePool {
     async fn still_asked(&self, question: &str) -> StoreResult<bool> {
         let question = question.to_owned();
         self.reading(move |db| {
-            Ok(db
-                .prepare_cached(
-                    "SELECT 1 FROM talk_messages WHERE id=? AND state IN ('open','expired')",
-                )?
-                .exists([question])?)
+            let one = one(db, &question)?;
+            let (work, has) = (one.from_work.as_deref(), Some(one.grant.as_str()));
+            let seat = seat(db, &one.from_agent, &one.to_agent, work, has)?;
+            Ok(["open", "expired"].contains(&one.state.as_str())
+                && seat.is_some_and(|seat| seat.grant == one.grant)
+                && covered(db, &one)?)
         })
         .await
     }
