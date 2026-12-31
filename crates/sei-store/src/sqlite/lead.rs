@@ -226,7 +226,7 @@ pub(super) fn alone(tx: &Transaction<'_>, id: &str) -> Result<()> {
     if let Some(why) = super::runs::against(tx, id, &reasons)? {
         return Err(StoreError::CannotRun(why));
     }
-    let closed = graph::above_is("p.visibility<>'project_shared'");
+    let closed = graph::over_is("p.visibility<>'project_shared'");
     if super::runs::against(tx, id, &[(&closed, "")])?.is_some() {
         results::set_open(tx, id, false)?;
     }

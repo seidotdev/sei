@@ -396,9 +396,11 @@ pub(super) fn handed(db: &Connection, task: &str, project: &str) -> Result<Value
 pub(super) fn tell(db: &Connection, project: &str, handed: &Value) -> Result<Option<String>> {
     let (mut here, mut missing) = (String::new(), String::new());
     let mut elsewhere = false;
+    let mut other = db.prepare_cached("SELECT 1 FROM work_items WHERE id=? AND project_id<>?")?;
     for one in handed.as_array().into_iter().flatten() {
         let text = |name: &str| one[name].as_str().unwrap_or_default();
-        if one["state"] == "elsewhere" {
+        // An earlier version kept more of these with a run than that.
+        if one["state"] == "elsewhere" || other.exists([text("task"), project])? {
             elsewhere = true;
             continue;
         }

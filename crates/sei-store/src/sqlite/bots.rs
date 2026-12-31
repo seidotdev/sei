@@ -1176,20 +1176,25 @@ impl BotStore for StorePool {
                 let (task, title) = row?;
                 reports.entry(task).or_default().asks.push(title);
             }
-            // What its Tasks wait for or work from can be of a project that it gets nothing of.
+            // What its Tasks wait for or work from can be of a project that it gets nothing of. Only what was
+            // looked at here is shown.
             let mut query = db.prepare(
                 "SELECT e.task_id,e.depends_on_id,e.depends_on_id FROM work_item_edges e JOIN work_items w ON w.id=e.task_id WHERE w.owner_agent_id=?1
                  UNION SELECT e.work_item_id,e.refers_to,e.refers_to FROM work_refs e JOIN work_items w ON w.id=e.work_item_id WHERE w.owner_agent_id=?1
                  UNION SELECT i.work_item_id,i.from_id,i.artifact_id||'@'||i.version FROM work_inputs i JOIN work_items w ON w.id=i.work_item_id
-                   WHERE w.owner_agent_id=?1 AND i.from_id IS NOT NULL",
+                   WHERE w.owner_agent_id=?1",
             )?;
             let rows = query.query_map([bot.to_string()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?))
             })?;
             for row in rows {
                 let (task, of, named) = row?;
-                if !super::scope::sees_work(db, &bot.to_string(), &within, &of)? {
-                    reports.entry(task).or_default().unseen.push(named);
+                let seen = match of {
+                    Some(of) => super::scope::sees_work(db, &bot.to_string(), &within, &of)?,
+                    None => true,
+                };
+                if seen {
+                    reports.entry(task).or_default().seen.push(named);
                 }
             }
             for (task, view) in super::review::led(db, &bot.to_string(), &within)? {

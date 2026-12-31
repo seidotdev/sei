@@ -120,7 +120,7 @@ sei project results <project-id> --read on    # agents that work in this project
 
 What is shared is short: a finding that an agent hands in while it works, and the start of the report when a Task is completed. Conversations, tool output, files and private questions are not. Known secrets are taken out before anything is kept.
 
-- **Limits go down.** A Goal, a Task and what they hand in are never more open than what they belong to. To keep one back, use `sei tasks update <id> --share-results off`. Tasks from before the switch stay private, until you turn a single one on.
+- **Limits go down.** A Goal, a Task and what they hand in are never more open than what they belong to. What moves out of a Goal that keeps its results back goes on keeping them back, until you share it. To keep one back, use `sei tasks update <id> --share-results off`. Tasks from before the switch stay private, until you turn a single one on.
 - **Work made of a stranger's message** is never shared and cannot read what others share. Nor can a Session that got a message from such work share anything.
 - **One project at a time.** A Bot that works in several names the one it looks in, and needs each one's permission.
 - **Taking it back works at once.** Turn a switch off, reject a result, or [erase](./security.md#purging) what it came of, and the next look no longer shows it, nor that something is missing. An agent that read it before still knows it.
@@ -219,7 +219,7 @@ Sei checks the whole tree, including access, budget, available slots and Session
 
 - **The same Bot leads both,** or you named a Bot for what moves. Otherwise Sei asks you to [hand it over](./bots-and-sessions.md#hand-work-to-another-bot) first, which shows you all that goes along.
 - **Nothing above it is stopped or set aside,** because it would go on in the other Goal.
-- **If something above it has a budget,** what moves has one of its own, or each of its parts and checks has. You can set it in the same command; what counts is what it has after the move.
+- **If something above it has a budget,** what moves has one of its own, or each of its parts and checks has. You can set it in the same command; what counts is what it has after the move. What is finished needs none: only you can have that done once more, and then the budgets count of what it is in by then.
 
 In another Goal, or once you made a Goal of it, the next run gets a new Session, because the old one knows what is no matter of that Goal. A Task that stood alone keeps its Session when it joins its first Goal, and trying a failed run again always stays in the same one. After an upgrade from a version that did not note the Goal of a run, a Task whose last run was erased gets a new Session too. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
 

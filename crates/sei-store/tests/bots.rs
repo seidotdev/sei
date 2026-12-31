@@ -18915,6 +18915,20 @@ mod graph {
         assert_eq!(s.led_by(t), a);
     }
 
+    fn share(on: bool) -> WorkItemChange {
+        WorkItemChange::Update {
+            share_results: Some(on),
+            depends_on: vec![],
+            not_depends_on: vec![],
+            uses: vec![],
+            not_uses: vec![],
+            goal_id: None,
+            max_open: None,
+            max_drafts: None,
+            budget: None,
+        }
+    }
+
     #[test]
     fn a_tree_moves_whole_or_not_at_all() {
         let s = space();
@@ -19011,7 +19025,9 @@ mod graph {
         let eye = s.check(sub, "Eye", &["svc:repo:/eye"]);
         assert!(why(s.set("sub goes", sub, goes(to))).contains("one of its own first"));
         s.set("eye few", eye, few(100)).unwrap();
+        s.set("sub open", sub, share(true)).unwrap();
         s.set("sub goes too", sub, goes(to)).unwrap();
+        assert!(!s.is_open(sub), "what it was in kept that back");
         s.set("sub is over", leaf, WorkItemChange::Cancel).unwrap();
         s.set("nest", from, goes(to)).unwrap();
         assert!(why(s.set("round", to, goes(from))).contains("part of itself"));
@@ -19072,6 +19088,13 @@ mod graph {
                 scheduled_at: None,
                 launch: json!({ "place": "here" }),
             }
+        }
+
+        fn is_open(&self, id: WorkItemId) -> bool {
+            let sql = "SELECT visibility='project_shared' FROM work_items WHERE id=?";
+            (self.db())
+                .query_row(sql, [id.to_string()], |r| r.get(0))
+                .unwrap()
         }
 
         fn starts_until(&self, check: WorkItemId) -> Option<String> {
@@ -19274,17 +19297,6 @@ mod graph {
         // It is told what came of that, and can do nothing there.
         let of = |bot: AgentId| block_on(s.pool.led_elsewhere(bot, None)).unwrap();
         assert_eq!(of(x)[0].results, []);
-        let share = |on| WorkItemChange::Update {
-            share_results: Some(on),
-            depends_on: vec![],
-            not_depends_on: vec![],
-            uses: vec![],
-            not_uses: vec![],
-            goal_id: None,
-            max_open: None,
-            max_drafts: None,
-            budget: None,
-        };
         let open = "UPDATE projects SET default_visibility='project_shared' WHERE id=?";
         s.db().execute(open, [s.b.to_string()]).unwrap();
         s.set("share", there, share(true)).unwrap();
@@ -19426,6 +19438,33 @@ mod graph {
         for said in asks(a) {
             assert!(!said.contains("SECRET"), "{said}");
         }
+        // A part of a Task can be a Goal that goes further than the Task.
+        let whole = s.add(&task(&s, "whole"));
+        let inner = s.piece(whole, "inner");
+        s.set("a Goal in it", inner, WorkItemChange::Promote)
+            .unwrap();
+        let far = s.add(&WorkItemDraft {
+            project_id: s.b,
+            parent_id: Some(inner),
+            ..task(&s, "far")
+        });
+        for id in [far, inner] {
+            let sql = "UPDATE work_items SET lifecycle='completed' WHERE id=?";
+            s.db().execute(sql, [id.to_string()]).unwrap();
+        }
+        let version = block_on(ReviewStore::review(&s.pool, whole))
+            .unwrap()
+            .version;
+        let review = sei_types::store::Review {
+            version: version.unwrap(),
+            ..review
+        };
+        block_on(s.pool.reviewed(whole, &review)).unwrap();
+        let mut all = block_on(s.pool.reports(a, None)).unwrap();
+        let view = all.remove(&whole.to_string()).unwrap().review.unwrap();
+        assert!(view.current.is_some());
+        let said = serde_json::to_string(&view).unwrap();
+        assert!(!said.contains("SECRET"), "{said}");
     }
 
     #[test]
@@ -19442,11 +19481,11 @@ mod graph {
         });
         s.needs("t", last, t).unwrap();
         s.needs("there", last, there).unwrap();
-        let unseen = |bot: AgentId, within: Within| {
+        let seen = |bot: AgentId, within: Within| {
             let mut all = block_on(s.pool.reports(bot, within)).unwrap();
-            all.remove(&last.to_string()).unwrap_or_default().unseen
+            all.remove(&last.to_string()).unwrap_or_default().seen
         };
-        assert_eq!(unseen(a, None), [there.to_string()]);
+        assert_eq!(seen(a, None), [t.to_string()]);
         assert!(view_of(&s, last).held_back.is_some());
         let its = |add: Vec<ProjectId>, remove: Vec<ProjectId>| {
             let key = ulid::Ulid::generate().to_string();
@@ -19454,10 +19493,10 @@ mod graph {
                 .unwrap();
         };
         its(vec![s.b], vec![]);
-        assert_eq!(unseen(a, None), [""; 0]);
+        assert_eq!(seen(a, None).len(), 2);
         assert_eq!(
-            unseen(a, Some(vec![Held::All(s.a)])),
-            [there.to_string()],
+            seen(a, Some(vec![Held::All(s.a)])),
+            [t.to_string()],
             "a turn from before"
         );
         // It is woken for all of them together, and told of those that it reads.
@@ -19488,6 +19527,27 @@ mod graph {
             run.prompt
         );
         assert!(!run.prompt.contains("SECRET") && !run.prompt.contains(&there.to_string()));
+        // An earlier version told it more, and kept that. The same is not said again.
+        let id = run.run_id.clone();
+        let (was, prompt) = (
+            run.prompt.clone(),
+            format!("- {there} SECRET NAME (needed, not readable)"),
+        );
+        let prompt = was.replace("- work in another project, which you cannot read", &prompt);
+        s.ran(run, Outcome::Failed);
+        let sha = |text: &str| sei_types::sanitize::canonical_content_sha256(&json!(text)).unwrap();
+        let kept: String = (s.db())
+            .query_row("SELECT input_sha256 FROM runs WHERE id=?", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, sha(&was));
+        let sql = "UPDATE runs SET input_sha256=?2,definition_snapshot_json=replace(definition_snapshot_json,'\"elsewhere\"','\"not_readable\",\"title\":\"SECRET NAME\"') WHERE id=?1";
+        s.db().execute(sql, [&id, &sha(&prompt)]).unwrap();
+        let no = why(block_on(
+            s.pool.run_task(&StoreCaller::Host, &s.retry(last, id)),
+        ));
+        assert!(no.contains("run the Task again"), "{no}");
     }
 
     #[test]
@@ -19533,7 +19593,9 @@ mod graph {
         let no = why(alone("inner stays"));
         assert!(no.contains("one of its own first"), "{no}");
         s.set("inner has", inner, few(100)).unwrap();
+        s.set("inner open", inner, share(true)).unwrap();
         alone("inner goes").unwrap();
+        assert!(!s.is_open(inner), "the Task kept that back");
         let stop = StopScope::Goal { goal_id: top };
         block_on(s.pool.stop(&StoreCaller::Host, "stop", stop)).unwrap();
         assert!(why(out("stopped")).contains("stopped"));

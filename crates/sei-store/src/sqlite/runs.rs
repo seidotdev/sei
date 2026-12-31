@@ -632,7 +632,7 @@ fn retried(tx: &Transaction<'_>, id: &str, run: &str, task: &mut Runnable) -> Re
     task.handed = ways::tell(tx, &project_of(tx, id)?, &frozen["handed"])?;
     if canonical_content_sha256(&json!(task.prompt()))? != input {
         return Err(StoreError::CannotRun(
-            "what this run was given was purged; run the Task again instead",
+            "what this run was given was purged, or is not for it to see any more; run the Task again instead",
         ));
     }
     Ok(())

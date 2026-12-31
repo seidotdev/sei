@@ -609,7 +609,8 @@ pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
     attach(tx, root, goal)
 }
 
-/// Refuse to move `root` to `goal` out of something that holds for it now and would not there.
+/// Refuse to move `root` to `goal` out of something that holds for it now and would not there. What that
+/// kept back stays so.
 pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
     // `goal` was read as an id.
     let left = |is: &str| {
@@ -641,7 +642,12 @@ pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()>
                  `sei tasks update --budget-usd`",
             ),
         ],
-    )?)
+    )?)?;
+    let closed = left("p.visibility<>'project_shared'");
+    if against(tx, root, &[(&closed, "")])?.is_some() {
+        results::set_open(tx, root, false)?;
+    }
+    Ok(())
 }
 
 pub(super) fn open_goal(db: &Connection, goal: &str) -> Result<()> {
