@@ -14,10 +14,11 @@ pub enum Tasks {
         /// for the Goal, and suggests it. `sei tasks schedule` sets the times.
         #[arg(long, value_parser = ["task", "goal", "check"], default_value = "task")]
         kind: String,
-        /// Make it a part of this Task, which then only groups its parts and never runs itself.
+        /// Make it a part of this Task or Goal, which then only groups its parts and never runs
+        /// itself.
         #[arg(long, value_name = "TASK")]
         parent: Option<String>,
-        /// The Goal it works towards. A part always has the Goal of its parent.
+        /// The Goal it works towards, also for a Goal. A part always has the Goal of its parent.
         #[arg(long, value_name = "GOAL")]
         goal: Option<String>,
         /// A Task that has to be completed first, of any project. Repeat for each.
@@ -221,6 +222,9 @@ pub enum Tasks {
     /// more or asks about each suggestion again, a suggestion that nobody answered for two weeks,
     /// or a schedule.
     Resume { task: String },
+    /// Make this Task a Goal, which can have Tasks and Goals of its own. Its ID, its Session, its runs
+    /// and what waits for it stay. Only you accept a Goal, so it no longer closes by itself.
+    Promote { task: String },
     /// Whether the Task's agent goes on by itself with a pull request that it opened from its own
     /// branch: after failed checks, after what you ask for there, and when the branch it is to go
     /// into has moved on and both clash. At most twice in a row; then you are asked. It never merges.
@@ -882,7 +886,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             }
             for one in plan["stays"].as_array().into_iter().flatten() {
                 println!(
-                    "  another Bot goes on to lead {}",
+                    "  has a lead of its own, and keeps it: {}",
                     one.as_str().unwrap_or("?")
                 );
             }
@@ -934,6 +938,10 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
         Tasks::Resume { task } => {
             by_a_person().map_err(fail)?;
             change(home, "work_item.resume", json!({ "work_item_id": task })).await
+        }
+        Tasks::Promote { task } => {
+            by_a_person().map_err(fail)?;
+            change(home, "work_item.promote", json!({ "work_item_id": task })).await
         }
         Tasks::Follow { task, on } => {
             by_a_person().map_err(fail)?;

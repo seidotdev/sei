@@ -61,8 +61,9 @@ pub(super) fn of_turn(db: &Connection, turn: &str) -> Result<Option<String>> {
 fn of_work(db: &Connection, item: &str) -> Result<BTreeSet<String>> {
     let mut query = db.prepare_cached(
         "SELECT project_id FROM work_items WHERE id=?1 AND project_id IS NOT NULL
-         UNION SELECT t.project_id FROM work_items t JOIN work_items g ON g.id=t.goal_id
-           WHERE g.id=?1 AND t.project_id IS NOT NULL AND t.plan_status='ready'",
+         UNION SELECT t.project_id FROM work_items t WHERE t.project_id IS NOT NULL AND t.plan_status='ready' AND t.id IN (
+           WITH RECURSIVE down(id) AS (SELECT ?1 WHERE EXISTS(SELECT 1 FROM work_items WHERE id=?1 AND kind='goal')
+             UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id) SELECT id FROM down)",
     )?;
     let all = query.query_map([item], |r| r.get(0))?;
     Ok(all.collect::<rusqlite::Result<_>>()?)

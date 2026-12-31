@@ -106,11 +106,8 @@ pub(super) fn create(
     if new.idempotency_key.trim().is_empty()
         || new.title.trim().is_empty()
         || (goal
-            && (new.parent_id.is_some()
-                || new.goal_id.is_some()
-                || new.verify.is_some()
-                || new.draft
-                || !new.depends_on.is_empty()))
+            && ((new.ongoing && (new.verify.is_some() || !new.depends_on.is_empty()))
+                || new.how != Default::default()))
         || (!goal && (new.from_task.is_some() || new.ongoing))
         || (new.copied_from.is_some() && (goal || new.check.is_some() || new.parent_id.is_some()))
         || (new.goes_on.is_some()
@@ -119,8 +116,6 @@ pub(super) fn create(
                 || new.parent_id.is_some()
                 || new.copied_from.is_some()
                 || new.how.way.is_some()))
-        // A part is approved with what it is a part of.
-        || (new.draft && new.parent_id.is_some())
     {
         return Err(StoreError::InvalidEvent);
     }
@@ -139,57 +134,79 @@ pub(super) fn create(
         )
         .optional()?
         .ok_or(StoreError::Conflict)?;
+    let whole = new.parent_id.map(|id| id.to_string());
     let mut goal_id = new.goal_id.map(|id| id.to_string());
-    if let Some(parent) = new.parent_id {
-        type Parent = (Option<String>, bool, bool);
-        let (of, open, running): Parent = tx
+    if let Some(whole) = &whole {
+        let (of, fits): (Option<String>, bool) = tx
             .query_row(
-                "SELECT goal_id,lifecycle='open',EXISTS(SELECT 1 FROM runs WHERE task_id=w.id AND outcome IS NULL)
-                 FROM work_items w WHERE id=? AND project_id=? AND kind='task' AND execution_mode<>'wake_bot'",
-                (parent.to_string(), &project),
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                "SELECT iif(kind='goal',id,goal_id),kind='goal' OR project_id=? FROM work_items WHERE id=? AND execution_mode<>'wake_bot'",
+                (&project, whole),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .ok_or(StoreError::CannotRun("the parent is not a Task of this project"))?;
-        if running || !open {
-            return Err(StoreError::CannotRun(if running {
-                "the parent has a run under way, so it cannot be split up now"
-            } else {
-                "the parent is closed"
-            }));
-        }
+            .filter(|(_, fits)| *fits)
+            .ok_or(StoreError::CannotRun("the parent is not a Goal, nor a Task of this project"))?;
+        debug_assert!(fits);
         if goal_id.is_some() && goal_id != of {
             return Err(StoreError::CannotRun("a Task has the Goal of its parent"));
         }
-        let whole = parent.to_string();
-        let cancelling = graph::cancelling("w.id");
-        let alone = "a race has only the candidates it began with, and these cannot be split up";
-        if let Some(why) = against(
-            tx,
-            &whole,
-            &[
-                (&cancelling, graph::CANCELLING),
-                (
-                    ways::IS,
-                    "a Task that only looks into something is not split up; make another one",
-                ),
-                (race::IS.0, alone),
-                (race::UNPICKED.0, alone),
-            ],
-        )? {
-            return Err(StoreError::CannotRun(why));
-        }
         goal_id = of;
     }
-    if let Some(id) = &goal_id {
-        // What was approved before its Goal ended can still be split up.
-        if new.parent_id.is_none() {
-            graph::open_goal(tx, id)?;
+    // What stands directly in a Goal, or alone, takes a place there and is approved for itself.
+    let stands = new.check.is_none() && (whole.is_none() || whole == goal_id);
+    if new.draft && !stands {
+        return Err(StoreError::InvalidEvent);
+    }
+    let whole = whole.or(goal_id.clone().filter(|_| new.check.is_none()));
+    if let Some(whole) = &whole {
+        let cancelling = graph::cancelling("w.id");
+        let alone = "a race has only the candidates it began with, and these cannot be split up";
+        let mut reasons = vec![
+            ("w.lifecycle<>'open'", "the parent is closed"),
+            (cancelling.as_str(), graph::CANCELLING),
+            (
+                ways::IS,
+                "a Task that only looks into something is not split up; make another one",
+            ),
+            (race::IS.0, alone),
+            (race::UNPICKED.0, alone),
+        ];
+        let running = (
+            graph::RUNNING.0,
+            "the parent has a run under way, so it cannot be split up now",
+        );
+        match stands {
+            true => {
+                graph::open_goal(tx, whole)?;
+                reasons = vec![running];
+            }
+            false => reasons.insert(0, running),
         }
-        if new.draft {
-            graph::has_place(tx, id, true)?;
+        if let Some(why) = against(tx, whole, &reasons)? {
+            return Err(StoreError::CannotRun(why));
         }
     }
+    if let Some(goal) = &goal_id {
+        if new.check.is_some() {
+            graph::open_goal(tx, goal)?;
+        }
+        if new.draft {
+            graph::has_place(tx, goal, true)?;
+        }
+    }
+    // It is led by whoever leads what it is a part of, as long as they work in its project.
+    let above: Option<String> = match &whole {
+        Some(whole) => tx.query_row(
+            "SELECT owner_agent_id FROM work_items WHERE id=?",
+            [whole],
+            |r| r.get(0),
+        )?,
+        None => None,
+    };
+    let follows = match &above {
+        Some(lead) => bots::allows(tx, lead, &project)?,
+        None => false,
+    };
     // What somebody outside wrote stays that in a copy, and waits for a person again.
     let role: Option<String> = match new.copied_from {
         Some(from) => Some(
@@ -205,8 +222,6 @@ pub(super) fn create(
     };
     let draft = new.draft || role.as_ref().is_some_and(|role| role != "owner");
     let id: WorkItemId = new_id("wrk_");
-    // Only a Task that is no part of another takes a place.
-    let stands = !goal && new.parent_id.is_none() && new.check.is_none();
     if new.check.is_some()
         && (goal
             || goal_id.is_none()
@@ -222,22 +237,23 @@ pub(super) fn create(
         ));
     }
     tx.execute(
-        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,verifier_json,plan_status,review,notify_on_done,execution_mode,created_at,updated_at)
-         VALUES(?,?,?,?,coalesce(?,'owner'),?,?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
+        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,origin_role,owner_agent_id,lead_named,project_id,title,objective_md,done_when_md,verifier_json,plan_status,review,notify_on_done,execution_mode,created_at,updated_at)
+         VALUES(?,?,?,?,coalesce(?,'owner'),?,?,?,?,?,?,?,?,?,?,?,{NOW},{NOW})"),
         rusqlite::params![
             id.to_string(),
             if goal { "goal" } else { "task" },
-            new.parent_id.map(|id| id.to_string()),
+            whole,
             goal_id,
             role,
-            coordinator,
+            above.filter(|_| follows).unwrap_or(coordinator),
+            !follows,
             project,
             new.title.trim(),
             new.objective,
             new.done_when,
             new.verify.as_ref().map(Value::to_string),
             if stands { "draft" } else { "ready" },
-            !new.no_review,
+            goal || !new.no_review,
             new.notify,
             new.check.as_ref().map_or("deliver", |_| "wake_bot"),
         ],
@@ -282,7 +298,9 @@ pub(super) fn create(
             [&own],
         )?;
     }
-    if stands && !draft {
+    if !stands {
+        super::duties::split_up(tx, &own)?;
+    } else if !draft {
         graph::approve(tx, &own)?;
     }
     if let Some(task) = new.from_task {
@@ -385,11 +403,20 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     let cancelling = graph::cancelling("w.id");
     let no_place = graph::no_place();
     let (wrong, fallen) = (inputs::wrong("w"), inputs::fallen("w"));
-    let all: [(Check, &str, &'static str); 27] = [
+    let (closed, asked) = (
+        graph::above_is("p.lifecycle NOT IN ('open','completing')"),
+        format!(
+            "EXISTS({} SELECT 1 FROM up JOIN work_items p ON p.id=up.id JOIN gates q ON q.work_item_id=p.id
+               WHERE (p.id=w.id OR p.kind='goal') AND q.status='pending' AND q.payload_json->>'$.duty_id' IS NULL)
+             OR EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.payload_json->>'$.duty_id' IS NULL AND q.agent_id=w.bound_agent_id)",
+            graph::UP
+        ),
+    );
+    let all: [(Check, &str, &'static str); 29] = [
         (
             Start,
-            "w.kind<>'task'",
-            "a Goal groups Tasks and does not run itself",
+            graph::ONGOING,
+            "a Goal without an end groups Tasks and does not run itself",
         ),
         (
             Start,
@@ -399,15 +426,17 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         (Start, race::IS.0, race::IS.1),
         (Start, duties::PROMISE.0, duties::PROMISE.1),
         (GoOn, race::LOST.0, race::LOST.1),
-        (
-            Start,
-            "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)",
-            "this Task is split up; run its parts",
-        ),
+        (Start, graph::SPLIT, "this Task is split up; run its parts"),
         (
             Act,
-            "w.lifecycle<>'open' OR (g.id IS NOT NULL AND g.lifecycle NOT IN ('open','completing'))",
+            "w.lifecycle NOT IN ('open','completing')",
             "the Task or its Goal is closed",
+        ),
+        (Act, &closed, "the Task or its Goal is closed"),
+        (
+            Start,
+            "w.lifecycle='completing'",
+            "the Goal has ended, so nothing new is begun for it",
         ),
         (Act, &cancelling, graph::CANCELLING),
         (
@@ -431,7 +460,7 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
         (Start, handed::TOO_EARLY.0, handed::TOO_EARLY.1),
         (
             Start,
-            "EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.payload_json->>'$.duty_id' IS NULL AND (q.work_item_id IN (w.id,w.goal_id) OR q.agent_id=w.bound_agent_id))",
+            &asked,
             "the Task waits for an answer; see `sei gate list`",
         ),
         (Act, &given_up, graph::GIVEN_UP),
@@ -637,9 +666,12 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
     let mut task = runnable(tx, req.task_id)?;
     ways::is_for(tx, &req.task_id.to_string(), req.choice.as_ref())?;
     if req.retry.is_none() {
-        let over = "g.lifecycle='completing' AND w.trigger_config_json IS NOT NULL";
+        let over = format!(
+            "{} AND w.trigger_config_json IS NOT NULL",
+            graph::above_is("p.lifecycle='completing'")
+        );
         let why = "this Task ran at set times, and its Goal has ended, so it gets no other run";
-        if let Some(why) = against(tx, &req.task_id.to_string(), &[(over, why)])? {
+        if let Some(why) = against(tx, &req.task_id.to_string(), &[(&over, why)])? {
             return Err(StoreError::CannotRun(why));
         }
     }
@@ -1046,7 +1078,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         view.depends_on = needs
             .query_map([&view.id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        if view.kind == "task" && view.lifecycle == "open" {
+        if view.lifecycle == "open" {
             view.held_back = graph::held_back(db, &view.id)?.map(str::to_owned);
         }
         view.deliveries = deliveries::last(db, Some(&view.id))?;

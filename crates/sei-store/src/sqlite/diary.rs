@@ -518,7 +518,7 @@ fn task_scope(
         WHERE s.id=?1 AND s.kind='session' AND s.deleted_at IS NULL
           AND (s.project_id IS NULL OR s.project_id=p.id) AND w.deleted_at IS NULL
           AND p.deleted_at IS NULL AND p.archived_at IS NULL AND (?2 IS NULL OR p.id=?2)
-          AND t.id=?3 AND t.kind='task' AND t.project_id=p.id AND t.goal_id IS s.goal_id
+          AND t.id=?3 AND t.project_id=p.id AND t.goal_id IS s.goal_id
           AND (t.workspace_id IS NULL OR t.workspace_id=w.id) AND s.legacy_isolated=0 AND b.id={}
           AND b.id=?4 AND b.kind='bot' AND b.deleted_at IS NULL AND b.status<>'archived'
           AND ((b.bot_role='project_coordinator' AND b.project_id=p.id) OR

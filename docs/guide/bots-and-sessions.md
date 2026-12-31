@@ -107,7 +107,9 @@ sei tasks lead <task-id> @release                  # shows what would go over, a
 sei tasks lead <task-id> @release --seen <code>
 ```
 
-- **What goes over:** a Task with all of its open parts. A Goal goes with its checks and with the Tasks for it that the same Bot leads; those of another Bot stay there. The new Bot is told at once, also of what came back to the Bot before and is not dealt with yet.
+- **What goes over:** the Task or the Goal, its checks, and every part that nobody was named for. Such a part always has the Bot of what it is a part of. Where you named a Bot for a part, that part and all below it stay with that Bot, also if it is the same one as above. The new Bot is told at once, also of what came back to the Bot before and is not dealt with yet.
+- **A part can have a Bot of its own:** name one with the same command and the ID of the part. A Bot cannot do that, only you.
+- **After an upgrade** from a version that did not note this, each Task of a Goal counts as if you had named its Bot, so handing over the Goal leaves these where they are. The command lists them before anything changes.
 - **What stays as it is:** the Task's ID, its Sessions, and a run that is under way. Both Bots keep their own conversation and notes.
 - **What does not go along:** permissions. The new Bot has to be allowed to work in every project of it, and it has only its own permissions there. If you let a check start its suggestions without asking, that ends. If you let the Bot before read the history of the Task, the new one still cannot.
 

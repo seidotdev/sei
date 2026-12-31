@@ -59,7 +59,7 @@ fn watch(tx: &Transaction<'_>, key: &str, item: &str, tasks: &[WorkItemId]) -> R
     let members = json!(tasks).to_string();
     let strangers: bool = tx.query_row(
         "WITH RECURSIVE down(id) AS (
-           SELECT id FROM work_items WHERE parent_id=?1 OR goal_id=?1
+           SELECT id FROM work_items WHERE parent_id=?1
            UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id)
          SELECT EXISTS(SELECT 1 FROM json_each(?2) WHERE value NOT IN (SELECT id FROM down))",
         (item, &members),
@@ -97,7 +97,7 @@ pub(super) fn expects(tx: &Transaction<'_>, batch: &str, task: &str) -> Result<(
 pub(super) fn sent_out(tx: &Transaction<'_>, task: &str, run: &str) -> Result<String> {
     let whole: Option<(String, String)> = tx
         .query_row(
-            "SELECT g.id,g.owner_agent_id FROM work_items w JOIN work_items g ON g.id=coalesce(w.parent_id,w.goal_id)
+            "SELECT g.id,g.owner_agent_id FROM work_items w JOIN work_items g ON g.id=w.parent_id
              WHERE w.id=? AND g.lifecycle='open' AND g.execution_mode<>'wake_bot' AND g.owner_agent_id=w.owner_agent_id",
             [task],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -272,6 +272,29 @@ pub(super) fn changed(tx: &Transaction<'_>, item: &str, what: &str) -> Result<()
             &lead,
             &format!("a person changed {named}: {what}"),
         )?;
+    }
+    Ok(())
+}
+
+/// `part` is the first that its whole was split up into. What waits for the whole now waits for all of
+/// its parts, so whoever leads that looks at it again.
+pub(super) fn split_up(tx: &Transaction<'_>, part: &str) -> Result<()> {
+    let after: Vec<(String, String, String)> = tx
+        .prepare_cached(
+            "SELECT p.id,min(w.id),w.owner_agent_id FROM work_items c JOIN work_items p ON p.id=c.parent_id
+             JOIN work_item_edges e ON e.depends_on_id=p.id JOIN work_items w ON w.id=e.task_id
+             JOIN agents a ON a.id=w.owner_agent_id AND a.deleted_at IS NULL AND a.model_config_json<>'{}'
+             WHERE c.id=?1 AND w.lifecycle='open' AND w.cancel_at IS NULL AND w.plan_status='ready'
+               AND (p.kind='task' OR EXISTS(SELECT 1 FROM runs r WHERE r.task_id=p.id))
+               AND NOT EXISTS(SELECT 1 FROM work_items o WHERE o.parent_id=p.id AND o.id<>c.id AND o.plan_status NOT IN ('draft','rejected'))
+             GROUP BY w.owner_agent_id",
+        )?
+        .query_map([part], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (whole, own, lead) in after {
+        let why =
+            "what it waits for was split up, and is finished only when all the parts of that are";
+        look_once(tx, &whole, &own, &lead, why)?;
     }
     Ok(())
 }

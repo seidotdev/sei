@@ -125,6 +125,10 @@ fn keep(tx: &Transaction<'_>, check: &str, kept: &Sources) -> Result<()> {
 
 /// Why nobody looks now, if so.
 pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static str>> {
+    let used_up = format!(
+        "EXISTS({} SELECT 1 FROM up JOIN budget_ledgers b ON b.scope_id=up.id WHERE b.scope_kind='work_item' AND b.spent_microusd>=b.limit_microusd)",
+        super::graph::UP
+    );
     against(
         db,
         check,
@@ -138,10 +142,7 @@ pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static st
                 "NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=w.project_id AND p.deleted_at IS NULL)",
                 "the project of the check was removed",
             ),
-            (
-                "g.estop_at IS NOT NULL OR w.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL",
-                "an emergency stop is in force",
-            ),
+            (estop::OF_WORK, "an emergency stop is in force"),
             estop::PAUSED,
             (bots::PAUSED.0, bots::PAUSED.1),
             (bots::UNBOUND.0, bots::UNBOUND.1),
@@ -150,10 +151,7 @@ pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static st
                 "NOT EXISTS(SELECT 1 FROM agents a WHERE a.id=w.owner_agent_id AND a.deleted_at IS NULL AND a.model_config_json<>'{}')",
                 "the check has no Bot that can look; `sei bot set --harness` gives it one",
             ),
-            (
-                "EXISTS(SELECT 1 FROM budget_ledgers b WHERE b.scope_kind='work_item' AND b.scope_id IN (w.id,g.id) AND b.spent_microusd>=b.limit_microusd)",
-                "the budget of the Goal is used up",
-            ),
+            (&used_up, "the budget of the Goal is used up"),
         ],
     )
 }
@@ -196,7 +194,7 @@ pub(super) fn fared(tx: &Transaction<'_>, task: &str, fate: Fate) -> Result<()> 
     let checks: Vec<(String, bool)> = tx
         .prepare_cached(
             "SELECT c.id,coalesce(w.work_refs_json->>'$.let'=c.id,0) FROM work_items w JOIN work_items c ON c.goal_id=w.goal_id AND c.execution_mode='wake_bot'
-             WHERE w.id=? AND w.parent_id IS NULL AND w.created_at>=coalesce(c.work_refs_json->>'$.record.since','')
+             WHERE w.id=? AND w.parent_id IS w.goal_id AND w.created_at>=coalesce(c.work_refs_json->>'$.record.since','')
                AND EXISTS(SELECT 1 FROM coordination_duties d JOIN json_each(d.members_json) m WHERE d.work_item_id=c.id AND d.duty_kind='patrol' AND m.value=w.id)",
         )?
         .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -375,7 +373,7 @@ fn set_aside(tx: &Transaction<'_>, check: &str) -> Result<()> {
     tx.execute(
         &format!(
             "UPDATE work_items AS w SET lifecycle='parked',updated_at={NOW} WHERE w.goal_id=(SELECT goal_id FROM work_items WHERE id=?)
-               AND w.kind='task' AND w.plan_status='draft' AND w.lifecycle='open' AND w.parent_id IS NULL AND w.cancel_at IS NULL AND w.updated_at<{STALE}
+               AND w.kind='task' AND w.plan_status='draft' AND w.lifecycle='open' AND w.parent_id IS w.goal_id AND w.cancel_at IS NULL AND w.updated_at<{STALE}
                AND w.work_refs_json->'$.urgent' IS NULL AND NOT EXISTS(SELECT 1 FROM work_item_edges e WHERE e.depends_on_id=w.id)
                AND EXISTS(SELECT 1 FROM work_origins o JOIN work_items c ON c.id=o.ref AND c.execution_mode='wake_bot'
                  WHERE o.work_item_id=w.id AND o.kind='work' AND o.began=1)"
@@ -548,8 +546,8 @@ pub(super) fn suggest(
             // A Bot's own turn has only what its user and Sei told it.
             let origin = turn.map_or("unknown", |_| "owner");
             tx.execute(
-                &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,goal_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,work_refs_json,created_at,updated_at)
-                 VALUES(?,'task',?,?,?,?,?,?,?,'draft',?,?,?,{NOW},{NOW})"),
+                &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,lead_named,parent_id,goal_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,work_refs_json,created_at,updated_at)
+                 VALUES(?1,'task',?2,?3,(SELECT owner_agent_id FROM work_items WHERE id=?4) IS NOT ?3,?4,?4,?5,?6,?7,?8,'draft',?9,?10,?11,{NOW},{NOW})"),
                 (id.to_string(), origin, &check.lead, &check.goal, &check.project, &found.title,
                  &found.objective, &found.done_when, turn, same,
                  (!refs.is_empty()).then(|| json!(refs).to_string())),
@@ -759,6 +757,14 @@ pub(super) fn cancel(tx: &Transaction<'_>, id: &str) -> Result<bool> {
 /// still carried out.
 pub(super) fn end(tx: &Transaction<'_>, goal: &str) -> Result<()> {
     graph::open_goal(tx, goal)?;
+    // The Goals in it end with it, the innermost first.
+    for inner in ids(
+        tx,
+        "goal_id=? AND kind='goal' AND lifecycle='open' AND plan_status='ready'",
+        goal,
+    )? {
+        end(tx, &inner)?;
+    }
     tx.execute(
         &format!("UPDATE work_items SET lifecycle='completing',updated_at={NOW} WHERE id=?"),
         [goal],
@@ -807,7 +813,7 @@ fn rounds(db: &Connection) -> Result<Vec<Round>> {
         let known = db
             .prepare_cached(
                 "SELECT id,title,CASE WHEN plan_status='ready' THEN lifecycle ELSE plan_status END FROM work_items
-                 WHERE goal_id=? AND execution_mode<>'wake_bot' AND parent_id IS NULL ORDER BY created_at DESC,id DESC LIMIT ?",
+                 WHERE parent_id=? ORDER BY created_at DESC,id DESC LIMIT ?",
             )?
             .query_map((&check.goal, KNOWN as i64), |r| {
                 Ok([r.get(0)?, r.get(1)?, r.get(2)?])

@@ -509,7 +509,7 @@ pub(super) fn authorize(
                     JOIN agents a ON a.id=t.bound_agent_id AND a.kind='session'
                     JOIN agents owner ON owner.id=t.owner_agent_id AND owner.kind='bot' AND owner.deleted_at IS NULL AND owner.status<>'archived'
                     JOIN projects p ON p.id=t.project_id AND p.archived_at IS NULL AND p.deleted_at IS NULL
-                    WHERE t.id=? AND t.kind='task' AND a.id=? AND t.project_id=?
+                    WHERE t.id=? AND a.id=? AND t.project_id=?
                       AND t.goal_id IS a.goal_id
                       AND (t.workspace_id IS NULL OR t.workspace_id=a.workspace_id)
                       AND (owner.project_id=p.id OR EXISTS(SELECT 1 FROM bot_projects bp WHERE bp.bot_id=owner.id AND bp.project_id=p.id)))",
@@ -599,7 +599,7 @@ pub(super) fn authorize(
                 let agent = expected.agent_id;
                 let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_queue_items q
                     WHERE q.id=?1 AND q.agent_id=?2 AND q.target_task_id IS ?3
-                      AND (?3 IS NULL OR EXISTS(SELECT 1 FROM work_items t WHERE t.id=?3 AND t.kind='task' AND t.bound_agent_id=?2 AND t.project_id=?4)))",
+                      AND (?3 IS NULL OR EXISTS(SELECT 1 FROM work_items t WHERE t.id=?3 AND t.bound_agent_id=?2 AND t.project_id=?4)))",
                     (item.to_string(),agent.to_string(),task.map(|t|t.to_string()),auth.agent_project(agent)?.map(|p|p.to_string())),|r|r.get(0))?;
                 if !live {
                     return Err(StoreError::Forbidden);

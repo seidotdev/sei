@@ -56,7 +56,7 @@ pub(super) fn again(tx: &Transaction<'_>, id: &str) -> Result<()> {
     let (is, candidate) = (race::IS.0, race::IN);
     let row: Option<Row> = tx
         .prepare_cached(&format!(
-            "SELECT w.goal_id,w.parent_id IS NULL,EXISTS(SELECT 1 FROM agents a WHERE a.id=w.bound_agent_id AND EXISTS({OPEN}))
+            "SELECT w.goal_id,w.parent_id IS w.goal_id,EXISTS(SELECT 1 FROM agents a WHERE a.id=w.bound_agent_id AND EXISTS({OPEN}))
              FROM work_items w WHERE w.id=? AND w.kind='task' AND w.lifecycle='completed' AND w.execution_mode<>'wake_bot'
                AND NOT ({is}) AND NOT ({candidate}) AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
                AND NOT EXISTS(SELECT 1 FROM work_items u WHERE u.id IN (w.parent_id,w.goal_id) AND u.lifecycle<>'open')"
@@ -273,7 +273,9 @@ pub(super) fn begin(
     let plan = plan(tx, from, goal, apart, on.same)?;
     if let Some(lead) = plan.lead {
         tx.execute(
-            "UPDATE work_items SET owner_agent_id=? WHERE id=?",
+            // Named only where that is another one than whoever leads what this is a part of.
+            "UPDATE work_items SET owner_agent_id=?1,
+               lead_named=parent_id IS NULL OR (SELECT p.owner_agent_id FROM work_items p WHERE p.id=work_items.parent_id) IS NOT ?1 WHERE id=?2",
             (lead.to_string(), own),
         )?;
     }

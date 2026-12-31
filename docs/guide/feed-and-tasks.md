@@ -95,7 +95,7 @@ When you write "do the second one", you mean the list that you were looking at. 
 Switch tabs at the top of **Tasks** depending on how you want to inspect work:
 
 - **Board** — Live five-column flow: **Waiting · Running · Scheduled/Triggered · Review · Done**.
-- **Goals** — Choose a finish condition or keep watch until you stop it. A Goal groups work across projects. Only ordinary tasks can have subtasks.
+- **Goals** — Choose a finish condition or keep watch until you stop it. A Goal groups work across projects, and can have Goals in it. Each Task and each Goal is a part of one thing at most.
 - **Trackers** — Filter synced work across GitHub, Linear, and email queues.
 
 ### Verification Beyond Code
@@ -209,9 +209,20 @@ A Mac that only wakes for a moment, for example to fetch mail, wakes no Bot. The
 
 ### Start a Goal from an existing task
 
-Choose a standalone root task and create a Goal, or link the task to an existing Goal. The Goal has its own ID. The task keeps its ID, subtasks, Sessions and run history.
+There are three ways, and in each of them the Task keeps its ID, its parts, its Sessions and its run history:
 
-Sei checks the whole tree, including access, budget, available slots and Session context. Existing compatible Sessions become bound to the Goal immediately. New ones bind on first dispatch. A Session cannot switch Goals. Linking never shares private chats or grants permission. If any part is incompatible, the tree stays unchanged. You can choose which approved results to share separately.
+- **Make the Task itself a Goal:** `sei tasks promote <task-id>`, also while it runs. Use it when a Task turns out to be more than one piece of work.
+- **Add a Goal above it:** `sei tasks create --kind goal --from-task <task-id>`. The Goal has its own ID.
+- **Put it into a Goal that is there already:** `sei tasks update <task-id> --goal <goal-id>`. It can go on to another Goal later. A Goal goes into another one in the same way.
+
+Sei checks the whole tree, including access, budget, available slots and Session context. If any part does not fit, nothing changes. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
+
+### Goals in Goals
+
+- **Whoever has no parts does the work.** A Goal that you did not split up can run by itself, as a Task does: `sei tasks run <goal-id>`. Once it has parts, only the parts run, and the Goal is about all of them together. A Goal without an end never runs by itself.
+- **What holds for a Goal holds for all that is below it:** a stop, a pause, its end and its budget, at any depth.
+- **A Goal never completes by itself.** You accept it, [as before](#complete-a-goal).
+- **A Goal can wait for something, and be waited for,** if it has an end. Sei refuses what could never finish, such as a part that waits for its own Goal.
 
 ### When a task is waiting for another task
 

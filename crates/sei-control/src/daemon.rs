@@ -486,6 +486,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "work_item.look"
         | "work_item.note_failure"
         | "work_item.run_again"
+        | "work_item.promote"
         | "work_item.resume"
         | "work_item.schedule"
         | "work_item.submit"
@@ -3443,7 +3444,9 @@ async fn handle(
         "work_item.follow_pull" => tasks::follow(shared, params).await,
         "work_item.approve" | "work_item.complete" | "work_item.cancel" | "work_item.update"
         | "work_item.look" | "work_item.allow" | "work_item.end" | "work_item.lead"
-        | "work_item.resume" | "work_item.edit" => tasks::change(shared, method, params, key).await,
+        | "work_item.promote" | "work_item.resume" | "work_item.edit" => {
+            tasks::change(shared, method, params, key).await
+        }
         "feed.list" => feed::list(shared, params).await,
         "feed.guesses" => attention::guesses(shared).await,
         "account.list" => accounts::list(shared).await,

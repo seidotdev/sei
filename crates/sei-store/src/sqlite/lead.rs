@@ -1,7 +1,7 @@
 //! Another Bot takes over what one has led. The work, its Sessions and what each Bot knows stay as
 //! they are, and no permission of the one before goes along.
-use super::{StoreError, StorePool, bots, duties, patrols, project::NOW, session};
-use rusqlite::{Connection, Transaction};
+use super::{StoreError, StorePool, bots, duties, patrols, project::NOW, race, session};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     id::{AgentId, WorkItemId},
     sanitize::canonical_content_sha256,
@@ -18,19 +18,43 @@ fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
         return Err(StoreError::CannotRun("there is no such Bot"));
     }
     bots::listens(db, &bot)?;
+    let of: Option<(Option<String>, bool, bool, bool)> = db
+        .query_row(
+            &format!(
+                "SELECT w.owner_agent_id,w.lead_named,w.execution_mode='wake_bot',{} FROM work_items w
+                 WHERE w.id=? AND w.lifecycle IN ('open','parked') AND w.cancel_at IS NULL",
+                race::IN
+            ),
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (from, named) = match of {
+        Some((from, named, false, false)) => (from, named),
+        Some(_) => {
+            return Err(StoreError::CannotRun(
+                "a check goes with its Goal, and a candidate with its race; name that one",
+            ));
+        }
+        None => {
+            return Err(StoreError::CannotRun(
+                "it is closed, or there is no such Task",
+            ));
+        }
+    };
+    // What nobody named a Bot for goes along, down to where somebody did.
     let mut query = db.prepare(
-        // `top` is the Task that it is a part of, or it itself.
-        "WITH RECURSIVE down(id,top) AS (SELECT ?1,?1
-           UNION SELECT c.id,down.top FROM work_items c JOIN down ON c.parent_id=down.id
-           UNION SELECT c.id,c.id FROM work_items c JOIN down ON c.goal_id=down.id AND c.parent_id IS NULL)
+        "WITH RECURSIVE down(id,goes) AS (SELECT ?1,1
+           UNION SELECT c.id,c.lead_named=0 FROM work_items c JOIN down ON c.parent_id=down.id WHERE down.goes
+           UNION SELECT c.id,1 FROM work_items c JOIN down ON c.goal_id=down.id
+             WHERE down.goes AND c.execution_mode='wake_bot')
          SELECT w.id,w.kind,w.title,w.project_id,w.revision,w.bound_agent_id,
            EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL),
-           (SELECT count(*) FROM gates q WHERE q.work_item_id=w.id AND q.status='pending'),
-           t.owner_agent_id,w.parent_id IS NOT NULL OR w.execution_mode='wake_bot'
-         FROM down JOIN work_items w ON w.id=down.id JOIN work_items t ON t.id=down.top WHERE w.lifecycle IN ('open','parked') AND w.cancel_at IS NULL
+           (SELECT count(*) FROM gates q WHERE q.work_item_id=w.id AND q.status='pending'),down.goes
+         FROM down JOIN work_items w ON w.id=down.id WHERE w.lifecycle IN ('open','completing','parked') AND w.cancel_at IS NULL
          ORDER BY w.id<>?1,w.id",
     )?;
-    let all: Vec<(HandedOver, Option<String>, bool)> = query
+    let all: Vec<(HandedOver, bool)> = query
         .query_map([id], |r| {
             let one = HandedOver {
                 id: r.get(0)?,
@@ -42,22 +66,9 @@ fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
                 running: r.get(6)?,
                 questions: r.get(7)?,
             };
-            Ok((one, r.get(8)?, r.get(9)?))
+            Ok((one, r.get(8)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let from = match all.first() {
-        Some((first, from, false)) if first.id == id => from.clone(),
-        Some((first, _, true)) if first.id == id => {
-            return Err(StoreError::CannotRun(
-                "a part goes with its Task, and a check with its Goal; name that one",
-            ));
-        }
-        _ => {
-            return Err(StoreError::CannotRun(
-                "it is closed, or there is no such Task",
-            ));
-        }
-    };
     // Also in what others lead: whoever leads the Goal looks at all of it.
     for project in all.iter().filter_map(|(one, ..)| one.project_id.as_ref()) {
         if !bots::allows(db, &bot, project)? {
@@ -67,9 +78,9 @@ fn plan(db: &Connection, id: &str, to: AgentId) -> Result<HandOver> {
         }
     }
     let (mut moves, mut stays) = (Vec::new(), Vec::new());
-    if from.as_ref() != Some(&bot) {
-        for (one, lead, _) in all {
-            match lead == from {
+    if !named || from.as_ref() != Some(&bot) {
+        for (one, goes) in all {
+            match goes {
                 true => moves.push(one),
                 false => stays.push(one.id),
             }
@@ -105,8 +116,8 @@ pub(super) fn hand_over(tx: &Transaction<'_>, id: &str, to: AgentId, seen: &str)
         // What came back to the one before and is not settled goes along by itself. The Session stays
         // where it was made.
         tx.execute(
-            &format!("UPDATE work_items SET owner_agent_id=?,updated_at={NOW} WHERE id=?"),
-            (&to, &one.id),
+            &format!("UPDATE work_items SET owner_agent_id=?1,lead_named=max(lead_named,id=?3),updated_at={NOW} WHERE id=?2"),
+            (&to, &one.id, id),
         )?;
         patrols::revoke(tx, &one.id, "another Bot leads it")?;
     }

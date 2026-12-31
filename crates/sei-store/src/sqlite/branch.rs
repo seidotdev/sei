@@ -713,7 +713,7 @@ fn next_attempt(tx: &Transaction<'_>, agent: &str, now: &DispatchTask) -> Result
             "UPDATE run_attempts SET ended_at={NOW} WHERE run_id=?1 AND generation=?2 AND attempt_no=?3 AND ended_at IS NULL
              AND EXISTS(SELECT 1 FROM runs r JOIN work_items w ON w.id=r.task_id
                WHERE r.id=?1 AND r.generation=?2 AND r.attempt_no=?3 AND r.outcome IS NULL AND r.agent_id=?5
-                 AND w.id=?4 AND w.kind='task' AND w.bound_agent_id=?5 AND w.lifecycle='open')"
+                 AND w.id=?4 AND w.bound_agent_id=?5 AND w.lifecycle IN ('open','completing'))"
         ),
         (&now.run_id, generation, attempt, now.task_id.to_string(), agent),
     )?;

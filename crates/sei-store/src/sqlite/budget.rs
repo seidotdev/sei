@@ -34,8 +34,8 @@ fn open(
     Ok(())
 }
 
-/// The turns of a Task, of the candidates of a race, or of every Task of a Goal.
-const ITS_OWN: &str = "work_item_id=?2 OR work_item_id IN (SELECT id FROM work_items WHERE goal_id=?2 OR parent_id=?2)";
+/// The turns of a Task or a Goal, and of all that was a part of it then.
+const ITS_OWN: &str = "attempt_id IN (SELECT attempt_id FROM usage_scopes WHERE scope_id=?2)";
 
 /// Change the limits given in `asked`, or take all of them away if it names none.
 pub(super) fn set(tx: &Transaction<'_>, id: &str, asked: &Budget) -> Result<()> {
@@ -87,29 +87,15 @@ pub(super) fn set(tx: &Transaction<'_>, id: &str, asked: &Budget) -> Result<()> 
     }
 }
 
-/// Count again what a Goal used: a Task that already had runs works towards it now.
-pub(super) fn recount(tx: &Transaction<'_>, goal: &str) -> Result<()> {
-    let limit: Option<i64> = tx
-        .query_row(
-            "SELECT limit_microusd FROM budget_ledgers WHERE scope_kind='work_item' AND scope_id=? AND window_key='lifetime'",
-            [goal],
-            |r| r.get(0),
-        )
-        .optional()?;
-    limit.map_or(Ok(()), |limit| {
-        open(tx, ("work_item", goal, "lifetime"), limit, ITS_OWN)
-    })
-}
-
 /// The limits of a Task or a Goal and what counts against them, if it has any.
 pub(super) fn of(db: &Connection, id: &str) -> Result<Option<BudgetView>> {
     let budget = db
         .query_row(
             "SELECT b.limit_microusd,b.spent_microusd,b.has_unknown,w.budget_json->>'$.maxTokensPerTask',
-               (SELECT coalesce(sum(coalesce(u.input_tokens,0)+coalesce(u.output_tokens,0)),0) FROM usage_attempts u
-                WHERE u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id OR p.parent_id=w.id)),
-               (SELECT count(*) FROM usage_attempts u WHERE u.usage_status='missing'
-                AND (u.work_item_id=w.id OR u.work_item_id IN (SELECT id FROM work_items p WHERE p.goal_id=w.id OR p.parent_id=w.id)))
+               (SELECT coalesce(sum(coalesce(u.input_tokens,0)+coalesce(u.output_tokens,0)),0) FROM usage_scopes s JOIN usage_attempts u USING(attempt_id)
+                WHERE s.scope_id=w.id),
+               (SELECT count(*) FROM usage_scopes s JOIN usage_attempts u USING(attempt_id)
+                WHERE s.scope_id=w.id AND u.usage_status='missing')
              FROM work_items w LEFT JOIN budget_ledgers b ON b.scope_kind='work_item' AND b.scope_id=w.id AND b.window_key='lifetime'
              WHERE w.id=? AND w.budget_json IS NOT NULL",
             [id],
@@ -141,7 +127,7 @@ pub(super) fn spare(db: &Connection, goal: &str) -> Result<Option<i64>> {
         .query_row(
             "SELECT max(0,b.limit_microusd-b.spent_microusd-coalesce((SELECT sum(max(0,t.limit_microusd-t.spent_microusd))
                FROM work_items w JOIN budget_ledgers t ON t.scope_kind='work_item' AND t.scope_id=w.id AND t.window_key='lifetime'
-               WHERE w.goal_id=b.scope_id AND w.lifecycle='open'),0))
+               WHERE w.parent_id=b.scope_id AND w.lifecycle='open'),0))
              FROM budget_ledgers b JOIN work_items g ON g.id=b.scope_id AND g.budget_json IS NOT NULL
              WHERE b.scope_kind='work_item' AND b.scope_id=? AND b.window_key='lifetime' AND b.limit_microusd IS NOT NULL",
             [goal],
@@ -174,20 +160,20 @@ pub(super) fn leaves(
     task: &str,
     (cost, tokens): (i64, i64),
 ) -> Result<Option<String>> {
-    let goal: Option<String> =
-        db.query_row("SELECT goal_id FROM work_items WHERE id=?", [task], |r| {
-            r.get(0)
-        })?;
-    let race = race::of(db, task)?;
+    // All that it is a part of, the nearest first. A Task that is split up limits nothing itself.
+    let own: Vec<(String, String)> = db
+        .prepare_cached(&format!(
+            "WITH RECURSIVE up(id,n) AS (SELECT ?1,0 UNION ALL SELECT coalesce(x.parent_id,x.goal_id),n+1 FROM work_items x JOIN up ON x.id=up.id
+               WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL)
+             SELECT CASE WHEN w.kind='goal' THEN 'Goal' WHEN {} THEN 'race' ELSE 'Task' END,w.id FROM up JOIN work_items w ON w.id=up.id ORDER BY n",
+            race::IS.0
+        ))?
+        .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let own = (own.iter()).map(|(whose, id)| (whose.as_str(), id.as_str()));
     let above = handed::above(db, task)?;
-    let own = [
-        ("Task", Some(task)),
-        ("race", race.as_deref()),
-        ("Goal", goal.as_deref()),
-    ];
-    let above = (above.iter()).map(|id| ("Task that asked for this", Some(id.as_str())));
-    for (whose, id) in own.into_iter().chain(above) {
-        let Some(id) = id else { continue };
+    let above = (above.iter()).map(|id| ("Task that asked for this", id.as_str()));
+    for (whose, id) in own.chain(above) {
         let Some(budget) = of(db, id)? else { continue };
         let used = if let (Some(limit), Some(spent)) =
             (budget.limit_microusd, budget.spent_microusd)

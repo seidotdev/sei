@@ -3284,7 +3284,6 @@ mod handover {
                 ..draft(&pool, "goal")
             };
             let goal = create(&pool, goal).unwrap();
-            assert!(why(run(&pool, &request(goal, "g", None))).contains("Goal"));
             let patrol = create(
                 &pool,
                 WorkItemDraft {
@@ -3463,10 +3462,6 @@ mod handover {
                 let e = db.execute(sql, []).unwrap_err().to_string();
                 assert!(e.contains(says), "{e}");
             };
-            refuses(
-                "UPDATE work_items SET bound_agent_id=(SELECT id FROM agents WHERE kind='session' AND id<>bound_agent_id)",
-                "immutable",
-            );
             refuses("DELETE FROM runs", "never physically deleted");
         }
 
@@ -4241,13 +4236,9 @@ mod handover {
                     "run_id=printf('run_01KD%022d',i),agent_id=printf('agt_01KD%022d',i),next_wake_at=strftime('%Y-%m-%dT%H:%M:%fZ',next_wake_at,'+'||i||' seconds')",
                 ),
             ] {
-                let computed = match table {
-                    "work_items" => "ALTER TABLE c DROP COLUMN bound_goal_key;",
-                    _ => "",
-                };
                 db.execute_batch(&format!(
                     "CREATE TEMP TABLE c AS SELECT t.*,n.i FROM {table} t,n WHERE t.rowid=(SELECT max(rowid) FROM {table});
-                     UPDATE c SET {ids}; ALTER TABLE c DROP COLUMN i; {computed} INSERT INTO {table} SELECT * FROM c; DROP TABLE c;"
+                     UPDATE c SET {ids}; ALTER TABLE c DROP COLUMN i; INSERT INTO {table} SELECT * FROM c; DROP TABLE c;"
                 ))
                 .unwrap_or_else(|e| panic!("{table}: {e}"));
             }
@@ -4684,7 +4675,8 @@ mod handover {
                 change(&pool, "9", third, after(&[other], &[half])).unwrap();
                 change(&pool, "10", half, after(&[third], &[other])).unwrap();
                 let goal = goal(&pool, "goal", 5);
-                says(change(&pool, "11", half, after(&[goal], &[])), "Tasks only");
+                change(&pool, "11", half, after(&[goal], &[])).unwrap();
+                change(&pool, "11b", half, after(&[], &[goal])).unwrap();
                 // What the whole needs, no part of it starts or is needed before.
                 let (all, first) = (own("all"), own("first"));
                 let piece = part(&pool, "piece", all, &[]).unwrap();
@@ -5538,46 +5530,6 @@ mod handover {
                     change(&pool, "x", whole, Cancel).unwrap();
                     says(change(&pool, "y", whole, Cancel), "closed");
                 }
-
-                #[test]
-                fn work_is_handed_from_bot_to_bot_three_times_at_most() {
-                    let (dir, pool) = alone();
-                    let db = conn(&dir);
-                    let bots: Vec<String> = db
-                        .prepare("SELECT id FROM agents WHERE bot_role IS NOT NULL ORDER BY id")
-                        .unwrap()
-                        .query_map([], |r| r.get(0))
-                        .unwrap()
-                        .collect::<rusqlite::Result<_>>()
-                        .unwrap();
-                    assert!(bots.len() >= 2);
-                    let give = |task: WorkItemId, bot: usize| {
-                        db.execute(
-                            "UPDATE work_items SET owner_agent_id=? WHERE id=?",
-                            (&bots[bot], task.to_string()),
-                        )
-                    };
-                    let mut chain = vec![create(&pool, draft(&pool, "0")).unwrap()];
-                    // However deep a Bot splits up its own work, that hands nothing over.
-                    for i in 1..8 {
-                        chain.push(part(&pool, &i.to_string(), chain[i - 1], &[]).unwrap());
-                    }
-                    let own: String = db
-                        .query_row(
-                            "SELECT owner_agent_id FROM work_items WHERE id=?",
-                            [chain[0].to_string()],
-                            |r| r.get(0),
-                        )
-                        .unwrap();
-                    let own = bots.iter().position(|b| *b == own).unwrap();
-                    let other = 1 - own;
-                    // own, other, own: twice. Then the third time, then once too often.
-                    give(chain[2], other).unwrap();
-                    give(chain[7], other).unwrap();
-                    assert!(give(chain[5], other).is_err());
-                    give(chain[7], own).unwrap();
-                    give(chain[5], other).unwrap_err();
-                }
             }
 
             fn budget(usd: Option<f64>, tokens: Option<u64>) -> Budget {
@@ -5637,20 +5589,17 @@ mod handover {
                 let (pool, task, first) = started(&dir.path().join("space"));
                 assert_eq!(seen(&pool, task), None);
                 costs(&pool, &first.session, Some(1.0));
-                // What was used before there was a limit counts too, also for a new Goal.
+                // What was used before there was a limit counts too, but not for a Goal it comes to later.
                 change(&pool, "a", task, limits(Some(1.5), None)).unwrap();
                 let new = WorkItemDraft {
                     kind: WorkItemKind::Goal,
                     from_task: Some(task),
-                    budget: Some(budget(Some(1.6), None)),
+                    budget: Some(budget(Some(0.6), None)),
                     ..draft(&pool, "goal")
                 };
                 let whole = create(&pool, new).unwrap();
                 let spent = |id| seen(&pool, id).unwrap().spent_microusd;
-                assert_eq!(
-                    (spent(task), spent(whole)),
-                    (Some(1_000_000), Some(1_000_000))
-                );
+                assert_eq!((spent(task), spent(whole)), (Some(1_000_000), Some(0)));
                 let second = run(&pool, &request(task, "two", None)).unwrap();
                 assert_eq!(may(&pool, &second.session, false, 9.0), None);
                 costs(&pool, &second.session, Some(0.5));
@@ -5658,7 +5607,7 @@ mod handover {
                 assert!(block_on(pool.finish_session(&second.session, again)).is_err());
                 assert_eq!(
                     (spent(task), spent(whole)),
-                    (Some(1_500_000), Some(1_500_000))
+                    (Some(1_500_000), Some(500_000))
                 );
                 let refused = |key: &str| run(&pool, &request(task, key, None)).unwrap_err();
                 let no = refused("three");
@@ -5705,7 +5654,7 @@ mod handover {
             }
 
             #[test]
-            fn a_task_that_joins_a_goal_brings_what_it_already_used() {
+            fn what_a_task_used_before_it_joins_a_goal_stays_where_it_was() {
                 let dir = tempfile::tempdir().unwrap();
                 let (pool, task, first) = started(&dir.path().join("space"));
                 costs(&pool, &first.session, Some(1.0));
@@ -5729,8 +5678,11 @@ mod handover {
                     budget: None,
                 };
                 change(&pool, "join", task, join).unwrap();
+                assert_eq!(spent(&pool), Some(0));
+                let two = run(&pool, &request(task, "two", None)).unwrap();
+                costs(&pool, &two.session, Some(1.0));
                 assert_eq!(spent(&pool), Some(1_000_000));
-                let no = run(&pool, &request(task, "two", None)).unwrap_err();
+                let no = run(&pool, &request(task, "three", None)).unwrap_err();
                 assert!(
                     no.message.contains("of the Goal is used up"),
                     "{}",
@@ -5854,7 +5806,12 @@ mod handover {
                 assert_eq!(view[0].goal_id, Some(one.to_string()));
                 end(&pool, &next.session, Outcome::Succeeded, "t1");
                 let two = goal(&pool, "two", 5);
-                says(change(&pool, "again", task, towards(two)), "for good");
+                // It goes to another one with all that it has.
+                change(&pool, "again", task, towards(two)).unwrap();
+                let view = block_on(pool.work_items(Some(task))).unwrap();
+                assert_eq!(view[0].goal_id, Some(two.to_string()));
+                let last = run(&pool, &request(task, "three", None)).unwrap();
+                assert_eq!(last.session.session_id, first.session.session_id);
             }
         }
 

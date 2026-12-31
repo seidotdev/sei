@@ -27,15 +27,19 @@ pub(super) const REQUIRED: &str = "coalesce(w.plan_artifact_json->>'$.review',0)
 
 struct Of {
     goal: bool,
+    /// It is what its parts are.
     split: bool,
     criteria: Value,
 }
 
 fn of(db: &Connection, id: &str) -> Result<Of> {
     db.prepare_cached(
-        "SELECT w.kind='goal',EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id),w.title,w.objective_md,w.done_when_md,w.verifier_json->>'$.command'
+&format!(
+        "SELECT w.kind='goal',{} OR {},w.title,w.objective_md,w.done_when_md,w.verifier_json->>'$.command'
          FROM work_items w WHERE w.id=?",
-    )?
+        graph::SPLIT,
+        graph::groups()
+    ))?
     .query_row([id], |r| {
         let text = |i: usize| r.get::<_, Option<String>>(i);
         Ok(Of { goal: r.get(0)?, split: r.get(1)?, criteria: json!([text(2)?, text(3)?, text(4)?, text(5)?]) })
@@ -52,9 +56,7 @@ pub(super) fn parts(
 ) -> Result<Vec<(String, String, Option<String>)>> {
     let which = match goal {
         // A draft is only a suggestion.
-        true => {
-            "w.goal_id=?1 AND w.parent_id IS NULL AND w.execution_mode<>'wake_bot' AND w.plan_status='ready'"
-        }
+        true => "w.parent_id=?1 AND w.plan_status='ready'",
         false => "w.parent_id=?1",
     };
     let mut query = db.prepare(&format!(
@@ -73,7 +75,7 @@ fn version(db: &Connection, id: &str) -> Result<String> {
             "this is a race; review one of its candidates",
         ));
     }
-    let left = if of.goal || of.split {
+    let left = if of.split {
         let parts = parts(db, id, of.goal)?;
         if (parts.iter()).any(|(_, state, _)| !matches!(state.as_str(), "completed" | "archived")) {
             return Err(StoreError::CannotRun("one of its Tasks is still open"));
@@ -178,7 +180,7 @@ fn show(db: &Connection, id: &str, named: &[String]) -> Result<bool> {
     let done: Vec<String> = db
         .prepare_cached(
             "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
-               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id)
              SELECT w.id FROM tree JOIN work_items w ON w.id=tree.id WHERE w.id<>?1 AND w.lifecycle='completed'",
         )?
         .query_map([id], |r| r.get(0))?
@@ -197,7 +199,7 @@ fn show(db: &Connection, id: &str, named: &[String]) -> Result<bool> {
 fn check_whole(tx: &Transaction<'_>, turn: &str, id: &str, found: Whole) -> Result<ReviewView> {
     let by = leads(tx, turn, id)?;
     let of = of(tx, id)?;
-    if !of.goal && !of.split {
+    if !of.split {
         return Err(StoreError::CannotRun(
             "it has no parts; its own check and what it reports show how it is",
         ));
@@ -242,9 +244,7 @@ fn check_whole(tx: &Transaction<'_>, turn: &str, id: &str, found: Whole) -> Resu
         ..found
     });
     race::store(tx, id, &kept)?;
-    if !of.goal {
-        graph::settle(tx, id)?;
-    }
+    graph::settle(tx, id)?;
     view(tx, id)
 }
 
@@ -325,6 +325,13 @@ pub(super) fn gaps(db: &Connection, id: &str, goal: bool) -> Result<Vec<Gap>> {
             why,
         }));
     }
+    if goal && graph::unchecked(db, id)? {
+        gaps.push(Gap {
+            task_id: None,
+            title: None,
+            why: "its own check never ran on all of it together".into(),
+        });
+    }
     if against(db, id)? {
         gaps.push(Gap {
             task_id: None,
@@ -402,9 +409,9 @@ pub(super) fn require(tx: &Transaction<'_>, id: &str) -> Result<()> {
 pub(super) fn forget(tx: &Transaction<'_>, session: &str) -> Result<()> {
     let about: Vec<String> = tx
         .prepare(
-            "WITH RECURSIVE up(id,parent_id,goal_id) AS (
-               SELECT id,parent_id,goal_id FROM work_items WHERE bound_agent_id=?
-               UNION SELECT w.id,w.parent_id,w.goal_id FROM work_items w JOIN up ON w.id IN (up.parent_id,up.goal_id))
+            "WITH RECURSIVE up(id,parent_id) AS (
+               SELECT id,parent_id FROM work_items WHERE bound_agent_id=?
+               UNION SELECT w.id,w.parent_id FROM work_items w JOIN up ON w.id=up.parent_id)
              SELECT w.id FROM up JOIN work_items w ON w.id=up.id
              WHERE w.plan_artifact_json->'$.reviews' IS NOT NULL OR w.plan_artifact_json->'$.whole' IS NOT NULL",
         )?
@@ -560,7 +567,7 @@ fn subject(db: &Connection, id: &str) -> Result<ReviewSubject> {
     let ran: Vec<(String, String)> = db
         .prepare(
             "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
-               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id)
              SELECT w.id,w.title FROM tree JOIN work_items w ON w.id=tree.id
              WHERE (w.id=?1 OR w.lifecycle='completed') AND w.execution_mode<>'wake_bot'
                AND EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id) ORDER BY w.id",
@@ -584,7 +591,7 @@ fn subject(db: &Connection, id: &str) -> Result<ReviewSubject> {
     let authors = db
         .prepare(
             "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
-               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+               SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id)
              SELECT DISTINCT p.provider,p.model FROM tree JOIN work_items w ON w.id=tree.id
              JOIN physical_sessions p ON p.agent_id=w.bound_agent_id ORDER BY 1,2",
         )?
@@ -677,10 +684,11 @@ pub(super) fn coming(db: &Connection, id: &str) -> Result<bool> {
 fn due(db: &Connection) -> Result<Vec<String>> {
     let waiting: Vec<String> = db
         .prepare_cached(&format!(
-            "SELECT w.id FROM work_items w WHERE w.plan_artifact_json IS NOT NULL AND {REQUIRED} AND w.kind='task' AND w.lifecycle='open'
+            "SELECT w.id FROM work_items w WHERE w.plan_artifact_json IS NOT NULL AND {REQUIRED} AND NOT {} AND w.lifecycle='open'
                AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {} AND NOT {}
                AND coalesce((SELECT outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1),'completed')='completed'
              ORDER BY w.id",
+            graph::groups(),
             feed::HELD.0,
             race::IS.0
         ))?

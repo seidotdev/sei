@@ -1,7 +1,7 @@
 //! What turns used. One row per turn, under the ID of its vendor session, so settling a turn
 //! again counts nothing twice.
 use super::{
-    Result, StoreError, StorePool, budget, handoff,
+    Result, StoreError, StorePool, handoff,
     project::{NOW, new_id},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -44,15 +44,7 @@ pub(super) fn record(
             n(usage.calls.map(|calls| calls.waited_ms)),
         ),
     )?;
-    // The ledger of a race is not told of its candidates.
-    let race: Option<String> = tx
-        .query_row(
-            "SELECT parent_id FROM work_items WHERE active_agent_id=? AND parent_id IS NOT NULL",
-            [session.to_string()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    race.map_or(Ok(()), |race| budget::recount(tx, &race))
+    Ok(())
 }
 
 /// A figure no turn can reach is a mistake of whoever sent it, and must not stop the settlement.
@@ -128,7 +120,7 @@ pub(super) fn totals(db: &Connection, of: &UsageQuery) -> Result<Vec<UsageTotal>
         UsageBy::Model => ("NULL", "NULL", "provider,model"),
         // A day of every zone begins at a full or half hour, or 15 minutes from one.
         UsageBy::Day => ("unixepoch(occurred_at)/900*900", "NULL", "1 DESC"),
-        UsageBy::Goal => ("coalesce(w.goal_id,'')", "g.title", "1 DESC"),
+        UsageBy::Goal => ("coalesce(g.id,'')", "g.title", "1 DESC"),
         UsageBy::Purpose => ("purpose", "NULL", "1"),
     };
     let title = title.replace("(PROJECT)", &format!("({PROJECT})"));
@@ -152,7 +144,7 @@ pub(super) fn totals(db: &Connection, of: &UsageQuery) -> Result<Vec<UsageTotal>
         "SELECT CAST({group} AS TEXT),{title},CASE a.kind WHEN 'bot' THEN 'coordination' ELSE 'execution' END,provider,model,count(*),sum(usage_status='missing'),sum(cost_microusd IS NULL),
            coalesce(sum(input_tokens),0),coalesce(sum(cached_tokens),0),coalesce(sum(output_tokens),0),sum(cost_microusd),
            sum(output_tokens) FILTER (WHERE model_ms>0),sum(model_ms) FILTER (WHERE output_tokens IS NOT NULL)
-         FROM usage_attempts u LEFT JOIN agents a ON a.id=u.agent_id LEFT JOIN work_items w ON w.id=u.work_item_id LEFT JOIN work_items g ON g.id=w.goal_id
+         FROM usage_attempts u LEFT JOIN agents a ON a.id=u.agent_id LEFT JOIN work_items w ON w.id=u.work_item_id LEFT JOIN work_items g ON g.id=iif(w.kind='goal',w.id,w.goal_id)
          WHERE (?1 IS NULL OR u.agent_id=?1) AND (?2 IS NULL OR provider=?2)
            AND (?3 IS NULL OR {PROJECT}=?3) AND (?4 IS NULL OR unixepoch(occurred_at)>=?4)
          GROUP BY {by} ORDER BY {order}"

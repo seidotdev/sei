@@ -246,25 +246,28 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
             "SELECT w.id,w.title,w.project_id,w.owner_agent_id,w.bound_agent_id,w.updated_at,w.lifecycle,w.plan_status,
                w.objective_md,w.done_when_md,r.id,r.outcome,
                (SELECT s.result_json->>'$.reason' FROM run_steps s WHERE s.run_id=r.id ORDER BY s.rowid DESC LIMIT 1),
-               EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id) AS split,
+               {split} AS split,
                CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
                iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',
                iif({stopped},w.trigger_config_json,NULL),w.verifier_json->>'$.command',
                (SELECT json_group_array(json_object('work_item_id',f.id,'title',f.title)) FROM json_each(w.work_refs_json,'$.follows') x JOIN work_items f ON f.id=x.value)
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
-             WHERE w.kind='task' AND w.execution_mode<>'wake_bot' AND (
+             WHERE NOT {groups} AND w.execution_mode<>'wake_bot' AND (
                (w.lifecycle='completed' AND w.notify_on_done=1)
                OR (w.lifecycle='open' AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND (
                  (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR {delegated} OR w.origin_role='unknown' OR {from} OR {submitted}
                    OR {holds_up})
-                   AND NOT EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle<>'open'))
+                   AND NOT {ended})
                  OR (w.plan_status='ready' AND NOT {race} AND NOT {unpicked}
                    AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id)
                    AND NOT {held}
-                   AND ({stopped} OR CASE WHEN EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
+                   AND ({stopped} OR CASE WHEN {split}
                      THEN NOT EXISTS(SELECT 1 FROM work_items w2 WHERE w2.parent_id=w.id AND {undone})
                      ELSE coalesce(r.outcome,'') IN ('failed','faulted') OR (r.outcome='completed' AND NOT {goes_on}) OR {missed} END)))))",
+            groups = graph::groups(),
+            split = graph::SPLIT,
+            ended = graph::above_is("p.lifecycle<>'open'"),
             held = HELD.0,
             holds_up = HOLDS_UP,
             missed = MISSED,
@@ -599,7 +602,10 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
 pub(super) fn unchanged(db: &Connection, id: &str, seen: &str) -> Result<()> {
     // Nobody is asked about a Goal, but they can look at what is missing.
     let goal = db
-        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND kind='goal'")?
+        .prepare_cached(&format!(
+            "SELECT 1 FROM work_items w WHERE w.id=? AND w.plan_status<>'draft' AND {}",
+            graph::groups()
+        ))?
         .exists([id])?;
     let version = match goal {
         true => review::seen(db, id)?,

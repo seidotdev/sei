@@ -570,13 +570,14 @@ fn due(tx: &Transaction<'_>, left: bool, lanes: &[Lane]) -> Result<Vec<DueStep>>
     let ready: Vec<(String, String, Option<&'static str>)> = {
         let mut query = tx.prepare(&format!(
             "SELECT s.agent_id,s.phase,w.held_by_member_id IS NOT NULL,
-               w.lifecycle<>'open' OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.lifecycle NOT IN ('open','completing')),
-               w.estop_at IS NOT NULL OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND g.estop_at IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL) OR {}
+               w.lifecycle NOT IN ('open','completing') OR {},
+               {} OR {}
              FROM run_steps s JOIN runs r ON r.id=s.run_id AND r.outcome IS NULL JOIN work_items w ON w.id=r.task_id
              WHERE s.ended_at IS NULL AND ((s.phase='sleeping' AND s.next_wake_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND NOT {})
                OR (?1 AND s.phase='pending'))
              ORDER BY NOT EXISTS(SELECT 1 FROM delegations d WHERE d.by_run=r.id OR d.work_item_id=w.id),s.next_wake_at,s.agent_id LIMIT ?2",
+            super::graph::above_is("p.lifecycle NOT IN ('open','completing')"),
+            super::estop::OF_WORK,
             super::estop::PAUSED.0,
             held()
         ))?;

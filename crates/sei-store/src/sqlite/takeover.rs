@@ -16,7 +16,7 @@ fn of(db: &Connection, target: &str) -> Result<Of> {
     let mut found: Vec<Of> = db
         .prepare_cached(
             "SELECT id,cancel_at IS NOT NULL,held_ref,held_by_member_id IS NOT NULL,held_seq FROM work_items
-             WHERE kind='task' AND lifecycle='open' AND bound_agent_id IS NOT NULL AND ?1 IN (id,bound_agent_id)",
+             WHERE lifecycle IN ('open','completing') AND bound_agent_id IS NOT NULL AND ?1 IN (id,bound_agent_id)",
         )?
         .query_map([target], |r| {
             Ok(Of { task: r.get(0)?, cancelling: r.get(1)?, held_ref: r.get(2)?, held: r.get(3)?, since: r.get(4)? })

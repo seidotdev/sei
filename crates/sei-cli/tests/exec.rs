@@ -2331,7 +2331,10 @@ fn a_lost_thread_is_explained_and_rebuilt_only_when_asked() {
     let down = r#"{"message":"offline","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}"#;
     let (code, said) = resume(&format!("fake:error {down}"), &[]);
     assert_eq!(code, 1);
-    assert!(said.contains("offline. The native session is kept"), "{said}");
+    assert!(
+        said.contains("offline. The native session is kept"),
+        "{said}"
+    );
     run_stop(dir.path(), &session);
     let (code, said) = resume("fake:edit again", &[]);
     assert_eq!(code, 0, "{said}");

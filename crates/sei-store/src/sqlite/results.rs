@@ -38,8 +38,7 @@ pub(super) const HEARD: &str = "EXISTS(SELECT 1 FROM agent_queue_items q
 /// `w` and all that it is a part of or for are shared, and so is its project `p`.
 pub(super) const OPEN: &str = "p.deleted_at IS NULL AND p.default_visibility='project_shared'
     AND NOT EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id
-      UNION SELECT x.parent_id FROM up JOIN work_items x ON x.id=up.id WHERE x.parent_id IS NOT NULL
-      UNION SELECT x.goal_id FROM up JOIN work_items x ON x.id=up.id WHERE x.goal_id IS NOT NULL)
+      UNION SELECT coalesce(x.parent_id,x.goal_id) FROM up JOIN work_items x ON x.id=up.id WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL)
     SELECT 1 FROM up JOIN work_items x ON x.id=up.id WHERE x.visibility<>'project_shared' OR x.origin_role<>'owner')";
 
 /// The user says that what the Task `of` delivered is wrong.
@@ -55,7 +54,7 @@ pub(super) fn rejected(of: &str) -> String {
 pub(super) fn gone(db: &Connection, id: &str) -> Result<Vec<(String, String)>> {
     let mut query = db.prepare_cached(
         "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
-           SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+           SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id)
          SELECT x.value->>'$.artifact_id' || '@' || (x.value->>'$.version'),
            concat_ws(' ',nullif(x.value->>'$.state','submitted'),x.value->>'$.gone') FROM tree JOIN work_items w ON w.id=tree.id,
            json_each(w.artifacts_json) x WHERE (x.value->>'$.state'='rejected' OR x.value->>'$.gone' IS NOT NULL) ORDER BY 1",

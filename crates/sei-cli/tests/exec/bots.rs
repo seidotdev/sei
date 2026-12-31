@@ -225,7 +225,8 @@ fn a_bot_has_no_files_answers_and_only_suggests_where_it_is_bound() {
             .unwrap()
             .contains("prompt:fake:hang")
     });
-    assert!(good(&["bot", "pause", "reader"]).contains(&format!("stopped {id}")));
+    let own = id.replace("agt_", "ses_");
+    assert!(good(&["bot", "pause", "reader"]).contains(&format!("stopped {own}")));
     assert!(!client.wait().unwrap().success());
     let why = bad(&["bot", "send", "reader", "hello fake:edit"]);
     assert!(why.contains("paused"), "{why}");

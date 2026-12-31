@@ -32,8 +32,8 @@ const AT_ONCE: i64 = 20;
 /// In bytes.
 const ABOUT: usize = 200;
 
-const BROKE: &str = "EXISTS(SELECT 1 FROM budget_ledgers b JOIN work_items w ON w.id=d.work_item_id
-    WHERE b.scope_kind='work_item' AND b.scope_id IN (w.id,w.goal_id) AND b.spent_microusd>=b.limit_microusd)";
+const BROKE: &str = "EXISTS(SELECT 1 FROM budget_ledgers b
+    WHERE b.scope_kind='work_item' AND b.scope_id IN (WITH RECURSIVE up(id) AS (SELECT d.work_item_id UNION SELECT coalesce(x.parent_id,x.goal_id) FROM work_items x JOIN up ON x.id=up.id WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL) SELECT id FROM up) AND b.spent_microusd>=b.limit_microusd)";
 
 /// What `d` looks at. A time or the end of the work names nothing but the work itself.
 const OBJECT: &str = "CASE d.watch_json->>'$.condition.kind' WHEN 'event' THEN d.watch_json->>'$.condition.channel'||' '||(d.watch_json->>'$.condition.thread')

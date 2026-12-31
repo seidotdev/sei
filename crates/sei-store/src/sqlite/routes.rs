@@ -226,10 +226,7 @@ fn run_on(
     let bot = bots::speaking(tx, &turn.to_string())?;
     let id = task.to_string();
     let refused = [
-        (
-            "w.kind<>'task' OR w.lifecycle<>'open'",
-            "this Task is closed",
-        ),
+        ("w.lifecycle<>'open'", "this Task is closed"),
         (
             "w.held_by_member_id IS NOT NULL",
             "the user has taken it over; what it runs on is theirs to say",

@@ -81,7 +81,7 @@ pub(super) fn set(
         return Ok(());
     }
     let ordinary = [(
-        "w.kind<>'task' OR w.execution_mode='wake_bot' OR w.parent_id IS NOT NULL",
+        "w.kind<>'task' OR w.execution_mode='wake_bot' OR w.parent_id IS NOT w.goal_id",
         "only a Task that is no part of another and delivers something can be carried out like this",
     )];
     if let Some(why) = against(tx, task, &ordinary)? {

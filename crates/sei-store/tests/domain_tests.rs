@@ -2578,8 +2578,8 @@ fn dispatch_rechecks_the_active_task_binding_and_attempt() {
     db.execute("INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at) VALUES(?,'goal','owner','stop control','now','now')",[goal]).unwrap();
     db.execute("UPDATE agents SET goal_id=? WHERE id=?", (goal, session))
         .unwrap();
-    db.execute("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,bound_agent_id,active_agent_id,goal_id,title,created_at,updated_at)
-        VALUES(?,'task','owner',?,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',?,?,?,'task','now','now')",(task,A,session,session,goal)).unwrap();
+    db.execute("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,bound_agent_id,active_agent_id,parent_id,goal_id,title,created_at,updated_at)
+        VALUES(?1,'task','owner',?2,'prj_01ARZ3NDEKTSV4RRFFQ69G5FAV',?3,?3,?4,?4,'task','now','now')",(task,A,session,goal)).unwrap();
     db.execute("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,admitted_at)
         VALUES('run_current',?,1,'{}','go',?,'owner','digest','now')",(task,session)).unwrap();
     db.execute("INSERT INTO run_attempts(run_id,attempt_no,physical_session_id,generation,reason,started_at)

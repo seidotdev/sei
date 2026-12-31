@@ -371,7 +371,7 @@ fn choose(tx: &Transaction<'_>, session: AgentId, choice: &Choice) -> Result<()>
     }
     tx.execute(
         "UPDATE work_items SET way_json=json_set(coalesce(way_json,'{}'),'$.fixed',json('true'))
-         WHERE bound_agent_id=? AND kind='task' AND lifecycle='open'",
+         WHERE bound_agent_id=? AND lifecycle IN ('open','completing')",
         [&id],
     )?;
     moved(tx, &id, choice)

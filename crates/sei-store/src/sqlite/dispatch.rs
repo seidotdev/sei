@@ -158,16 +158,16 @@ pub(super) fn require_current_task(
     if let Some(task) = &target.task {
         let generation = i64::try_from(task.generation.get()).map_err(|_| StoreError::Conflict)?;
         let attempt = i64::try_from(task.attempt_no.get()).map_err(|_| StoreError::Conflict)?;
-        let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM work_items w JOIN runs r ON r.task_id=w.id
+        let current: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM work_items w JOIN runs r ON r.task_id=w.id
             JOIN run_attempts ra ON ra.run_id=r.id AND ra.attempt_no=r.attempt_no
-            WHERE NOT EXISTS (SELECT 1 FROM work_items goal WHERE goal.id=w.goal_id AND goal.estop_at IS NOT NULL)
+            WHERE NOT ({})
               AND NOT EXISTS (SELECT 1 FROM projects z WHERE z.id=w.project_id AND z.paused_at IS NOT NULL)
-              AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.work_item_id=w.goal_id AND g.status='pending' AND g.payload_json->>'$.duty_id' IS NULL)
+              AND NOT EXISTS ({} SELECT 1 FROM up JOIN gates g ON g.work_item_id=up.id JOIN work_items p ON p.id=up.id WHERE p.id<>w.id AND p.kind='goal' AND g.status='pending' AND g.payload_json->>'$.duty_id' IS NULL)
               AND w.held_by_member_id IS NULL AND w.blocked_by IS NULL AND w.plan_status='ready'
-              AND w.id=?1 AND w.active_agent_id=?2 AND w.bound_agent_id=?2 AND w.lifecycle='open' AND r.agent_id=?2
+              AND w.id=?1 AND w.active_agent_id=?2 AND w.bound_agent_id=?2 AND w.lifecycle IN ('open','completing') AND r.agent_id=?2
               AND r.id=?3 AND r.generation=?4 AND ra.generation=r.generation AND r.attempt_no=?5 AND ra.physical_session_id=?6
               AND r.outcome IS NULL AND r.ended_at IS NULL AND ra.ended_at IS NULL
-              AND NOT EXISTS(SELECT 1 FROM work_items other WHERE other.active_agent_id=?2 AND other.id<>w.id))",
+              AND NOT EXISTS(SELECT 1 FROM work_items other WHERE other.active_agent_id=?2 AND other.id<>w.id))", super::estop::OF_WORK, super::graph::UP),
             params![task.task_id.to_string(),agent,task.run_id,generation,attempt,binding], |r|r.get(0))?;
         if !current {
             return Err(StoreError::Conflict);

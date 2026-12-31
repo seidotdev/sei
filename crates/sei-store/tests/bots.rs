@@ -2466,7 +2466,7 @@ fn a_suggestion_settles_exactly_what_it_is_about_without_a_word() {
     let goal = s.goal("over");
     let over = "UPDATE work_items SET lifecycle='completed' WHERE id=?";
     s.db().execute(over, [goal.to_string()]).unwrap();
-    let its = "UPDATE work_items SET goal_id=? WHERE id=?";
+    let its = "UPDATE work_items SET parent_id=?1,goal_id=?1 WHERE id=?2";
     (s.db().execute(its, [goal.to_string(), lost.to_string()])).unwrap();
     s.end(&turn, Outcome::Succeeded);
     s.settles(&turn);
@@ -3612,8 +3612,10 @@ fn connector_channel_binding_dedupes_delivery_key_and_handles_chunked_effect_out
     s.accept(task).unwrap();
     let goal = s.goal("Support");
     let ids = [&goal.to_string(), &task.to_string()];
-    (s.db()
-        .execute("UPDATE work_items SET goal_id=?1 WHERE id=?2", ids))
+    (s.db().execute(
+        "UPDATE work_items SET parent_id=?1,goal_id=?1 WHERE id=?2",
+        ids,
+    ))
     .unwrap();
     let run = s.run_in(task, "r1", s.sandbox()).unwrap();
     let turn = run.session.physical_session_id;
@@ -7963,10 +7965,8 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
 
     assert!(why(plan(work, far)).contains("every project"));
     assert!(why(plan(work, session)).contains("no such Bot"));
-    assert!(why(plan(part, two)).contains("goes with its Task"));
-    assert!(
-        why(plan(closed, two)).contains("goes with its Task") || leads(closed) != two.to_string()
-    );
+    let only: Vec<_> = plan(part, two).unwrap().moves;
+    assert_eq!((only.len(), &only[0].id), (1, &part.to_string()));
     s.change("pause", two, BotChange::Pause).unwrap();
     assert!(why(plan(work, two)).contains("paused"));
     s.change("resume", two, BotChange::Resume).unwrap();
@@ -7989,7 +7989,8 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
         [work, part, extra].map(leads),
         [(); 3].map(|()| two.to_string())
     );
-    assert_ne!(leads(closed), two.to_string(), "that is over");
+    // Whoever leads it now also has what is over: only its runs say who it was then.
+    assert_eq!(leads(closed), two.to_string());
     assert_eq!(block_on(s.pool.lead_of(session)).unwrap(), Some(two));
     let woken = s.wakes().unwrap();
     assert!(!woken.is_empty() && woken.iter().all(|wake| wake.lead == two));
@@ -8036,9 +8037,8 @@ fn another_bot_leads_all_of_a_task_or_goal_and_no_permission_goes_along() {
     assert!(why(plan(check, one)).contains("with its Goal"));
     let to_one = plan(goal, one).unwrap();
     assert_eq!((to_one.from, to_one.moves.len()), (Some(coordinator), 3));
-    let mut stays = [work, part, extra].map(|id| id.to_string());
-    stays.sort();
-    assert_eq!(to_one.stays, stays);
+    // One line for what somebody named a Bot for. Its parts go on with it.
+    assert_eq!(to_one.stays, [work.to_string()]);
     lead("goal", goal, one, &to_one.seen).unwrap();
     assert_eq!(
         [goal, check, member].map(leads),
@@ -8140,9 +8140,9 @@ fn a_task_can_say_something_else_and_every_run_keeps_what_it_began_with() {
         verify: Some(json!({ "command": "true", "repair_attempts": 0 })),
         ..Wording::default()
     };
-    for (key, item) in [("v1", goal), ("v2", check)] {
-        assert!(why(s.set(key, item, edit(verify.clone()))).contains("check of its own"));
-    }
+    // A Goal is checked as a Task is. What only looks is not.
+    s.set("v1", goal, edit(verify.clone())).unwrap();
+    assert!(why(s.set("v2", check, edit(verify))).contains("check of its own"));
 }
 
 #[test]
@@ -13451,8 +13451,9 @@ mod forest {
             };
             block_on((s.pool).delegate(turn.physical_session_id, key, &look)).unwrap();
         };
-        let add =
-            |head, facts| block_on((s.pool).append_turn(turn.physical_session_id, head, vec![facts]));
+        let add = |head, facts| {
+            block_on((s.pool).append_turn(turn.physical_session_id, head, vec![facts]))
+        };
         let head = block_on(s.pool.stream_head(turn.session_id.agent())).unwrap();
         // The Worker does not know of the note.
         ask("a");
@@ -13611,9 +13612,6 @@ mod forest {
         let lead = view_of(&s, id).bot_id.unwrap();
         s.hangs(new, lead);
         assert_eq!(view_of(&s, id).runs.len(), 2);
-        // Nor can it be given to anybody else but by that.
-        let sql = format!("UPDATE work_items SET bound_agent_id='{old}' WHERE id='{id}'");
-        s.db().execute_batch(&sql).unwrap_err();
     }
 }
 
@@ -13777,12 +13775,9 @@ mod handed {
         s.approve(c).unwrap();
         s.stops(&second.session, "b1", Outcome::Succeeded);
         let third = s.run_in(c, "c", s.sandbox()).unwrap();
-        // All three are Tasks of their own. Nobody is a part of another.
-        assert!(
-            [a, b, c]
-                .iter()
-                .all(|id| view_of(&s, *id).parent_id.is_none())
-        );
+        // All three stand beside each other. Nobody is a part of another.
+        let within = |id| (view_of(&s, id).parent_id, view_of(&s, id).goal_id);
+        assert!([a, b, c].map(within).iter().all(|(up, goal)| up == goal));
         assert!(why(s.set("ring", c, waits_for(&[a], &[]))).contains("wait"));
         s.says(&third.session, "The lock is held for too long.");
         s.stops(&third.session, "c1", Outcome::Succeeded);
@@ -18491,5 +18486,347 @@ mod talk {
             .unwrap();
         assert_eq!(s.to_answer(), []);
         assert_eq!(s.state(&question), "no_budget");
+    }
+}
+
+/// Work is one forest: what each thing is a part of, who leads it, and what it waits for.
+mod graph {
+    use super::*;
+
+    impl Space {
+        fn led_by(&self, id: WorkItemId) -> String {
+            let sql = "SELECT owner_agent_id FROM work_items WHERE id=?";
+            self.db()
+                .query_row(sql, [id.to_string()], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn bot(&self, slug: &str) -> AgentId {
+            let id = self.create(&draft(slug, &[self.a])).unwrap().id;
+            self.change(&format!("harness {slug}"), id, BotChange::Choose(codex()))
+                .unwrap();
+            id
+        }
+
+        fn hands(&self, id: WorkItemId, to: AgentId) -> sei_types::store::HandOver {
+            let plan = block_on(self.pool.led_by(id, to)).unwrap();
+            let (key, seen) = (ulid::Ulid::generate().to_string(), plan.seen.clone());
+            self.set(&key, id, WorkItemChange::Lead { to, seen })
+                .unwrap();
+            plan
+        }
+
+        fn piece(&self, of: WorkItemId, key: &str) -> WorkItemId {
+            self.add(&WorkItemDraft {
+                parent_id: Some(of),
+                no_review: true,
+                ..task(self, key)
+            })
+        }
+
+        fn inner(&self, of: WorkItemId, key: &str) -> WorkItemId {
+            self.add(&WorkItemDraft {
+                kind: WorkItemKind::Goal,
+                parent_id: Some(of),
+                ..task(self, key)
+            })
+        }
+
+        fn needs(&self, key: &str, id: WorkItemId, on: WorkItemId) -> Answer<()> {
+            self.set(key, id, update(vec![on], None, None))
+        }
+
+        fn lifecycle(&self, id: WorkItemId) -> String {
+            view_of(self, id).lifecycle
+        }
+    }
+
+    fn update(
+        depends_on: Vec<WorkItemId>,
+        goal_id: Option<WorkItemId>,
+        budget: Option<sei_types::policy::Budget>,
+    ) -> WorkItemChange {
+        WorkItemChange::Update {
+            uses: vec![],
+            not_uses: vec![],
+            share_results: None,
+            depends_on,
+            not_depends_on: vec![],
+            goal_id,
+            max_open: None,
+            max_drafts: None,
+            budget,
+        }
+    }
+
+    #[test]
+    fn a_part_follows_the_lead_above_it_until_somebody_names_one_for_it() {
+        let s = space();
+        let a = s.coordinator();
+        let [b, x, y] = ["bee", "ex", "why"].map(|slug| s.bot(slug));
+        let g = s.goal("G");
+        let (t, h, k) = (s.piece(g, "T"), s.piece(g, "H"), s.piece(g, "K"));
+        // The same Bot as above, but by name.
+        assert_eq!(s.hands(h, a).moves.len(), 1);
+        s.hands(k, b);
+        let deep = s.inner(g, "deep");
+        let (t1, h1, k1, d1) = (
+            s.piece(t, "T1"),
+            s.piece(h, "H1"),
+            s.piece(k, "K1"),
+            s.piece(deep, "D1"),
+        );
+        let leads = |all: &[WorkItemId]| all.iter().map(|id| s.led_by(*id)).collect::<Vec<_>>();
+        let by = |bot: AgentId, n: usize| vec![bot.to_string(); n];
+
+        let plan = s.hands(g, x);
+        assert_eq!(leads(&[g, t, t1, deep, d1]), by(x, 5));
+        assert_eq!(leads(&[h, h1]), by(a, 2), "named, though it was the same");
+        assert_eq!(leads(&[k, k1]), by(b, 2));
+        assert_eq!(plan.moves.len(), 5);
+        let mut kept = [h, k].map(|id| id.to_string());
+        kept.sort();
+        assert_eq!(plan.stays, kept, "only where each of these begins");
+
+        // Any of them can go to another by itself, and what comes later follows it.
+        s.hands(t, y);
+        assert_eq!(leads(&[t, t1, s.piece(t, "T2")]), by(y, 3));
+        assert_eq!(leads(&[g, deep, d1]), by(x, 3));
+        // Five in a row, each another one.
+        let e = s.bot("ee");
+        s.hands(t1, b);
+        let t11 = s.piece(t1, "T11");
+        s.hands(t11, e);
+        assert_eq!(
+            leads(&[g, t, t1, t11]),
+            [x, y, b, e].map(|id| id.to_string())
+        );
+        // What it waits for does not matter to that.
+        s.needs("across", h1, d1).unwrap();
+        s.hands(deep, b);
+        assert_eq!(leads(&[h1, d1]), [a, b].map(|id| id.to_string()));
+    }
+
+    #[test]
+    fn a_goal_that_nobody_split_up_runs_itself_and_only_a_person_accepts_it() {
+        let s = space();
+        s.coordinator();
+        let top = s.goal("Top");
+        let own = s.inner(top, "Own");
+        s.runs(own, "r1", Outcome::Failed);
+        s.runs(own, "r2", Outcome::Succeeded);
+        assert_eq!(s.lifecycle(own), "open", "it asks");
+        let card = s.card(own);
+        assert_eq!(card.kind, "review");
+        let done = |key: &str, id: WorkItemId| {
+            block_on(s.pool.answer_task(
+                None,
+                key,
+                id,
+                &WorkItemChange::Complete,
+                &s.card(id).version,
+            ))
+        };
+        done("own", own).unwrap();
+        assert_eq!(s.lifecycle(own), "completed");
+
+        // Split up, it only says whether all of it is there.
+        let other = s.inner(top, "Other");
+        let run = s.run(other, "o1").unwrap();
+        let early = WorkItemDraft {
+            parent_id: Some(other),
+            ..task(&s, "early")
+        };
+        let early = block_on(s.pool.create_work_item(&StoreCaller::Host, &early));
+        assert!(why(early.map(|_| ())).contains("under way"));
+        s.ran(run, Outcome::Succeeded);
+        let part = s.piece(other, "part");
+        assert!(why(s.run(other, "o2").map(|_| ())).contains("split up"));
+        let no = why(s.set("half", other, WorkItemChange::Complete));
+        assert!(no.contains("still open"), "{no}");
+        s.runs(part, "p1", Outcome::Succeeded);
+        assert_eq!(s.lifecycle(part), "completed");
+        assert_eq!(s.lifecycle(other), "open");
+        // It is in the way of the one above until it is over.
+        assert!(why(s.set("top", top, WorkItemChange::Complete)).len() > 1);
+        let endless = s.add(&WorkItemDraft {
+            kind: WorkItemKind::Goal,
+            ongoing: true,
+            ..task(&s, "Endless")
+        });
+        assert!(why(s.run(endless, "e1").map(|_| ())).contains("without an end"));
+    }
+
+    #[test]
+    fn what_limits_or_stops_a_goal_holds_for_all_that_is_below_it() {
+        let s = space();
+        s.coordinator();
+        let top = s.goal("Top");
+        let mid = s.inner(top, "Mid");
+        let beside = s.inner(top, "Beside");
+        let (low, other) = (
+            // The stopped one is not the nearest Goal of either.
+            s.piece(s.inner(mid, "Low"), "Lowest"),
+            s.piece(beside, "Other"),
+        );
+        let check = s.add(&WorkItemDraft {
+            check: Some(Default::default()),
+            goal_id: Some(s.inner(mid, "Watched")),
+            ..task(&s, "check")
+        });
+        let stop = StopScope::Goal { goal_id: mid };
+        block_on(s.pool.stop(&StoreCaller::Host, "stop", stop)).unwrap();
+        assert!(why(s.run(low, "l1").map(|_| ())).contains("stop"));
+        assert!(why(s.set("look", check, WorkItemChange::Look)).contains("stop"));
+        s.runs(other, "o1", Outcome::Succeeded);
+        let sql = "UPDATE work_items SET estop_at=NULL WHERE id=?";
+        s.db().execute(sql, [mid.to_string()]).unwrap();
+
+        let few = sei_types::policy::Budget {
+            max_tokens_per_task: Some(10),
+            ..Default::default()
+        };
+        s.set("few", top, update(vec![], None, Some(few))).unwrap();
+        let run = s.run(low, "l2").unwrap();
+        let used = |attempt: &str| {
+            s.db()
+                .execute(
+                    "INSERT INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,input_tokens,usage_status,occurred_at)
+                     VALUES(?,?,?,'codex','x',20,'reported','2026-12-31T00:00:00.000Z')",
+                    [attempt, &run.session.session_id.agent().to_string(), &low.to_string()],
+                )
+                .unwrap()
+        };
+        used("one");
+        let counts = |id: WorkItemId| -> i64 {
+            let sql = "SELECT count(*) FROM usage_scopes WHERE scope_id=? AND attempt_id='one'";
+            s.db()
+                .query_row(sql, [id.to_string()], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!([top, mid, low, beside].map(counts), [1, 1, 1, 0]);
+        s.ran(run, Outcome::Succeeded);
+        let late = s.piece(beside, "Late");
+        assert!(matches!(
+            s.run(late, "late"),
+            Err(sei_types::error::SeiError {
+                code: ErrorCode::BudgetExceeded,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_task_becomes_a_goal_and_keeps_all_that_it_has() {
+        let s = space();
+        s.coordinator();
+        let (one, after, other) = (
+            s.add(&task(&s, "one")),
+            s.add(&task(&s, "after")),
+            s.add(&task(&s, "other")),
+        );
+        s.needs("needs one", after, one).unwrap();
+        s.needs("needs other", one, other).unwrap();
+        s.runs(other, "before", Outcome::Succeeded);
+        s.set("done", other, WorkItemChange::Complete).unwrap();
+        let run = s.run(one, "r1").unwrap();
+        // Also while it runs. What was asked for then is what this run is held against.
+        s.set("up", one, WorkItemChange::Promote).unwrap();
+        let now = view_of(&s, one);
+        assert_eq!((now.kind.as_str(), now.revision), ("goal", 2));
+        assert_eq!((now.runs.len(), now.runs[0].task_revision), (1, 1));
+        assert!(why(s.set("twice", one, WorkItemChange::Promote)).contains("already"));
+        s.ran(run, Outcome::Succeeded);
+        assert_eq!(s.lifecycle(one), "open");
+        let part = s.piece(one, "part");
+        // Whoever leads what waits for it looks at that again, once.
+        s.piece(one, "more");
+        let sql = "SELECT count(*) FROM coordination_duties WHERE work_item_id=? AND wake_reason LIKE '%was split up%'";
+        let told: i64 = (s.db().query_row(sql, [after.to_string()], |r| r.get(0))).unwrap();
+        assert_eq!(told, 1);
+        assert!(why(s.run(after, "a1").map(|_| ())).len() > 1, "it waits on");
+        // It cannot go on without an end while others wait for that end.
+        let endless = Wording {
+            ongoing: Some(true),
+            ..Wording::default()
+        };
+        assert!(why(s.set("endless", one, WorkItemChange::Edit(endless))).contains("waits for it"));
+        // Neither may its part wait for what waits for all of it.
+        assert!(why(s.needs("loop", part, after)).contains("neither could ever finish"));
+        s.runs(part, "p1", Outcome::Succeeded);
+
+        let run = s.run(after, "a2");
+        assert!(run.is_err(), "all of it was not accepted yet");
+        let race = WorkItemDraft {
+            check: None,
+            ..task(&s, "nightly")
+        };
+        let nightly = s.add(&race);
+        let sql = "UPDATE work_items SET trigger_kind='once',next_run_at='2099-01-01T00:00:00.000Z' WHERE id=?";
+        s.db().execute(sql, [nightly.to_string()]).unwrap();
+        assert!(why(s.set("clock", nightly, WorkItemChange::Promote)).contains("runs by itself"));
+    }
+
+    #[test]
+    fn what_goes_on_from_a_task_stays_with_its_lead_and_is_named_only_where_that_differs() {
+        let s = space();
+        s.coordinator();
+        let (b, x) = (s.bot("bee"), s.bot("ex"));
+        let g = s.goal("G");
+        let (t, h) = (s.piece(g, "T"), s.piece(g, "H"));
+        s.hands(h, b);
+        let next = |from: WorkItemId, key: &str| {
+            s.runs(from, &format!("run {key}"), Outcome::Succeeded);
+            s.add(&WorkItemDraft {
+                goal_id: Some(g),
+                goes_on: Some(sei_types::store::GoOnFrom {
+                    task: from,
+                    apart: true,
+                    same: false,
+                }),
+                ..task(&s, key)
+            })
+        };
+        let (t2, h2) = (next(t, "T2"), next(h, "H2"));
+        assert_eq!(s.led_by(h2), b.to_string());
+        s.hands(g, x);
+        assert_eq!(
+            [t2, h2].map(|id| s.led_by(id)),
+            [x, b].map(|id| id.to_string())
+        );
+    }
+
+    #[test]
+    fn a_tree_moves_whole_or_not_at_all() {
+        let s = space();
+        s.coordinator();
+        let (from, to) = (s.goal("From"), s.goal("To"));
+        let unit = s.piece(from, "unit");
+        let low = s.piece(unit, "low");
+        let there = s.piece(to, "there");
+        let goes = |goal: WorkItemId| update(vec![], Some(goal), None);
+        let x = s.bot("ex");
+        s.hands(to, x);
+        s.set("go", unit, goes(to)).unwrap();
+        for id in [unit, low] {
+            assert_eq!(view_of(&s, id).goal_id, Some(to.to_string()));
+            assert_eq!(
+                s.led_by(id),
+                x.to_string(),
+                "it follows whoever leads it there"
+            );
+        }
+        assert!(why(s.set("part", low, goes(from))).len() > 1);
+        // `from` itself can go into the other one, but not into what is in it.
+        s.set("nest", from, goes(to)).unwrap();
+        assert!(why(s.set("round", to, goes(from))).contains("part of itself"));
+        // Its Tasks have places there of their own, and what it waits for cannot be what it is in.
+        assert!(why(s.needs("above", there, to)).contains("neither could ever finish"));
+        assert_eq!(view_of(&s, unit).goal_id, Some(to.to_string()));
+        // Nor can it be moved into what it waits for.
+        let waits = s.add(&task(&s, "waits"));
+        s.needs("waits-on", waits, to).unwrap();
+        assert!(why(s.set("in", waits, goes(to))).contains("could ever finish"));
+        assert_eq!(view_of(&s, waits).goal_id, None);
     }
 }

@@ -18,8 +18,8 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
     ];
     if new.verify.is_some() {
         reasons.push((
-            "w.kind='goal' OR w.execution_mode='wake_bot'",
-            "only a Task that delivers something has a check of its own",
+            "w.execution_mode='wake_bot' OR (w.kind='goal' AND coalesce(w.plan_artifact_json->>'$.ongoing',0))",
+            "only what delivers something has a check of its own",
         ));
     }
     if new.verify.is_some() {
@@ -30,6 +30,14 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
             "w.kind<>'goal' OR w.lifecycle<>'open'",
             "only an open Goal can go on without an end",
         ));
+        if new.ongoing == Some(true) {
+            reasons.push((
+                "EXISTS(SELECT 1 FROM work_item_edges e WHERE w.id IN (e.task_id,e.depends_on_id))",
+                "it waits for something, or something waits for it, and what goes on without an end does neither: \
+                 first let those wait for a Task or a Goal in it that ends, with `sei tasks update`",
+            ));
+            reasons.push(graph::RUNNING);
+        }
     }
     if new.review.is_some() {
         reasons.push((
@@ -83,9 +91,47 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
     }
     if asks {
         duties::changed(tx, id, "whether it needs a review")?;
-        graph::settle_task(tx, id)?;
+        graph::settle(tx, id)?;
     }
     Ok(())
+}
+
+/// The Task is a Goal from now on. Its Session, its runs, and what it waits for or what waits for it stay.
+pub(super) fn promote(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let cancelling = graph::cancelling("w.id");
+    let race = "a race and its candidates stay Tasks; pick one first";
+    let reasons = [
+        ("w.kind='goal'", "it is a Goal already"),
+        (
+            "w.execution_mode='wake_bot'",
+            "a check delivers nothing, so it is no Goal",
+        ),
+        ("w.lifecycle<>'open'", "it is closed"),
+        (cancelling.as_str(), graph::CANCELLING),
+        (race::IS.0, race),
+        (race::UNPICKED.0, race),
+        ways::APART,
+        (
+            ways::IS,
+            "a Task that only looks into something stays that; make a Goal of its own",
+        ),
+        (
+            "w.trigger_kind<>'none' OR w.trigger_config_json IS NOT NULL",
+            "it runs by itself, and a Goal does not: take that away first, with `sei tasks schedule --off`",
+        ),
+    ];
+    if let Some(why) = against(tx, id, &reasons)? {
+        return Err(StoreError::CannotRun(why));
+    }
+    tx.execute(
+        &format!("UPDATE work_items SET kind='goal',review=1,revision=revision+1,updated_at={NOW} WHERE id=?"),
+        [id],
+    )?;
+    duties::changed(
+        tx,
+        id,
+        "it is a Goal now, and can have Tasks and Goals of its own",
+    )
 }
 
 fn reworded(tx: &Transaction<'_>, id: &str, says: bool, ends: bool) -> Result<()> {

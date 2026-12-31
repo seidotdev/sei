@@ -2180,9 +2180,9 @@ pub struct WorkItemDraft {
     pub idempotency_key: String,
     pub kind: crate::schema::WorkItemKind,
     pub project_id: crate::id::ProjectId,
-    /// A Task with children only groups them; it never runs itself.
+    /// The Task or the Goal that it is a part of. What has parts never runs itself.
     pub parent_id: Option<crate::id::WorkItemId>,
-    /// Children always have the Goal of their parent.
+    /// The Goal that it stands in, if it is no part of a Task there. Of a check: the Goal it is for.
     pub goal_id: Option<crate::id::WorkItemId>,
     pub title: String,
     pub objective: Option<String>,
@@ -2613,6 +2613,9 @@ pub enum WorkItemChange {
     End,
     /// It says something else from its next run on.
     Edit(Wording),
+    /// A Task is a Goal from now on: it can have Tasks and Goals of its own, and only a person completes
+    /// it. All that it has stays.
+    Promote,
     /// Another Bot leads it from now on, if what the person was shown still holds.
     Lead {
         to: crate::id::AgentId,
@@ -2648,7 +2651,7 @@ pub struct HandOver {
     pub to: crate::id::AgentId,
     /// What it would lead. Empty if it does already.
     pub moves: Vec<HandedOver>,
-    /// Tasks of the Goal that yet another Bot leads, and goes on to lead.
+    /// What somebody named a Bot for goes on with that Bot, and so does all that is below it.
     pub stays: Vec<String>,
     /// Stands for all of this, but not for how far it is right now.
     pub seen: String,

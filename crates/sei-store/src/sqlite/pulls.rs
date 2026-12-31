@@ -744,7 +744,7 @@ fn follow(tx: &Transaction<'_>, task: WorkItemId, on: bool) -> Result<()> {
     let task = task.to_string();
     let changed = tx.execute(
         &format!(
-            "UPDATE work_items SET follows_pull=?2,updated_at={NOW} WHERE id=?1 AND kind='task'"
+            "UPDATE work_items SET follows_pull=?2,updated_at={NOW} WHERE id=?1 AND execution_mode<>'wake_bot'"
         ),
         (&task, on),
     )?;

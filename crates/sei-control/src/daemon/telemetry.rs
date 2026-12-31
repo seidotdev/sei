@@ -704,6 +704,7 @@ fn action(method: &str) -> Option<&'static str> {
         | "work_item.edit"
         | "work_item.follow_pull"
         | "work_item.lead"
+        | "work_item.promote"
         | "work_item.run_again"
         | "work_item.schedule"
         | "work_item.update" => "work",

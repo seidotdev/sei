@@ -262,7 +262,8 @@ pub(super) async fn send_with(
         Some(_) => Some(shared.loans.items.lock().await),
         None => None,
     };
-    let entry = (shared.store.enqueue_about(&input, &said).await).map_err(|e| explain(e, CANNOT_CONTINUE))?;
+    let entry = (shared.store.enqueue_about(&input, &said).await)
+        .map_err(|e| explain(e, CANNOT_CONTINUE))?;
     if let Some((items, lease)) = lent.as_mut().zip(lease) {
         items.insert(entry.queue_item_id, lease);
     }

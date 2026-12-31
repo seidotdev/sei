@@ -20,9 +20,10 @@ const RELEASE: &str = "estop.release";
 pub(super) const WHY: &str = "an emergency stop is in force; see `sei estop --status`";
 /// The whole Space is stopped.
 pub(super) const SPACE: &str = "EXISTS(SELECT 1 FROM space_state WHERE estop_at IS NOT NULL)";
-/// The agent `a` works on a Task whose Goal is stopped.
-const OF_GOAL: &str = "EXISTS(SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
-    WHERE a.id IN (w.active_agent_id,w.bound_agent_id) AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL))";
+/// The agent `a` works on something that is stopped, or is a part of what is.
+const OF_GOAL: &str = "EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id FROM work_items w WHERE a.id IN (w.active_agent_id,w.bound_agent_id)
+      UNION SELECT coalesce(x.parent_id,x.goal_id) FROM work_items x JOIN up ON x.id=up.id WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL)
+    SELECT 1 FROM up JOIN work_items p ON p.id=up.id WHERE p.estop_at IS NOT NULL)";
 /// The project of the Task or Goal `w` is paused.
 pub(super) const PAUSED: (&str, &str) = (
     "EXISTS(SELECT 1 FROM projects z WHERE z.id=w.project_id AND z.paused_at IS NOT NULL)",
@@ -65,15 +66,16 @@ pub(super) fn refuse_in(db: &Connection, project: &str) -> Result<()> {
 pub(super) fn refuse_new(db: &Connection, goal: Option<&str>) -> Result<()> {
     allow(db.query_row(
         &format!(
-            "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items WHERE id=? AND estop_at IS NOT NULL)"
+            "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items w WHERE w.id=? AND ({OF_WORK}))"
         ),
         [goal],
         |r| r.get(0),
     )?)
 }
 
-/// The Task or Goal `w` with its Goal `g` is stopped.
-pub(super) const OF_WORK: &str = "w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL";
+/// The Task or Goal `w`, or anything that it is a part of, is stopped.
+pub(super) const OF_WORK: &str = "EXISTS(WITH RECURSIVE up(id) AS (SELECT w.id UNION SELECT coalesce(x.parent_id,x.goal_id) FROM work_items x JOIN up ON x.id=up.id
+       WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL) SELECT 1 FROM up JOIN work_items p ON p.id=up.id WHERE p.estop_at IS NOT NULL) OR (SELECT estop_at FROM space_state WHERE singleton=1) IS NOT NULL";
 
 pub(super) fn of_work(db: &Connection, id: &str) -> Result<bool> {
     Ok(super::runs::against(db, id, &[(OF_WORK, WHY), PAUSED])?.is_some())
@@ -90,8 +92,7 @@ fn allow(stopped: bool) -> Result<()> {
 pub(super) fn holds(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row(
         &format!(
-            "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items w LEFT JOIN work_items g ON g.id=w.goal_id
-               WHERE w.id=e.work_item_id AND (w.estop_at IS NOT NULL OR g.estop_at IS NOT NULL OR {}))
+            "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items w WHERE w.id=e.work_item_id AND ({OF_WORK} OR {}))
                OR EXISTS(SELECT 1 FROM agents a WHERE a.id=e.agent_id AND ({OF_GOAL} OR {PAUSED_OF}))
              FROM effect_receipts e WHERE e.operation_id=?",
             PAUSED.0
@@ -246,7 +247,7 @@ fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
                  AND e.kind='execution.observed' AND e.codec=0 AND {OBSERVED}->>'$.scope'='turn'
                  AND {OBSERVED}->>'$.capture.source'='host' AND {OBSERVED}->>'$.outcome' IS NOT NULL
                  AND julianday(e.occurred_at)>=julianday(?1)))
-               AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.goal_id=?2 AND a.id IN (w.active_agent_id,w.bound_agent_id)))
+               AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.id IN (WITH RECURSIVE down(id) AS (SELECT ?2 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id UNION SELECT c.id FROM work_items c JOIN down ON c.goal_id=down.id) SELECT id FROM down) AND a.id IN (w.active_agent_id,w.bound_agent_id)))
                AND (?3 IS NULL OR (a.project_id=?3 AND a.kind='session'))
              ORDER BY p.created_at,p.id"),
         )?
@@ -273,7 +274,7 @@ fn view(db: &Connection, scope: StopScope, at: String) -> Result<StopView> {
     let outside = db
         .prepare(&format!(
             "SELECT {} FROM effect_receipts e WHERE (state IN ('pending','sending','unknown') OR julianday(updated_at)>=julianday(?1))
-               AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.goal_id=?2 AND (w.id=e.work_item_id OR w.bound_agent_id=e.agent_id)))
+               AND (?2 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.id IN (WITH RECURSIVE down(id) AS (SELECT ?2 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id UNION SELECT c.id FROM work_items c JOIN down ON c.goal_id=down.id) SELECT id FROM down) AND (w.id=e.work_item_id OR w.bound_agent_id=e.agent_id)))
                AND (?3 IS NULL OR EXISTS(SELECT 1 FROM work_items w WHERE w.project_id=?3 AND w.id=e.work_item_id)
                  OR EXISTS(SELECT 1 FROM agents a WHERE a.project_id=?3 AND a.id=e.agent_id))
              ORDER BY rowid",

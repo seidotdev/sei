@@ -365,14 +365,14 @@ fn check_budget(
     billing: &RetryBilling,
 ) -> Result<()> {
     let task = target.task.as_ref();
-    let (owner,account,policy,goal,explicit): (String,Option<String>,Option<String>,Option<String>,bool) = tx.query_row(
-        &format!("SELECT owner.id,p.account_ref,owner.policy_json,a.goal_id,
-            w.budget_json IS NOT NULL OR g.budget_json IS NOT NULL OR r.budget_json IS NOT NULL
+    let (owner,account,policy,explicit): (String,Option<String>,Option<String>,bool) = tx.query_row(
+        &format!("SELECT owner.id,p.account_ref,owner.policy_json,
+            EXISTS({} SELECT 1 FROM up JOIN work_items p ON p.id=up.id WHERE p.budget_json IS NOT NULL) OR r.budget_json IS NOT NULL
          FROM agents a JOIN agents owner ON owner.id={}
          JOIN physical_sessions p ON p.id=a.active_physical_session_id LEFT JOIN work_items w ON w.id=?2
-         LEFT JOIN work_items g ON g.id=a.goal_id LEFT JOIN runs r ON r.id=?3 WHERE a.id=?1", super::forest::lead("a")),
+         LEFT JOIN runs r ON r.id=?3 WHERE a.id=?1", super::graph::UP, super::forest::lead("a")),
         params![agent,task.map(|t|t.task_id.to_string()),task.map(|t|&t.run_id)],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let policy: sei_types::policy::Policy = serde_json::from_str(policy.as_deref().unwrap_or("{}"))
         .map_err(|_| StoreError::Reconcile)?;
     // Run admission owns these overrides and token limits. They need its resolved budget.
@@ -444,8 +444,15 @@ fn check_budget(
             "lifetime",
             policy.budget.max_usd_per_task_estimated,
         )?;
-        if let Some(goal) = goal {
-            check("work_item", &goal, "lifetime", None)?;
+        let above: Vec<String> = tx
+            .prepare_cached(&format!(
+                "SELECT up.id FROM ({} SELECT id FROM up) up",
+                super::graph::UP.replace("SELECT w.id UNION", "SELECT ?1 UNION")
+            ))?
+            .query_map([task.task_id.to_string()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in above {
+            check("work_item", &id, "lifetime", None)?;
         }
     }
     Ok(())

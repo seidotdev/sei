@@ -260,7 +260,8 @@ pub(super) async fn change(
             let (left, stopped): (Vec<_>, Vec<_>) = (at_work.into_iter())
                 .map(|session| (left.contains(&session), SessionId::from(session)))
                 .partition(|(left, _)| *left);
-            let shown = |of: Vec<(bool, SessionId)>| json!(of.iter().map(|s| s.1).collect::<Vec<_>>());
+            let shown =
+                |of: Vec<(bool, SessionId)>| json!(of.iter().map(|s| s.1).collect::<Vec<_>>());
             done["stopped"] = shown(stopped);
             done["unconfirmed"] = shown(left);
         }

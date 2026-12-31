@@ -216,7 +216,7 @@ pub(super) fn add(
     let of: Option<(String, Option<String>)> = tx
         .query_row(
             "SELECT project_id,objective_md FROM work_items WHERE id=? AND owner_agent_id=?
-               AND kind='task' AND execution_mode<>'wake_bot'",
+               AND execution_mode<>'wake_bot'",
             (&item, &bot),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

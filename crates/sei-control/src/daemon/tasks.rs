@@ -367,6 +367,7 @@ pub(super) async fn change(
         "work_item.look" => WorkItemChange::Look,
         "work_item.end" => WorkItemChange::End,
         "work_item.resume" => WorkItemChange::Resume,
+        "work_item.promote" => WorkItemChange::Promote,
         "work_item.edit" => {
             let (new, redacted) = wording(shared, params, id).await?;
             cut = redacted;

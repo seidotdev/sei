@@ -567,7 +567,7 @@ pub(super) fn change(
             }
             let source: Option<Option<String>> = tx
                 .query_row(
-                    "SELECT bound_agent_id FROM work_items WHERE id=? AND kind='task'",
+                    "SELECT bound_agent_id FROM work_items WHERE id=?",
                     [task_id.to_string()],
                     |r| r.get(0),
                 )

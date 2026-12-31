@@ -75,7 +75,7 @@ pub(super) fn list(of: &str) -> String {
 pub(super) fn gone(db: &Connection, id: &str) -> Result<Vec<(String, String)>> {
     let mut query = db.prepare_cached(&format!(
         "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION
-           SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id OR w.goal_id=tree.id)
+           SELECT w.id FROM work_items w JOIN tree ON w.parent_id=tree.id)
          SELECT DISTINCT i.artifact_id||'@'||i.version FROM tree JOIN work_inputs i ON i.work_item_id=tree.id, {NAMED}
            AND e.value->>'$.state'='rejected'"
     ))?;
@@ -104,7 +104,7 @@ pub(super) fn choose(tx: &Transaction<'_>, item: &str, asked: &[String], by: By)
         return Ok(());
     }
     let deliver = [(
-        "w.kind<>'task' OR w.execution_mode='wake_bot'",
+        "w.execution_mode='wake_bot'",
         "only a Task that delivers something works from results and files",
     )];
     if let Some(why) = against(tx, item, &deliver)? {

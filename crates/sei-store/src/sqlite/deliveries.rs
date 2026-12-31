@@ -64,17 +64,14 @@ fn deliverable(db: &Connection, task: WorkItemId) -> Result<Deliverable> {
         &id,
         &[
             (
-                "w.kind<>'task'",
+                &graph::groups(),
                 "a Goal is not delivered; deliver its Tasks",
             ),
             (
                 "w.execution_mode='wake_bot'",
                 "a check only looks, so it has nothing to deliver",
             ),
-            (
-                "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)",
-                "this Task is split up; deliver its parts",
-            ),
+            (graph::SPLIT, "this Task is split up; deliver its parts"),
             (
                 "NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=w.project_id AND p.deleted_at IS NULL)",
                 "the Task's project was removed",

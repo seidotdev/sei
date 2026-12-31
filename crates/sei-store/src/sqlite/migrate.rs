@@ -378,7 +378,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 59] = [
+const LATER: [&str; 60] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -438,6 +438,7 @@ const LATER: [&str; 59] = [
     include_str!(concat!(env!("OUT_DIR"), "/0058_talk.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0059_indexes.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0060_agent_sessions.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0061_work_graph.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.
@@ -446,6 +447,15 @@ fn steps(version: i64) -> usize {
 }
 
 fn install_schema(db: &mut Connection, version: i64) -> Result<()> {
+    // A table that others refer to can only be made anew without them, and no transaction can switch
+    // them off. All of them are checked before it commits.
+    db.pragma_update(None, "foreign_keys", false)?;
+    let done = upgrade(db, version);
+    db.pragma_update(None, "foreign_keys", true)?;
+    done
+}
+
+fn upgrade(db: &mut Connection, version: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if version == 0 {
         tx.execute_batch(INITIAL)?;
@@ -502,9 +512,113 @@ pub(super) fn check_sidecars(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// A Task that went to another Bot took its Session along. Who made that is known only from the
     /// receipt of its first run.
+    #[test]
+    fn what_stood_in_a_goal_is_a_part_of_it_after_the_upgrade_and_nothing_else_moves() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(INITIAL).unwrap();
+        for step in &LATER[..steps(60)] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO segments(segment_uuid,created_at) VALUES('1','now');
+             INSERT INTO projects(id,canonical_key,kind,title,created_at,updated_at) VALUES('prj_1','k','folder','p','now','now');
+             INSERT INTO agents(id,kind,project_id,bot_role,head_segment_id,title,model_config_json,created_at,updated_at)
+               VALUES('agt_1','bot','prj_1','project_coordinator',1,'b','{}','now','now');
+             INSERT INTO work_items(id,kind,origin_role,title,project_id,owner_agent_id,max_open,max_drafts,created_at,updated_at)
+               VALUES('wrk_goal','goal','owner','g','prj_1','agt_1',2,1,'now','now');
+             INSERT INTO work_items(id,kind,origin_role,title,project_id,owner_agent_id,goal_id,parent_id,plan_status,execution_mode,created_at,updated_at) VALUES
+               ('wrk_a','task','owner','a','prj_1','agt_1','wrk_goal',NULL,'ready','deliver','now','now'),
+               ('wrk_b','task','owner','b','prj_1','agt_1','wrk_goal',NULL,'rejected','deliver','now','now'),
+               ('wrk_in_a','task','owner','in a','prj_1','agt_1','wrk_goal','wrk_a','ready','deliver','now','now'),
+               ('wrk_watch','task','owner','w','prj_1','agt_1','wrk_goal',NULL,'ready','wake_bot','now','now'),
+               ('wrk_alone','task','owner','x','prj_1','agt_1',NULL,NULL,'ready','deliver','now','now'),
+               ('wrk_in_x','task','owner','in x','prj_1','agt_1',NULL,'wrk_alone','ready','deliver','now','now');
+             INSERT INTO budget_ledgers(scope_kind,scope_id,window_key,limit_microusd,spent_microusd,updated_at) VALUES('work_item','wrk_goal','lifetime',9,0,'now');
+             INSERT INTO usage_attempts(attempt_id,agent_id,work_item_id,provider,model,cost_microusd,usage_status,occurred_at) VALUES
+               ('u1','agt_1','wrk_in_a','codex','m',3,'reported','now'),('u2','agt_1','wrk_in_x','codex','m',5,'reported','now');
+             PRAGMA user_version=60;",
+        )
+        .unwrap();
+        let all = |db: &Connection, sql: &str| -> Vec<String> {
+            let mut query = db.prepare(sql).unwrap();
+            let found = query.query_map([], |r| r.get(0)).unwrap();
+            found.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        const REST: &str = "SELECT json_array(id,kind,goal_id,plan_status,execution_mode,owner_agent_id,max_open,max_drafts,revision) FROM work_items ORDER BY rowid";
+        const PARENTS: &str = "SELECT id||' '||coalesce(parent_id,'-')||' '||coalesce(goal_id,'-') FROM work_items ORDER BY rowid";
+        const SPENT: &str = "SELECT json_array(scope_id,limit_microusd,spent_microusd,has_unknown) FROM budget_ledgers";
+        let (rest, parents, spent) = (all(&db, REST), all(&db, PARENTS), all(&db, SPENT));
+
+        // One that is not in the Goal of what it is a part of: nothing changes at all.
+        let set = |db: &Connection, goal: &str| {
+            use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
+            db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
+                .unwrap();
+            let sql = format!("UPDATE work_items SET goal_id={goal} WHERE id='wrk_in_a'");
+            db.execute_batch(&sql).unwrap();
+            db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
+                .unwrap();
+        };
+        set(&db, "NULL");
+        let broken = all(&db, PARENTS);
+        install_schema(&mut db, 60).unwrap_err();
+        assert_eq!(all(&db, PARENTS), broken);
+        assert_eq!(
+            all(
+                &db,
+                "SELECT name FROM sqlite_schema WHERE name IN ('usage_scopes','work_items_new')"
+            ),
+            [""; 0]
+        );
+        assert_eq!(
+            all(&db, "SELECT user_version||'' FROM pragma_user_version"),
+            ["60"]
+        );
+        set(&db, "'wrk_goal'");
+        assert_eq!(all(&db, PARENTS), parents);
+
+        install_schema(&mut db, 60).unwrap();
+        assert_eq!(all(&db, REST), rest);
+        assert_eq!(all(&db, SPENT), spent);
+        assert_eq!(
+            all(&db, PARENTS),
+            [
+                "wrk_goal - -",
+                "wrk_a wrk_goal wrk_goal",
+                "wrk_b wrk_goal wrk_goal",
+                "wrk_in_a wrk_a wrk_goal",
+                "wrk_watch - wrk_goal",
+                "wrk_alone - -",
+                "wrk_in_x wrk_alone -",
+            ]
+        );
+        assert_eq!(
+            all(
+                &db,
+                "SELECT scope_id||' '||attempt_id FROM usage_scopes ORDER BY 1"
+            ),
+            [
+                "wrk_a u1",
+                "wrk_alone u2",
+                "wrk_goal u1",
+                "wrk_in_a u1",
+                "wrk_in_x u2"
+            ]
+        );
+        // Only a part of a Task is known to follow: nobody could be named for one.
+        assert_eq!(
+            all(
+                &db,
+                "SELECT id FROM work_items WHERE lead_named=0 ORDER BY rowid"
+            ),
+            ["wrk_in_a", "wrk_in_x"]
+        );
+    }
+
     #[test]
     fn sessions_go_back_to_whoever_made_them_and_are_nobodys_without_proof() {
         let mut db = Connection::open_in_memory().unwrap();
@@ -1022,7 +1136,7 @@ mod tests {
     }
 
     /// All that is in these tables.
-    fn rows(home: &Path, tables: &[&str]) -> Vec<Vec<rusqlite::types::Value>> {
+    fn rows(home: &Path, tables: &[&str]) -> Vec<BTreeMap<String, rusqlite::types::Value>> {
         let db = read_only(&home.canonicalize().unwrap().join("sei.db")).unwrap();
         let mut all = Vec::new();
         for table in tables {
@@ -1034,14 +1148,13 @@ mod tests {
             let (native, others): (Vec<usize>, Vec<usize>) =
                 (0..names.len()).partition(|n| names[*n].starts_with("native_"));
             let of = |r: &rusqlite::Row<'_>| {
-                let mut row: Vec<_> = others
-                    .iter()
-                    .map(|n| r.get(*n))
+                let mut row: BTreeMap<_, _> = (others.iter())
+                    .map(|n| Ok((names[*n].clone(), r.get(*n)?)))
                     .collect::<rusqlite::Result<_>>()?;
                 let ids = native.iter().map(|n| r.get(*n));
                 let ids = ids.collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?;
                 let id = (ids.into_iter()).find(|id| *id != rusqlite::types::Value::Null);
-                row.insert(0, id.unwrap_or(rusqlite::types::Value::Null));
+                row.insert("native".into(), id.unwrap_or(rusqlite::types::Value::Null));
                 Ok(row)
             };
             let found: rusqlite::Result<Vec<_>> = query.query_map([], of).unwrap().collect();
@@ -1071,7 +1184,11 @@ mod tests {
         const PHONE: &str = "a key of the phone";
         const BUILD: &str = "a key of the other machine";
         let (_dir, home) = made_by_the_first_release();
-        let before = rows(&home, &SET_UP);
+        let mut before = rows(&home, &SET_UP);
+        // What is part of a Goal is said in one place now, and a Session has none of its own.
+        for row in &mut before {
+            row.retain(|name, _| !matches!(&**name, "bound_goal_key" | "session_goal_key"));
+        }
         let keys = || -> Vec<(String, String, Option<String>)> {
             let db = read_only(&home.canonicalize().unwrap().join("sei.db")).unwrap();
             let column = match db.prepare("SELECT endpoint_id FROM hosts") {
@@ -1094,8 +1211,9 @@ mod tests {
         let pool = super::super::StorePool::open(&home).unwrap();
         let after = || {
             let mut after = rows(&home, &SET_UP);
-            // What is new comes behind the columns that there were.
-            (after.iter_mut().zip(&before)).for_each(|(now, old)| now.truncate(old.len()));
+            for (now, old) in after.iter_mut().zip(&before) {
+                now.retain(|name, _| old.contains_key(name));
+            }
             after
         };
         assert_eq!(after(), before);
