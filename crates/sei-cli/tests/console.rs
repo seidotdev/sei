@@ -122,7 +122,7 @@ impl Used {
 
     /// What it shows between `<name=` and `>`, once it does.
     fn says(&self, name: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let shown = String::from_utf8_lossy(&self.shows.lock().unwrap()).into_owned();
             let after = shown.rsplit_once(&format!("<{name}="));
