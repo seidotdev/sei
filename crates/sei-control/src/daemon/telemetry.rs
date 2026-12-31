@@ -108,10 +108,7 @@ fn policy_file() -> PathBuf {
     }
 }
 
-pub(super) fn now_ms() -> i64 {
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
-    i64::try_from(now.as_millis()).unwrap_or(i64::MAX)
-}
+pub(super) use crate::update::now_ms;
 
 fn unreadable(e: &impl std::fmt::Display) -> SeiError {
     let why = format!("what was chosen about telemetry was not kept: {e}");

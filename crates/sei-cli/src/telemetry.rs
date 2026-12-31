@@ -22,19 +22,24 @@ pub enum Telemetry {
     Off,
 }
 
-/// The first command that finds a Space whose Owner was not told tells them. An agent that runs `sei`
-/// is not who has to know.
+/// The first command that finds a Space whose Owner was not told something tells them. An agent that
+/// runs `sei` is not who has to know.
 pub async fn tell(connection: &mut Connection) {
-    let Some(notice) = connection.ready["telemetry_notice"].as_str() else {
-        return;
-    };
     if crate::by_agent() {
         return;
     }
     use std::io::Write;
-    if writeln!(std::io::stderr(), "{notice}\n").is_ok() {
-        // If this does not arrive, the next command tells them again.
-        let _ = connection.call("telemetry.told", json!({})).await;
+    for (notice, told) in [
+        ("telemetry_notice", "telemetry.told"),
+        ("update_notice", "update.told"),
+    ] {
+        let Some(notice) = connection.ready[notice].as_str() else {
+            continue;
+        };
+        if writeln!(std::io::stderr(), "{notice}\n").is_ok() {
+            // If this does not arrive, the next command tells them again.
+            let _ = connection.call(told, json!({})).await;
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 //!
 //! A program is either somebody else's file, such as Cargo's or Homebrew's, or a copy that Sei keeps
 //! itself, in a folder that is named after its digest. Sei never writes to somebody else's.
+use crate::update::{Limit, State};
 use sei_link::identity::{read_private, write_private};
 use sei_store::sqlite::{DATABASE_VERSION, StorePool};
 use sei_types::error::{ErrorCode, SeiError};
@@ -14,7 +15,7 @@ use std::{
 
 /// How a program is told to serve a Space: the arguments and the input of `sei daemon run`. It counts
 /// up when a program of before can no longer start one of after, or the other way round.
-const LAUNCH: u32 = 1;
+pub(crate) const LAUNCH: u32 = 1;
 const FILE: &str = "program.json";
 const NAME: &str = if cfg!(windows) { "sei.exe" } else { "sei" };
 const ABOUT: &str = "about.json";
@@ -58,6 +59,9 @@ struct Record {
     was: Option<Chosen>,
     #[serde(default)]
     next: Option<Next>,
+    /// A newer copy that waits. Nothing starts it until somebody approves it.
+    #[serde(default)]
+    ready: Option<Chosen>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,7 +251,7 @@ pub fn start(home: &Path) -> Result<Option<PathBuf>, SeiError> {
 pub(crate) fn enter(home: &Path, replaces: Option<&str>) -> Result<(), SeiError> {
     let own = own().map_err(failed)?;
     match other(home, &own, replaces)? {
-        None => Ok(()),
+        None => may_write(home),
         Some(other) => Err(no(format!(
             "this Space uses version {} of Sei, at {}, so this one, version {}, does not open it. To \
              change that, run `sei daemon upgrade` with this one",
@@ -258,15 +262,110 @@ pub(crate) fn enter(home: &Path, replaces: Option<&str>) -> Result<(), SeiError>
     }
 }
 
+/// The digest of the program that runs, whatever its file has become since.
+pub(crate) fn own_build() -> Option<&'static str> {
+    static OWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let find = || match cfg!(target_os = "linux") {
+        true => digest(Path::new("/proc/self/exe")),
+        false => digest(&std::env::current_exe()?),
+    };
+    OWN.get_or_init(|| find().ok()).as_deref()
+}
+
+/// Whether this program may make or change the database at `home`. One that was withdrawn for how it
+/// does that still opens a database that is as it needs it.
+fn may_write(home: &Path) -> Result<(), SeiError> {
+    let state = State::read(home).unwrap_or_default();
+    if state.words.is_empty() {
+        return Ok(());
+    }
+    let limits = own_build().map_or(&[][..], |build| state.limits(build));
+    let changes = StorePool::chosen(home)?.is_none_or(|(format, _)| format < DATABASE_VERSION);
+    match limits.contains(&Limit::Write(DATABASE_VERSION)) && changes {
+        true => Err(no(format!(
+            "this version of Sei, {}, was withdrawn because of the database that it writes, so it \
+             makes none and changes none of an earlier version. Use another version",
+            env!("CARGO_PKG_VERSION")
+        ))),
+        false => Ok(()),
+    }
+}
+
+/// Whether this program may take the Space at `home` over. One that Sei brought itself needs somebody's
+/// approval, which holds for a short time.
+fn may_take_over(home: &Path, own: &Chosen, record: Option<&Record>) -> Result<(), SeiError> {
+    may_write(home)?;
+    let brought =
+        |record: &Record| (record.ready.as_ref()).is_some_and(|r| r.program == own.program);
+    let Program::Kept(build) = &own.program else {
+        return Ok(());
+    };
+    if !record.is_some_and(brought) {
+        return Ok(());
+    }
+    let state = State::read(home).map_err(failed)?;
+    match state.unapproved(build, crate::update::now_ms()) {
+        None => Ok(()),
+        Some(why) => Err(no(format!(
+            "version {} does not take this Space over: {why}. Run `sei update apply`",
+            own.version
+        ))),
+    }
+}
+
+/// Keep a copy of the program `from`, which is the build `build`, for the Space at `home`. It does not
+/// use it yet.
+pub(crate) fn prepare(
+    home: &Path,
+    from: &Path,
+    build: &str,
+    version: &str,
+    launch: u32,
+) -> Result<(), SeiError> {
+    let record = read(home)?.ok_or_else(|| no("this Space did not write down what it uses"))?;
+    let made = kept().and_then(|all| add(&all, from, version, launch, &record.id));
+    let made = made.map_err(|e| no(format!("the new version was not kept: {e}")))?;
+    let right = made.program == Program::Kept(build.into());
+    write(home, |old| Record {
+        ready: Some(made),
+        ..old.unwrap_or(record)
+    })?;
+    match right {
+        true => Ok(()),
+        false => {
+            discard(home)?;
+            Err(no("the new version was changed while it was kept"))
+        }
+    }
+}
+
+/// Give up the copy that waits for the Space at `home`.
+pub(crate) fn discard(home: &Path) -> Result<(), SeiError> {
+    let Some(record) = read(home)?.filter(|record| record.ready.is_some()) else {
+        return Ok(());
+    };
+    write(home, |old| Record {
+        ready: None,
+        ..old.unwrap_or(record)
+    })?;
+    kept().and_then(|all| tidy(&all)).map_err(failed)
+}
+
+/// Where the copy of a build is.
+pub(crate) fn at(build: &str) -> io::Result<PathBuf> {
+    file(&Program::Kept(build.into()))
+}
+
 /// This program has the Space open. From now on no other one opens it.
 pub(crate) fn entered(home: &Path, store: &StorePool) -> Result<(), SeiError> {
     let own = own().map_err(failed)?;
     write(home, |old| {
-        let (id, was) = match old {
-            Some(old) if old.now.program == own.program => (old.id, old.was),
-            Some(old) => (old.id, Some(old.now)),
-            None => (new_id(), None),
+        let (id, was, ready) = match old {
+            Some(old) if old.now.program == own.program => (old.id, old.was, old.ready),
+            Some(old) => (old.id, Some(old.now), old.ready),
+            None => (new_id(), None, None),
         };
+        let ready = ready.filter(|ready| ready.program != own.program);
         let (now, next) = (own, None);
         let database = DATABASE_VERSION;
         Record {
@@ -275,6 +374,7 @@ pub(crate) fn entered(home: &Path, store: &StorePool) -> Result<(), SeiError> {
             database,
             was,
             next,
+            ready,
         }
     })?;
     store.program_chosen()?;
@@ -287,6 +387,7 @@ pub(crate) fn entered(home: &Path, store: &StorePool) -> Result<(), SeiError> {
 /// Have this program open the Space at `home` from now on. Nothing serves it.
 pub fn choose(home: &Path) -> Result<(), SeiError> {
     let own = own().map_err(failed)?;
+    may_take_over(home, &own, read(home).ok().flatten().as_ref())?;
     let format = StorePool::chosen(home)?.map_or(0, |(format, _)| format);
     write(home, |old| match old {
         Some(old) if old.now.program == own.program => Record {
@@ -296,6 +397,7 @@ pub fn choose(home: &Path) -> Result<(), SeiError> {
         },
         Some(old) => Record {
             was: Some(old.now),
+            ready: old.ready.filter(|ready| ready.program != own.program),
             now: own,
             database: format,
             id: old.id,
@@ -307,6 +409,7 @@ pub fn choose(home: &Path) -> Result<(), SeiError> {
             database: format,
             was: None,
             next: None,
+            ready: None,
         },
     })
 }
@@ -314,6 +417,7 @@ pub fn choose(home: &Path) -> Result<(), SeiError> {
 /// Have this program take the Space over from the daemon of the launch `replaces`, once.
 pub fn hand_over(home: &Path, replaces: &str) -> Result<(), SeiError> {
     let own = own().map_err(failed)?;
+    may_take_over(home, &own, read(home).ok().flatten().as_ref())?;
     let format = StorePool::chosen(home)?.map_or(0, |(format, _)| format);
     let next = Some(Next {
         to: own.clone(),
@@ -328,6 +432,7 @@ pub fn hand_over(home: &Path, replaces: &str) -> Result<(), SeiError> {
             database: format,
             was: None,
             next,
+            ready: None,
         },
     })
 }
@@ -338,6 +443,9 @@ fn new_id() -> String {
 
 /// A copy has all of its marks before the Space says that it uses it, and loses them after.
 fn write(home: &Path, to: impl FnOnce(Option<Record>) -> Record) -> Result<(), SeiError> {
+    // A daemon that brings a new version can write here while a command does.
+    let there = kept().map_err(failed)?;
+    let _all = (there.exists().then(|| lock(&there)).transpose()).map_err(failed)?;
     // One that cannot be read is replaced: a person said so, or the database is open already.
     let old = read(home).unwrap_or_default();
     let kept_by = |record: &Record| {
@@ -345,6 +453,7 @@ fn write(home: &Path, to: impl FnOnce(Option<Record>) -> Record) -> Result<(), S
             Some(&record.now),
             record.was.as_ref(),
             record.next.as_ref().map(|next| &next.to),
+            record.ready.as_ref(),
         ];
         let kept = all
             .into_iter()
@@ -362,7 +471,6 @@ fn write(home: &Path, to: impl FnOnce(Option<Record>) -> Record) -> Result<(), S
     let mark =
         |digest: &String| Ok::<_, io::Error>(kept()?.join(digest).join(CHOSEN).join(&new.id));
     for digest in &after {
-        let _all = kept().and_then(|all| lock(&all)).map_err(failed)?;
         fs::write(mark(digest).map_err(failed)?, []).map_err(failed)?;
     }
     if same.transpose().ok().flatten() != serde_json::to_value(&new).ok() {
@@ -488,6 +596,22 @@ pub fn hold() {
         && file.lock_shared().is_ok()
     {
         std::mem::forget(file);
+    }
+}
+
+/// Whether Sei keeps this program itself, so that nobody else renews it.
+pub(crate) fn is_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| own().is_ok_and(|own| matches!(own.program, Program::Kept(_))))
+}
+
+/// How whoever installed this program gets a newer one, as a sentence without its end.
+pub(crate) fn own_way() -> &'static str {
+    match own().ok().and_then(|own| by(&own.program)) {
+        Some("homebrew") => "`brew upgrade sei` brings it",
+        Some("cargo") => "`cargo install` brings it, the way you installed this one",
+        Some(_) => "`sei update apply` changes to it",
+        None => "Install it the way you installed this one",
     }
 }
 

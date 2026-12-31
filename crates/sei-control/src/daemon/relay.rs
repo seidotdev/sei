@@ -39,6 +39,14 @@ fn asks(space: &Signer, login: &[u8; 16], time: Option<u64>, service: &str) -> V
     asks
 }
 
+pub(super) fn unreached(e: Refused) -> String {
+    match e {
+        Refused::Address(why) => why.to_owned(),
+        Refused::Elsewhere => proxy::ELSEWHERE.to_owned(),
+        Refused::Unreached(why) | Refused::Lost(why) => why,
+    }
+}
+
 /// Its status and answer, or why there is none.
 pub(super) async fn post(
     shared: &Shared,
@@ -55,11 +63,7 @@ pub(super) async fn post(
         .body(proxy::whole(body.to_string()))
         .map_err(|e| e.to_string())?;
     let asked = async {
-        let stream = shared.proxy.reach(&url).await.map_err(|e| match e {
-            Refused::Address(why) => why.to_owned(),
-            Refused::Elsewhere => proxy::ELSEWHERE.to_owned(),
-            Refused::Unreached(why) | Refused::Lost(why) => why,
-        })?;
+        let stream = shared.proxy.reach(&url).await.map_err(unreached)?;
         let made = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await;
         let (mut send, connection) = made.map_err(|e| e.to_string())?;
         let answered = async {

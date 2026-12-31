@@ -26,6 +26,7 @@ mod telemetry;
 mod terminal;
 mod tool;
 mod trace;
+mod update;
 mod web;
 mod worker;
 use clap::{Parser, Subcommand};
@@ -91,6 +92,11 @@ enum Command_ {
     Telemetry {
         #[command(subcommand)]
         action: telemetry::Telemetry,
+    },
+    /// See or choose which version of Sei this Space uses.
+    Update {
+        #[command(subcommand)]
+        action: update::Update,
     },
     /// Open this Space in a browser on this machine. That needs neither a sign-in nor the internet.
     Web {
@@ -1238,7 +1244,7 @@ fn run() -> ExitCode {
             } if remote::chosen().is_some() => {
                 return send(&home, "daemon.status", json!({}), None).await.map_err(fail);
             }
-            Command_::Daemon { .. } if remote::chosen().is_some() => {
+            Command_::Daemon { .. } | Command_::Update { .. } if remote::chosen().is_some() => {
                 return Err((
                     2,
                     "a service is started, stopped and upgraded on its own machine; for the one here, \
@@ -1253,6 +1259,7 @@ fn run() -> ExitCode {
             Command_::Telemetry { action } => {
                 return telemetry::run(&home, action).await.map_err(fail);
             }
+            Command_::Update { action } => return update::run(&home, action).await,
             Command_::Web { port } => return web::run(&home, port).await.map_err(fail),
             Command_::Worker { action } => return worker::run(&home, action).await.map_err(fail),
             Command_::Host { action } => return remote::host(&home, action).await.map_err(fail),

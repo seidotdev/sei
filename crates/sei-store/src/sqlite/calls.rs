@@ -177,8 +177,8 @@ fn take(
         "sending" | "unknown" => return Err(refused("another device has it already")),
         _ => return Err(refused("it has its answer already")),
     }
-    if estop::holds(tx, &own.to_string())? {
-        return Err(StoreError::CannotRun(estop::WHY));
+    if let Some(why) = estop::holds(tx, &own.to_string())? {
+        return Err(StoreError::CannotRun(why));
     }
     let allowed = call.allowed.iter().any(|one| one == device);
     if device != call.offered_by {
@@ -319,8 +319,8 @@ fn again(tx: &Transaction<'_>, own: EffectId, proof: &CallProof) -> Result<Clien
     if call.state != "unknown" || call.question {
         return Err(refused("nobody waits for this to be sent again"));
     }
-    if estop::holds(tx, &own.to_string())? {
-        return Err(StoreError::CannotRun(estop::WHY));
+    if let Some(why) = estop::holds(tx, &own.to_string())? {
+        return Err(StoreError::CannotRun(why));
     }
     let by = call.by.as_deref().unwrap_or_default();
     let (digest, tries, still, in_time): (String, i64, bool, bool) = tx.query_row(

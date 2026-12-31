@@ -88,9 +88,20 @@ fn allow(stopped: bool) -> Result<()> {
     }
 }
 
-/// A stop holds back the action towards the outside `id`.
-pub(super) fn holds(db: &Connection, id: &str) -> Result<bool> {
-    Ok(db.query_row(
+/// This version of Sei was withdrawn for what the action `e` does towards the outside.
+pub(super) const BARRED: &str = "EXISTS(SELECT 1 FROM barred b WHERE b.ability=CASE
+    WHEN e.connector_id IS NOT NULL THEN 'channel' WHEN e.action='client_call' THEN 'call'
+    WHEN e.action='request' THEN 'request' WHEN e.action='line' THEN 'deliver' WHEN e.action GLOB 'git:*' THEN 'push' END)";
+pub(super) const BARRED_WHY: &str = "this version of Sei was withdrawn because of how it does this, so it begins nothing of the kind; \
+     see `sei update status`";
+
+/// Why the action towards the outside `id` is held back, if it is.
+pub(super) fn holds(db: &Connection, id: &str) -> Result<Option<&'static str>> {
+    let barred = format!("SELECT {BARRED} FROM effect_receipts e WHERE e.operation_id=?");
+    if db.query_row(&barred, [id], |r| r.get(0))? {
+        return Ok(Some(BARRED_WHY));
+    }
+    let stopped: bool = db.query_row(
         &format!(
             "SELECT {SPACE} OR EXISTS(SELECT 1 FROM work_items w WHERE w.id=e.work_item_id AND ({OF_WORK} OR {}))
                OR EXISTS(SELECT 1 FROM agents a WHERE a.id=e.agent_id AND ({OF_GOAL} OR {PAUSED_OF}))
@@ -99,7 +110,8 @@ pub(super) fn holds(db: &Connection, id: &str) -> Result<bool> {
         ),
         [id],
         |r| r.get(0),
-    )?)
+    )?;
+    Ok(stopped.then_some(WHY))
 }
 
 fn marked(db: &Connection, scope: StopScope) -> Result<Option<String>> {

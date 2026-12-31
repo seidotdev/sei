@@ -389,6 +389,12 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `telemetry.preview` | query | `system.control` * |  | The same, with all that waits to be sent as `events`. It sends nothing |
 | `telemetry.set` | command | `system.control` * | `on` | Turn it on or off for this Space |
 | `telemetry.told` | command | `system.control` * |  | The `notice` of `telemetry.status` was shown to the Owner. Nothing is counted before |
+| `update.status` | query | `system.control` * |  | [Which version this Space uses and what is known about others](../cli/commands.md#newer-versions): `policy`, `channel`, `found`, `ready`, `withdrawn`, in `going` how far a download is, and in `stopped_by` each `reason` why it does not look by itself |
+| `update.check` | command | `system.control` * |  | Look now. It downloads nothing |
+| `update.prepare` | command | `system.control` * | `version?`, `agree?`, `from?` | Begin to download one and check it. It goes on after the answer; look at `going` |
+| `update.approve` | command | `system.control` * | `version?`, `agree?`, `from?` | Let the one that is `ready` take over within 10 minutes. The answer names its `program`; run `daemon upgrade` with that |
+| `update.set` | command | `system.control` * | `policy?`, `days?`, `channel?` | Choose what this Space does by itself |
+| `update.told` | command | `system.control` * |  | The `notice` of `update.status` was shown to the Owner. It does not look before |
 | `worker.list` | query | `system.control` * |  | The machines that run Sessions |
 | `worker.drain` | command | `system.control` * | `worker`, `undo?` | Give one no more turns |
 | `worker.remove` | command | `system.control` * | `worker`, `force?` | Let it go |

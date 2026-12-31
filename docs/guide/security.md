@@ -131,7 +131,7 @@ Sei ships with **zero default telemetry** and never shows startup ads or promoti
 |---|---|---|
 | Product telemetry | The makers of Sei | Never in this version. [What a later one would share](../cli/commands.md#product-telemetry) |
 | Connections of your devices | The [relay](../relay.md) that you chose, and with it a server that tells your address | Only while a relay is set. What goes through it is encrypted |
-| Updates | — | Sei looks for none by itself in this version |
+| Looking for newer versions of Sei | Whoever serves the public files with the versions. They see your address, the time and which files | Never in this version. [What a later one does](../cli/commands.md#newer-versions) |
 | What agents ask, and what their CLIs report | The providers of your coding CLIs | While they run. Their own settings and policies apply |
 | Your own monitoring | The collector that you name | Only if you turn it on, see below |
 

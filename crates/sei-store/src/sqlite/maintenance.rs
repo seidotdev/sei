@@ -94,6 +94,8 @@ pub(super) struct Maintenance {
     readers: Mutex<BTreeMap<u64, Instant>>,
     /// Why the last automatic backup was not made.
     pub no_backup: Mutex<Option<String>>,
+    /// What else the daemon has to say.
+    pub notices: Mutex<Vec<Problem>>,
 }
 
 pub(super) struct ReadGuard<'a>(&'a Maintenance, u64);
@@ -113,6 +115,7 @@ impl Maintenance {
             next_reader: 0.into(),
             readers: Default::default(),
             no_backup: Default::default(),
+            notices: Default::default(),
         }
     }
     pub fn reading(&self) -> ReadGuard<'_> {
@@ -207,6 +210,7 @@ impl Maintenance {
                 format!("No automatic backup is made: {why}."),
             ));
         }
+        problems.extend(self.notices.lock().unwrap().iter().cloned());
         problems
     }
 

@@ -360,6 +360,9 @@ pub(super) async fn ready(
     hold: Hold,
     brought: &Brought,
 ) -> Result<Chain, String> {
+    if let Some(why) = shared.updates.barred(name) {
+        return Err(why);
+    }
     let plugin = name.starts_with(PLUGIN);
     match &hold {
         Hold::There(_, there) if plugin => {

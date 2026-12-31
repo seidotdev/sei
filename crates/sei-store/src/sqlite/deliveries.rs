@@ -234,6 +234,10 @@ fn put(tx: &Transaction<'_>, new: &DeliveryIntent, state: &str, why: Option<&str
 }
 
 fn begin(tx: &Transaction<'_>, new: &DeliveryIntent) -> Result<()> {
+    let barred = "SELECT EXISTS(SELECT 1 FROM barred WHERE ability='deliver')";
+    if tx.query_row(barred, [], |r| r.get(0))? {
+        return Err(StoreError::CannotRun(super::estop::BARRED_WHY));
+    }
     // It took a while to check, and the user may have changed their mind.
     let now = deliverable(tx, new.task_id)?;
     if now.snapshot != new.snapshot {

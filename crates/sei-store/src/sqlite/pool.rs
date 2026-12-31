@@ -296,6 +296,23 @@ impl StorePool {
             })
     }
 
+    /// What else somebody has to know about, until this is said anew.
+    pub fn set_notices(&self, notices: Vec<super::Problem>) {
+        *self.writer.maintenance.notices.lock().unwrap() = notices;
+    }
+
+    /// The abilities towards the outside that this version was withdrawn for. What has begun goes on.
+    pub fn set_barred(&self, abilities: Vec<String>) -> Result<()> {
+        self.writer
+            .transaction(None, move |tx: &rusqlite::Transaction<'_>| {
+                tx.execute("DELETE FROM barred", [])?;
+                for ability in &abilities {
+                    tx.execute("INSERT OR IGNORE INTO barred(ability) VALUES(?)", [ability])?;
+                }
+                Ok(())
+            })
+    }
+
     /// Numbers about the Space at `home`, and why this program cannot serve it, if it cannot.
     /// Reads only, also while it is served.
     pub fn census(home: &Path) -> Result<(super::Census, Option<super::StoreError>)> {

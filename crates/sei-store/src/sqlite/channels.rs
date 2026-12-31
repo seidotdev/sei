@@ -659,10 +659,11 @@ const REVOKED: &str = "EXISTS(SELECT 1 FROM paired_devices d WHERE d.revoked_at 
 /// Task or a Goal that is stopped waits with it.
 fn may_go() -> String {
     format!(
-        "e.state='pending' AND NOT {REVOKED} AND NOT EXISTS(SELECT 1 FROM effect_receipts o
+        "e.state='pending' AND NOT {REVOKED} AND NOT {} AND NOT EXISTS(SELECT 1 FROM effect_receipts o
         WHERE o.connector_id=e.connector_id AND o.channel_key=e.channel_key AND o.rowid<e.rowid AND o.state IN ('pending','sending'))
         AND NOT EXISTS(SELECT 1 FROM gates k JOIN work_items w ON w.id=k.work_item_id LEFT JOIN work_items g ON g.id=w.goal_id
           WHERE k.id=e.grant_ref AND ({} OR {}))",
+        estop::BARRED,
         estop::OF_WORK,
         estop::PAUSED.0
     )

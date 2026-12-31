@@ -84,8 +84,8 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    if estop::holds(tx, id)? {
-        return Err(StoreError::CannotRun(estop::WHY));
+    if let Some(why) = estop::holds(tx, id)? {
+        return Err(StoreError::CannotRun(why));
     }
     if !run_open {
         return Err(StoreError::CannotRun("the run it belongs to has ended"));
@@ -316,7 +316,7 @@ fn claim(tx: &Transaction<'_>, id: &str) -> Result<EffectClaim> {
         });
     }
     // Held, not withdrawn: once the stop is released it is judged again.
-    if estop::holds(tx, id)? {
+    if estop::holds(tx, id)?.is_some() {
         return Ok(EffectClaim::Taken(now.state));
     }
     let why = match allowed(tx, id) {

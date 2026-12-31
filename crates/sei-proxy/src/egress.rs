@@ -74,7 +74,11 @@ impl Egress {
     pub fn new(loopback: bool, offline: Arc<AtomicBool>) -> io::Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        let tls = ClientConfig::builder()
+        // Named, because a program that has two of them has no default.
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok(Self {

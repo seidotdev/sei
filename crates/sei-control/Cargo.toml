@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 ag-ui = { version = "1.0.0", features = ["sse", "verify"] }
 ag-ui-a2ui = { version = "1.0.0", default-features = false, features = ["schema-validation"] }
+async-trait = "0.1"
 bytes = "1"
 data-encoding = "2"
 http-body-util = "0.1"
@@ -39,6 +40,8 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile = "3"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+# What is signed about new versions of Sei: The Update Framework.
+tough = "0.24.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

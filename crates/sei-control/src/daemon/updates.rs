@@ -1,0 +1,1094 @@
+//! How this Space comes to a newer version of Sei: it looks, says what it found, and keeps a copy that
+//! was checked. Nothing in here starts that copy, or ends what runs.
+use super::*;
+use crate::interaction::invalid;
+use crate::programs;
+use crate::update::{self, Approved, Files, Limit, Own, Policy, Release, Signed, State, now_ms};
+use http_body_util::BodyExt;
+use hyper::{Request, header};
+use hyper_util::rt::TokioIo;
+use sei_store::sqlite::{DATABASE_VERSION, Problem};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use tokio::io::AsyncWriteExt;
+use url::Url;
+
+/// Where Sei publishes its versions, and whom it believes about them at first. Without one, this looks
+/// nowhere by itself.
+const OFFICIAL: Option<(&str, &[u8])> = None;
+
+const NOTICE: &str = "\
+Sei looks once a day whether there is a newer version of it, and whether the one that you have was \
+withdrawn. For that it gets public files that are the same for everybody. Whoever serves them sees your \
+network address, the time and which files, and for a download that tells the version and the kind of \
+computer. Nothing else is sent: not which version you have, and nothing about you, this Space or your \
+work. The first time is ten minutes from now at the earliest. `sei update set off` ends it, and \
+`sei update status` shows what it does.";
+
+const DAY: i64 = 24 * 60 * 60 * 1000;
+const HOUR: i64 = DAY / 24;
+/// Whoever was told can say no before anything is asked for.
+const FIRST: i64 = 10 * 60 * 1000;
+const EVERY: Duration = Duration::from_secs(60);
+/// For how long an approval holds.
+const APPROVED: i64 = 10 * 60 * 1000;
+/// No file with what is signed is larger.
+const LARGEST_FACTS: usize = 10 << 20;
+const ANSWER: Duration = Duration::from_secs(30);
+/// Beside the program itself, twice, so much stays free.
+const SPARE: u64 = 256 << 20;
+
+/// What it gets now, or got last.
+#[derive(Clone, serde::Serialize)]
+struct Going {
+    version: String,
+    got: u64,
+    size: u64,
+    ended: bool,
+    why: Option<String>,
+}
+
+pub(super) struct Updates {
+    home: PathBuf,
+    from: Option<(Url, Vec<u8>)>,
+    state: Mutex<Result<State, String>>,
+    /// One at a time looks or gets something.
+    busy: Arc<tokio::sync::Mutex<()>>,
+    going: Mutex<Option<Going>>,
+    /// Rises when something else was chosen, so that what goes on in the background ends.
+    halt: tokio::sync::watch::Sender<u64>,
+    /// In a test, how long everything here waits.
+    pace: Option<u64>,
+    metered: Option<bool>,
+}
+
+fn kept_wrong(e: &impl std::fmt::Display) -> SeiError {
+    let why = format!("what was chosen about new versions of Sei was not kept: {e}");
+    error(ErrorCode::Internal, &why)
+}
+
+fn no(why: impl Into<String>) -> SeiError {
+    error(ErrorCode::Conflict, &why.into())
+}
+
+fn own() -> Own {
+    Own {
+        version: update::Version::own(),
+        launch: programs::LAUNCH,
+        database: DATABASE_VERSION,
+    }
+}
+
+impl Updates {
+    pub fn new(
+        home: &Path,
+        store: &StorePool,
+        ambient: &HashMap<String, String>,
+    ) -> Result<Self, SeiError> {
+        let test = |name: &str| (ambient.get(name)).filter(|_| cfg!(debug_assertions));
+        let mut from = OFFICIAL.map(|(at, root)| (at.to_owned(), root.to_vec()));
+        if let (Some(at), Some(root)) = (test("SEI_TEST_UPDATES"), test("SEI_TEST_UPDATES_ROOT")) {
+            from = Some((at.clone(), std::fs::read(root).map_err(|e| kept_wrong(&e))?));
+        }
+        let from = from.map(|(at, root)| Ok((at.parse()?, root)));
+        let new = Self {
+            home: home.into(),
+            from: (from.transpose()).map_err(|e: url::ParseError| kept_wrong(&e))?,
+            state: Mutex::new(State::read(home).map_err(|e| e.to_string())),
+            busy: Arc::default(),
+            going: Mutex::new(None),
+            halt: tokio::sync::watch::channel(0).0,
+            pace: test("SEI_TEST_UPDATES_PACE").and_then(|ms| ms.parse().ok()),
+            metered: test("SEI_TEST_METERED").map(|is| is == "1"),
+        };
+        if let Ok(state) = new.state.lock().unwrap().as_mut() {
+            // Once it runs, nobody is told that it is there.
+            let runs = |state: &State, r: &Release| {
+                state.against(r, &own()).is_some()
+                    || programs::own_build().is_some_and(|b| b == r.build)
+            };
+            if state.found.as_ref().is_some_and(|r| runs(state, r)) {
+                state.found = None;
+            }
+            if state.ready.as_ref().is_some_and(|r| runs(state, r)) {
+                (state.ready, state.approved) = (None, None);
+            }
+        }
+        // Before the first turn, and the first request towards the outside.
+        new.publish(store)?;
+        Ok(new)
+    }
+
+    fn state(&self) -> Result<State, SeiError> {
+        self.state.lock().unwrap().clone().map_err(|e| {
+            let why = format!(
+                "what was chosen about new versions of Sei cannot be read: {e}. `sei update set` \
+                 chooses anew"
+            );
+            no(why)
+        })
+    }
+
+    fn change<T>(&self, store: &StorePool, f: impl FnOnce(&mut State) -> T) -> Result<T, SeiError> {
+        let mut held = self.state.lock().unwrap();
+        let mut new = held.clone().map_err(|e| kept_wrong(&e))?;
+        if new.seed.is_empty() {
+            let seed = sei_crypto::random::<16>().map_err(|e| kept_wrong(&e))?;
+            new.seed = data_encoding::HEXLOWER.encode(&seed);
+        }
+        let made = f(&mut new);
+        new.write(&self.home).map_err(|e| kept_wrong(&e))?;
+        *held = Ok(new);
+        drop(held);
+        self.publish(store)?;
+        Ok(made)
+    }
+
+    /// Have the rest of the daemon go by what is known now.
+    fn publish(&self, store: &StorePool) -> Result<(), SeiError> {
+        let state = match &*self.state.lock().unwrap() {
+            Ok(state) => state.clone(),
+            // What this version must not do stays as it was.
+            Err(e) => {
+                let why = format!(
+                    "What was chosen about new versions of Sei cannot be read: {e}. It looks for none \
+                     until `sei update set` chooses anew."
+                );
+                store.set_notices(vec![Problem::new("update", why)]);
+                return Ok(());
+            }
+        };
+        let limits = own_limits(&state);
+        let sends = limits.iter().filter_map(|limit| match limit {
+            Limit::Send(name) => Some(name.clone()),
+            _ => None,
+        });
+        (store.set_barred(sends.collect())).map_err(|e| kept_wrong(&e))?;
+        store.set_notices(cards(&state, self.policy(&state)));
+        Ok(())
+    }
+
+    fn policy(&self, state: &State) -> Policy {
+        state.does(now_ms(), programs::is_kept())
+    }
+
+    /// Why this version begins no turn with the harness or plugin `name`, if it must not.
+    pub fn barred(&self, name: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let limits = state.as_ref().map_or_else(|_| Vec::new(), own_limits);
+        limits.contains(&Limit::Run(name.into())).then(|| {
+            format!(
+                "this version of Sei was withdrawn because of how it runs {name}, so it begins nothing \
+                 with it; see `sei update status`"
+            )
+        })
+    }
+
+    /// What stops it from looking by itself.
+    fn stops(&self, shared: &Shared, state: &State) -> Vec<(&'static str, &'static str)> {
+        let mut stops = Vec::new();
+        if self.from.is_none() {
+            stops.push((
+                "unavailable",
+                "this version of Sei knows no place that says which versions there are; it is updated \
+                 the way it was installed",
+            ));
+        }
+        if shared.providers.offline() {
+            stops.push(("offline", "this Space is offline"));
+        }
+        if shared.held.is_some() {
+            stops.push(("copy", "this is a copy of a Space"));
+        }
+        if self.policy(state) == Policy::Off {
+            stops.push((
+                "off",
+                "it was turned off for this Space, so nobody here hears of a withdrawn version either",
+            ));
+        } else if state.told_ms.is_none() {
+            stops.push(("untold", "nobody was told about it yet"));
+        }
+        stops
+    }
+
+    /// What the next person at this machine is told, once.
+    pub fn notice(&self, shared: &Shared) -> Option<String> {
+        let state = self.state().ok()?;
+        match &self.stops(shared, &state)[..] {
+            [("untold", _)] => return Some(NOTICE.into()),
+            [] => {}
+            _ => return None,
+        }
+        let reminds = matches!(self.policy(&state), Policy::Auto | Policy::Remind);
+        let found = state.ready.as_ref().or(state.found.as_ref())?;
+        if !reminds || state.reminded.as_ref() == Some(&found.version) {
+            return None;
+        }
+        let version = &found.version;
+        Some(match programs::is_kept() {
+            true => format!("Version {version} of Sei is there. `sei update apply` changes to it."),
+            false => format!(
+                "Version {version} of Sei is there. {}, or `sei update apply` has Sei keep a copy of its \
+                 own for this Space, and changes to that.",
+                programs::own_way()
+            ),
+        })
+    }
+
+    pub fn told(&self, shared: &Shared) -> Result<(), SeiError> {
+        if self.notice(shared).is_none() {
+            return Ok(());
+        }
+        self.change(&shared.store, |state| match state.told_ms {
+            None => state.told_ms = Some(now_ms()),
+            Some(_) => {
+                let found = state.ready.as_ref().or(state.found.as_ref());
+                state.reminded = found.map(|found| found.version.clone());
+            }
+        })
+    }
+
+    fn paced(&self, usual: i64) -> i64 {
+        self.pace.map_or(usual, |ms| usual.min(ms as i64))
+    }
+
+    /// Whether it is time to look by itself.
+    fn due(&self, state: &State) -> bool {
+        let (now, first) = (now_ms(), self.paced(FIRST));
+        // After the clock was set back it is not waited for.
+        let since = |at: Option<i64>, long: i64| at.is_none_or(|at| at > now || now - at >= long);
+        let wait = if state.why.is_some() { HOUR } else { DAY };
+        since(state.told_ms, first) && since(state.tried_ms, self.paced(wait))
+    }
+}
+
+fn own_limits(state: &State) -> Vec<Limit> {
+    // It reads the whole program the first time, which nearly nobody needs.
+    if state.words.is_empty() {
+        return Vec::new();
+    }
+    let limits = programs::own_build().map(|build| state.limits(build));
+    limits.unwrap_or_default().to_vec()
+}
+
+fn names(limits: &[Limit]) -> String {
+    let named = limits.iter().map(|limit| match limit {
+        Limit::Run(name) => format!("turns with {name}"),
+        Limit::Send(name) => match name.as_str() {
+            "call" => "calls that a device makes for an agent".into(),
+            "channel" => "messages to channels".into(),
+            "deliver" => "changes to a branch".into(),
+            "push" => "pushes".into(),
+            _ => "requests that a plugin fills in".into(),
+        },
+        Limit::Write(format) => format!("a database of version {format}"),
+    });
+    named.collect::<Vec<_>>().join(", ")
+}
+
+/// What a person has to know or decide. All else is only in the status.
+fn cards(state: &State, policy: Policy) -> Vec<Problem> {
+    let mut cards = Vec::new();
+    let own = if state.words.is_empty() {
+        None
+    } else {
+        programs::own_build().and_then(|build| state.words.get(build))
+    };
+    if let Some(word) = own.filter(|word| word.withdrawn) {
+        let why = match &*word.why {
+            "" => String::new(),
+            why => format!(": {why}"),
+        };
+        let mut text = format!(
+            "The version of Sei that this Space uses, {}, was withdrawn{why}.",
+            env!("CARGO_PKG_VERSION")
+        );
+        if !word.limits.is_empty() {
+            text += &format!(
+                " Until another version runs, it begins none of these: {}. What has begun goes on.",
+                names(&word.limits)
+            );
+        }
+        if word.unclear {
+            text += " There is more to it that this version does not understand; look at what was \
+                     published about it.";
+        }
+        text += " `sei update status` shows whether there is a better one.";
+        cards.push(Problem::new("update_withdrawn", text));
+    }
+    let Some(found) = state.ready.as_ref().or(state.found.as_ref()) else {
+        return cards;
+    };
+    let quiet = match policy {
+        Policy::Auto | Policy::Remind => false,
+        Policy::Pause | Policy::Pin => !found.urgent,
+        Policy::Off => true,
+    };
+    if quiet {
+        return cards;
+    }
+    let version = &found.version;
+    if !found.needs.is_empty() && !state.agreed.contains(&found.build) {
+        let needs = found.needs.join("; ");
+        cards.push(Problem::new(
+            "update_needs",
+            format!(
+                "Version {version} of Sei asks for more than the one in use: {needs}. To agree to that, \
+                 and change to it, run `sei update apply {version} --agree`. Without that everything stays \
+                 as it is."
+            ),
+        ));
+    } else if found.urgent && policy != Policy::Auto {
+        cards.push(Problem::new(
+            "update_urgent",
+            format!(
+                "Version {version} of Sei mends something that cannot wait. This Space does not take new \
+                 versions by itself; `sei update apply {version}` lets this one through, once."
+            ),
+        ));
+    }
+    cards
+}
+
+/// One public file. `None`: there is no such one. Nothing about this Space goes with it.
+async fn ask(
+    shared: &Shared,
+    url: &Url,
+    from: u64,
+) -> Result<
+    (
+        hyper::Response<hyper::body::Incoming>,
+        tokio::task::JoinHandle<()>,
+    ),
+    String,
+> {
+    if shared.providers.offline() {
+        return Err("this Space is offline".into());
+    }
+    let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+    let mut request = Request::get(&url[url::Position::BeforePath..url::Position::AfterQuery])
+        .header(header::HOST, host)
+        .header(header::USER_AGENT, "sei");
+    if from > 0 {
+        request = request.header(header::RANGE, format!("bytes={from}-"));
+    }
+    let request = (request.body(proxy::whole(Vec::new()))).map_err(|e| e.to_string())?;
+    let asked = async {
+        let stream = shared.proxy.reach(url).await.map_err(relay::unreached)?;
+        let made = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await;
+        let (mut send, connection) = made.map_err(|e| e.to_string())?;
+        let connection = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        match send.send_request(request).await {
+            Ok(answer) => Ok((answer, connection)),
+            Err(e) => {
+                connection.abort();
+                Err(e.to_string())
+            }
+        }
+    };
+    let late = |_| "no answer in time".to_owned();
+    tokio::time::timeout(ANSWER, asked).await.map_err(late)?
+}
+
+/// A small file, whole.
+async fn small(shared: &Shared, url: &Url) -> Result<Option<bytes::Bytes>, String> {
+    let (answer, connection) = ask(shared, url, 0).await?;
+    let got = async {
+        match answer.status().as_u16() {
+            200 => {}
+            403 | 404 | 410 => return Ok(None),
+            // It says where else to look. Whoever was asked is the only one that this asks.
+            other => return Err(format!("it answered {other}")),
+        }
+        let body = interaction::whole(answer.into_body(), LARGEST_FACTS);
+        let body = tokio::time::timeout(ANSWER, body).await;
+        let body = body.map_err(|_| "no answer in time")?;
+        body.map(Some)
+            .ok_or_else(|| "its answer broke off or is too long".into())
+    };
+    let got = got.await;
+    connection.abort();
+    got
+}
+
+/// What is signed now: at the place that this version knows, or in the folder `from`.
+async fn signed(shared: &Arc<Shared>, from: Option<&Path>) -> Result<Signed, String> {
+    let updates = &shared.updates;
+    let (at, root) = (updates.from.as_ref())
+        .ok_or("this version of Sei does not know whom to believe about new versions")?;
+    let known = known(&updates.home).map_err(|e| e.to_string())?;
+    let asker = shared.clone();
+    let network = from.is_none();
+    let get = move |url: Url| {
+        let shared = asker.clone();
+        async move {
+            if network {
+                return small(&shared, &url).await;
+            }
+            let at = url.to_file_path().map_err(|()| "no folder")?;
+            match tokio::fs::metadata(&at).await {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+                Ok(is) if is.len() > LARGEST_FACTS as u64 => return Err("it is too long".into()),
+                Ok(_) => {}
+            }
+            let all = tokio::fs::read(&at).await.map_err(|e| e.to_string())?;
+            Ok(Some(all.into()))
+        }
+    };
+    let at = match from {
+        None => at.clone(),
+        Some(folder) => folder_url(folder)?,
+    };
+    update::look(root, Files(get), &at, &known).await
+}
+
+fn folder_url(folder: &Path) -> Result<Url, String> {
+    let full = sei_os::fs::full(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    Url::from_directory_path(full).map_err(|()| "that is no folder".into())
+}
+
+fn known(home: &Path) -> io::Result<PathBuf> {
+    let all = home.join("updates");
+    sei_os::fs::folder(&all)?;
+    let known = all.join("known");
+    sei_os::fs::folder(&known)?;
+    Ok(known)
+}
+
+/// Look, and keep what it says. The caller has `busy`.
+async fn look(shared: &Arc<Shared>, from: Option<&Path>) -> Result<Signed, SeiError> {
+    let updates = &shared.updates;
+    updates.state()?;
+    let was = updates.halt.borrow().to_owned();
+    let said = signed(shared, from).await;
+    let own = own();
+    updates.change(&shared.store, |state| {
+        let now = now_ms();
+        if from.is_none() {
+            state.tried_ms = Some(now);
+            state.why = said.as_ref().err().cloned();
+        }
+        let Ok(said) = &said else { return };
+        if from.is_none() {
+            state.looked_ms = Some(now);
+        }
+        state.hears(said);
+        let still = |r: &Release| said.releases.contains(r) && state.against(r, &own).is_none();
+        let gone = state.ready.as_ref().is_some_and(|ready| !still(ready));
+        state.found = state.best(said, &own, false).cloned();
+        if gone {
+            state.ready = None;
+            state.approved = None;
+        }
+    })?;
+    if updates.state()?.ready.is_none() {
+        programs::discard(&updates.home)?;
+    }
+    let said = said.map_err(|why| {
+        let why = format!(
+            "what is known about new versions of Sei is not to be believed or had now: {why}"
+        );
+        error(ErrorCode::HostUnreachable, &why)
+    })?;
+    match *updates.halt.borrow() == was {
+        true => Ok(said),
+        false => Err(no("something else was chosen meanwhile")),
+    }
+}
+
+/// The one that is asked for by its version, or the best one.
+fn wanted<'a>(
+    state: &State,
+    said: &'a Signed,
+    version: Option<&str>,
+) -> Result<&'a Release, SeiError> {
+    let own = own();
+    let Some(version) = version else {
+        return state.best(said, &own, true).ok_or_else(|| {
+            no("there is no newer version for this Space; `sei update status` shows what it goes by")
+        });
+    };
+    let named = said.releases.iter().find(|r| r.version == version);
+    let named = named.ok_or_else(|| {
+        no(format!(
+            "there is no version {version} of Sei for {}",
+            update::platform()
+        ))
+    })?;
+    match state.against(named, &own) {
+        None => Ok(named),
+        Some(why) => Err(no(format!(
+            "this Space does not take version {version}: {why}"
+        ))),
+    }
+}
+
+fn agreed(state: &State, release: &Release) -> Result<(), SeiError> {
+    if release.needs.is_empty() || state.agreed.contains(&release.build) {
+        return Ok(());
+    }
+    Err(error(
+        ErrorCode::GateRequired,
+        &format!(
+            "version {} asks for more than the one in use: {}. To agree to that, add `--agree`",
+            release.version,
+            release.needs.join("; ")
+        ),
+    ))
+}
+
+/// Get a copy of `release` and keep it, checked. The caller has `busy`.
+async fn get(shared: &Arc<Shared>, release: &Release, from: Option<&Path>) -> Result<(), String> {
+    let updates = &shared.updates;
+    let going = |got: u64| {
+        *updates.going.lock().unwrap() = Some(Going {
+            version: release.version.clone(),
+            got,
+            size: release.size,
+            ended: false,
+            why: None,
+        });
+    };
+    going(0);
+    known(&updates.home).map_err(|e| e.to_string())?;
+    let part = (updates.home.join("updates")).join(format!("{}.part", release.build));
+    let (sum, mut got) = begun(&part, release.size)
+        .await
+        .map_err(|e| e.to_string())?;
+    let room = |at: &Path, more: u64| match sei_os::fs::free(at) {
+        Ok(free) if free < more + SPARE => Err("the disk is too full for it".to_owned()),
+        _ => Ok(()),
+    };
+    room(&updates.home, release.size - got)?;
+    let copies = programs::kept().map_err(|e| e.to_string())?;
+    let there = copies.ancestors().find(|at| at.exists());
+    room(there.unwrap_or(&copies), release.size)?;
+    let mut sum = sum;
+    let name = format!("{}.{}", release.build, release.name);
+    if got < release.size {
+        match from {
+            Some(folder) => {
+                let file = folder.join("targets").join(&name);
+                let file = tokio::fs::File::open(&file).await;
+                let mut file = file.map_err(|e| format!("{name}: {e}"))?;
+                (sum, got) = (Sha256::new(), 0);
+                let mut to = Part::new(&part, false).await?;
+                let mut some = vec![0; 1 << 20];
+                loop {
+                    let n = tokio::io::AsyncReadExt::read(&mut file, &mut some).await;
+                    match n.map_err(|e| e.to_string())? {
+                        0 => break,
+                        n => to.add(&some[..n], &mut sum, &mut got, release.size).await?,
+                    }
+                    going(got);
+                }
+                to.close().await?;
+            }
+            None => {
+                let (at, _) = updates.from.as_ref().ok_or("there is nowhere to get it")?;
+                let url = at
+                    .join(&format!("targets/{name}"))
+                    .map_err(|e| e.to_string())?;
+                let (answer, connection) = ask(shared, &url, got).await?;
+                let taken = async {
+                    let on = match answer.status().as_u16() {
+                        206 => true,
+                        200 => {
+                            (sum, got) = (Sha256::new(), 0);
+                            false
+                        }
+                        other => return Err(format!("it answered {other}")),
+                    };
+                    let mut to = Part::new(&part, on).await?;
+                    let mut body = answer.into_body();
+                    loop {
+                        let next = tokio::time::timeout(ANSWER, body.frame()).await;
+                        let next = next.map_err(|_| "nothing more came")?;
+                        let Some(frame) = next else { break };
+                        let frame = frame.map_err(|e| e.to_string())?;
+                        if let Ok(data) = frame.into_data() {
+                            to.add(&data, &mut sum, &mut got, release.size).await?;
+                            going(got);
+                        }
+                    }
+                    to.close().await
+                };
+                let taken = taken.await;
+                connection.abort();
+                taken?;
+            }
+        }
+    }
+    if got < release.size {
+        return Err("it broke off; the next time it goes on from there".into());
+    }
+    let build = data_encoding::HEXLOWER.encode(&sum.finalize());
+    if build != release.build {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err("what came is not what was signed, so it was thrown away".into());
+    }
+    let (home, version, launch) = (
+        updates.home.clone(),
+        release.version.clone(),
+        release.launch,
+    );
+    let from = part.clone();
+    let kept = tokio::task::spawn_blocking(move || {
+        programs::prepare(&home, &from, &build, &version, launch)
+    });
+    let kept = kept.await.map_err(|e| e.to_string())?;
+    let _ = tokio::fs::remove_file(&part).await;
+    kept.map_err(|e| e.message)
+}
+
+/// What came of it before.
+async fn begun(part: &Path, size: u64) -> io::Result<(Sha256, u64)> {
+    let (at, all) = (part.to_owned(), part.with_file_name(""));
+    let read = tokio::task::spawn_blocking(move || {
+        // Of any other one nothing is needed any more.
+        for one in std::fs::read_dir(&all)?.flatten() {
+            let other = one.path();
+            if other.extension().is_some_and(|e| e == "part") && other != at {
+                let _ = std::fs::remove_file(other);
+            }
+        }
+        let mut sum = Sha256::new();
+        let mut file = match std::fs::File::open(&at) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((sum, 0)),
+            file => file?,
+        };
+        let got = io::copy(&mut file, &mut sum)?;
+        if got > size {
+            std::fs::remove_file(&at)?;
+            return Ok((Sha256::new(), 0));
+        }
+        Ok((sum, got))
+    });
+    read.await.map_err(io::Error::other)?
+}
+
+struct Part(tokio::fs::File);
+
+impl Part {
+    async fn new(at: &Path, on: bool) -> Result<Self, String> {
+        let mut how = std::fs::OpenOptions::new();
+        how.create(true).write(true).append(on).truncate(!on);
+        let file = sei_os::fs::private(&mut how).open(at);
+        Ok(Self(tokio::fs::File::from_std(
+            file.map_err(|e| e.to_string())?,
+        )))
+    }
+
+    async fn add(
+        &mut self,
+        data: &[u8],
+        sum: &mut Sha256,
+        got: &mut u64,
+        most: u64,
+    ) -> Result<(), String> {
+        *got += data.len() as u64;
+        if *got > most {
+            let _ = self.0.set_len(0).await;
+            return Err("it is longer than what was signed".into());
+        }
+        sum.update(data);
+        self.0.write_all(data).await.map_err(|e| e.to_string())
+    }
+
+    async fn close(mut self) -> Result<(), String> {
+        self.0.flush().await.map_err(|e| e.to_string())
+    }
+}
+
+/// Get it, and write down what became of that. The caller has `busy`.
+async fn bring(shared: &Arc<Shared>, release: &Release, from: Option<&Path>) -> Result<(), String> {
+    let updates = &shared.updates;
+    let mut halt = updates.halt.subscribe();
+    let got = tokio::select! {
+        got = get(shared, release, from) => got,
+        _ = halt.changed() => Err(HALTED.into()),
+    };
+    let kept = updates.change(&shared.store, |state| match &got {
+        Ok(()) => {
+            state.failed.clear();
+            state.ready = Some(release.clone());
+            state.approved = None;
+        }
+        Err(why) if why == HALTED => {}
+        Err(why) => {
+            state.failed.retain(|build, _| *build == release.build);
+            let failed = state.failed.entry(release.build.clone()).or_default();
+            failed.times += 1;
+            failed.last_ms = now_ms();
+            failed.why.clone_from(why);
+        }
+    });
+    let got = got.and(kept.map_err(|e| e.message));
+    if let Some(going) = &mut *updates.going.lock().unwrap() {
+        going.ended = true;
+        going.why = got.as_ref().err().cloned();
+    }
+    got
+}
+
+const HALTED: &str = "something else was chosen meanwhile";
+
+/// Whether what goes over the network now may cost something. If nobody can tell, it does not.
+async fn metered(updates: &Updates) -> bool {
+    if let Some(is) = updates.metered {
+        return is;
+    }
+    // This sends nothing. It is the network of a phone that is made by an iPhone.
+    let way = tokio::net::UdpSocket::bind("0.0.0.0:0").await;
+    if let Ok(socket) = way
+        && socket.connect("192.0.2.1:9").await.is_ok()
+        && let Ok(std::net::SocketAddr::V4(own)) = socket.local_addr()
+        && own.ip().octets()[..3] == [172, 20, 10]
+    {
+        return true;
+    }
+    let (program, args): (_, &[&str]) = match std::env::consts::OS {
+        "linux" => (
+            "busctl",
+            &[
+                "get-property",
+                "org.freedesktop.NetworkManager",
+                "/org/freedesktop/NetworkManager",
+                "org.freedesktop.NetworkManager",
+                "Metered",
+            ],
+        ),
+        "windows" => (
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[void][Windows.Networking.Connectivity.NetworkInformation,Windows,ContentType=WindowsRuntime]; \
+                 [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile().GetConnectionCost().NetworkCostType",
+            ],
+        ),
+        _ => return false,
+    };
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let said = tokio::time::timeout(Duration::from_secs(20), command.output()).await;
+    let said = said.ok().and_then(Result::ok).map(|said| said.stdout);
+    let said = String::from_utf8_lossy(&said.unwrap_or_default())
+        .trim()
+        .to_owned();
+    // Yes, and most likely yes. The other two are no and most likely no.
+    ["u 1", "u 3", "Fixed", "Variable"].contains(&&*said)
+}
+
+/// What it does by itself, without anybody who waits for it.
+pub(super) async fn run(shared: Arc<Shared>) {
+    let updates = &shared.updates;
+    if updates.from.is_none() {
+        return;
+    }
+    let every = updates
+        .pace
+        .map_or(EVERY, |ms| Duration::from_millis(ms).min(EVERY));
+    loop {
+        tokio::time::sleep(every).await;
+        let Ok(state) = updates.state() else { continue };
+        // A pause that is over changes what a person is told.
+        let over = |s: &State| s.until_ms.is_some_and(|until| until <= now_ms());
+        if over(&state) {
+            let back = updates.policy(&state);
+            let chosen = updates.change(&shared.store, |state| {
+                (state.policy, state.before, state.until_ms) = (Some(back), None, None);
+            });
+            kept(chosen);
+        }
+        if !updates.stops(&shared, &state).is_empty() || !updates.due(&state) {
+            continue;
+        }
+        let Ok(_busy) = updates.busy.try_lock() else {
+            continue;
+        };
+        if let Err(e) = look(&shared, None).await {
+            crate::log!(
+                "sei: did not learn about new versions of Sei: {}",
+                e.message
+            );
+            continue;
+        }
+        kept(by_itself(&shared).await);
+    }
+}
+
+fn kept<T>(done: Result<T, SeiError>) {
+    if let Err(e) = done {
+        crate::log!("sei: {}", e.message);
+    }
+}
+
+async fn by_itself(shared: &Arc<Shared>) -> Result<(), SeiError> {
+    let updates = &shared.updates;
+    let state = updates.state()?;
+    let Some(found) = state.found.clone() else {
+        return Ok(());
+    };
+    let there = state
+        .ready
+        .as_ref()
+        .is_some_and(|ready| ready.build == found.build);
+    // So often in a row, each time after a longer wait, and then no more until somebody asks for it.
+    let failed = state.failed.get(&found.build);
+    let rests = failed.is_some_and(|failed| {
+        let wait = updates.paced(HOUR << failed.times.min(update::TRIES));
+        failed.times >= update::TRIES || now_ms() - failed.last_ms < wait
+    });
+    let may = updates.policy(&state) == Policy::Auto && agreed(&state, &found).is_ok();
+    if there || rests || !may || metered(updates).await {
+        return Ok(());
+    }
+    // It is in the status why it did not come.
+    let _ = bring(shared, &found, None).await;
+    Ok(())
+}
+
+fn folder(params: &Value) -> Result<Option<PathBuf>, SeiError> {
+    match params["from"].as_str() {
+        None => Ok(None),
+        Some(from) if Path::new(from).is_absolute() => Ok(Some(from.into())),
+        Some(_) => Err(invalid("from has to be the full path of a folder")),
+    }
+}
+
+fn may_ask(shared: &Shared, from: Option<&Path>) -> Result<(), SeiError> {
+    match from.is_none() && shared.providers.offline() {
+        true => Err(error(
+            ErrorCode::OfflineModeBlocked,
+            "this Space is offline, so it looks nowhere; `--from` takes a folder that was brought here",
+        )),
+        false => Ok(()),
+    }
+}
+
+const BUSY: &str = "it gets a version already; `sei update status` shows how far it is";
+
+/// To look takes a moment, and whoever asks waits for that. To get a version takes long.
+async fn alone(updates: &Updates) -> Result<tokio::sync::OwnedMutexGuard<()>, SeiError> {
+    let alone = tokio::time::timeout(Duration::from_secs(10), updates.busy.clone().lock_owned());
+    alone.await.map_err(|_| no(BUSY))
+}
+
+pub(super) async fn check(shared: &View) -> Result<Value, SeiError> {
+    may_ask(shared, None)?;
+    let updates = &shared.updates;
+    let _busy = alone(updates).await?;
+    look(&shared.shared, None).await?;
+    status(shared)
+}
+
+/// Begin to get a version. It goes on after the answer.
+pub(super) async fn prepare(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let from = folder(params)?;
+    may_ask(shared, from.as_deref())?;
+    let version = params["version"].as_str().map(str::to_owned);
+    let agree = params["agree"] == true;
+    let updates = &shared.updates;
+    let busy = alone(updates).await?;
+    *updates.going.lock().unwrap() = Some(Going {
+        version: version.clone().unwrap_or_default(),
+        got: 0,
+        size: 0,
+        ended: false,
+        why: None,
+    });
+    let shared = shared.shared.clone();
+    shared.update(|life| life.clients += 1);
+    // As long as this goes on the daemon stays, although nobody is connected.
+    let stays = Departure(shared.clone());
+    tokio::spawn(async move {
+        let (_busy, _stays) = (busy, stays);
+        let updates = &shared.updates;
+        let done = async {
+            let from = from.as_deref();
+            let said = look(&shared, from).await?;
+            let state = updates.state()?;
+            let release = wanted(&state, &said, version.as_deref())?.clone();
+            agree_to(&shared, &release, agree)?;
+            let ready = state.ready.as_ref();
+            if ready.is_some_and(|ready| ready.build == release.build) {
+                return Ok(());
+            }
+            bring(&shared, &release, from).await.map_err(no)
+        };
+        let done = done.await;
+        if let Some(going) = &mut *updates.going.lock().unwrap() {
+            going.ended = true;
+            going.why = done.err().map(|e| e.message);
+        }
+    });
+    Ok(json!({}))
+}
+
+fn agree_to(shared: &Shared, release: &Release, agree: bool) -> Result<(), SeiError> {
+    if agree && !release.needs.is_empty() {
+        let build = release.build.clone();
+        (shared.updates).change(&shared.store, |state| state.agreed.insert(build))?;
+    }
+    agreed(&shared.updates.state()?, release)
+}
+
+/// Let the copy that waits take this Space over, for a short time and once. What is signed is looked at
+/// again for that.
+pub(super) async fn approve(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let from = folder(params)?;
+    may_ask(shared, from.as_deref())?;
+    let updates = &shared.updates;
+    let _busy = alone(updates).await?;
+    let said = look(&shared.shared, from.as_deref()).await?;
+    let state = updates.state()?;
+    let ready = (state.ready.clone())
+        .ok_or_else(|| no("no new version is here and waits; `sei update get` brings one"))?;
+    if params["version"]
+        .as_str()
+        .is_some_and(|v| v != ready.version)
+    {
+        return Err(no(format!(
+            "version {} waits here, and not that one",
+            ready.version
+        )));
+    }
+    wanted(&state, &said, Some(&ready.version))?;
+    agree_to(shared, &ready, params["agree"] == true)?;
+    let at = programs::at(&ready.build).map_err(|e| kept_wrong(&e))?;
+    let now = now_ms();
+    let does = updates.policy(&state);
+    updates.change(&shared.store, |state| {
+        // With a copy of its own it would else do from now on what is usual for that.
+        state.policy.get_or_insert(does);
+        state.approved = Some(Approved {
+            build: ready.build.clone(),
+            until_ms: said.until_ms.min(now + APPROVED),
+        });
+    })?;
+    Ok(json!({ "version": ready.version, "program": at }))
+}
+
+pub(super) fn set(shared: &View, params: &Value) -> Result<Value, SeiError> {
+    let updates = &shared.updates;
+    let read = |name: &str| (!params[name].is_null()).then(|| params[name].clone());
+    let policy: Option<Policy> = (read("policy").map(serde_json::from_value).transpose())
+        .map_err(|_| invalid("policy has to be auto, remind, pause, pin or off"))?;
+    let channel = (read("channel").map(serde_json::from_value).transpose())
+        .map_err(|_| invalid("channel has to be stable or preview"))?;
+    let days = params["days"].as_i64();
+    if policy == Some(Policy::Pause) && !days.is_some_and(|days| (1..=365).contains(&days)) {
+        return Err(invalid("a pause takes from 1 to 365 days"));
+    }
+    if policy.is_none() && channel.is_none() {
+        return Err(invalid("policy or channel is required"));
+    }
+    {
+        // Whoever chooses also mends what cannot be read. What was withdrawn is learned again.
+        let mut state = updates.state.lock().unwrap();
+        if state.is_err() {
+            *state = Ok(State::default());
+        }
+    }
+    updates.halt.send_modify(|halt| *halt += 1);
+    let own = own();
+    let gone = updates.change(&shared.store, |state| {
+        let now = updates.policy(state);
+        if let Some(policy) = policy {
+            state.before = (policy == Policy::Pause).then_some(match now {
+                Policy::Pause => state.before.unwrap_or(Policy::Remind),
+                now => now,
+            });
+            state.until_ms = days
+                .filter(|_| policy == Policy::Pause)
+                .map(|days| now_ms() + days * DAY);
+            state.policy = Some(policy);
+        }
+        if let Some(channel) = channel {
+            state.channel = channel;
+        }
+        // Whoever turns it on knows about it.
+        if matches!(policy, Some(Policy::Auto | Policy::Remind)) {
+            state.told_ms.get_or_insert(now_ms());
+        }
+        state.approved = None;
+        let not =
+            |r: &Option<Release>| r.as_ref().is_some_and(|r| state.against(r, &own).is_some());
+        let (found, ready) = (not(&state.found), not(&state.ready));
+        if found {
+            state.found = None;
+        }
+        if ready {
+            state.ready = None;
+        }
+        // The other channel is looked at soon.
+        state.tried_ms = state.tried_ms.filter(|_| channel.is_none());
+        ready
+    })?;
+    if gone {
+        programs::discard(&updates.home)?;
+    }
+    status(shared)
+}
+
+pub(super) fn told(shared: &View) -> Result<Value, SeiError> {
+    shared.updates.told(shared)?;
+    status(shared)
+}
+
+pub(super) fn status(shared: &View) -> Result<Value, SeiError> {
+    let updates = &shared.updates;
+    let state = updates.state()?;
+    let policy = updates.policy(&state);
+    let stops = updates.stops(shared, &state);
+    let why: Vec<_> = (stops.iter())
+        .map(|(reason, why)| json!({ "reason": reason, "why": why }))
+        .collect();
+    let release = |r: &Release| {
+        json!({ "version": r.version, "channel": r.channel, "urgent": r.urgent, "size": r.size,
+            "needs": r.needs, "agreed": agreed(&state, r).is_ok() })
+    };
+    let failed = (state.found.as_ref())
+        .and_then(|found| state.failed.get(&found.build))
+        .map(|failed| json!({ "times": failed.times, "why": failed.why, "gave_up": failed.times >= update::TRIES }));
+    let own = match state.words.is_empty() {
+        true => None,
+        false => programs::own_build().and_then(|build| state.words.get(build)),
+    };
+    let withdrawn = own.filter(|word| word.withdrawn).map(|word| {
+        json!({ "why": word.why, "begins_none_of": names(&word.limits), "limits": word.limits,
+            "unclear": word.unclear })
+    });
+    Ok(json!({
+        "program": programs::about(),
+        "own_way": programs::own_way(),
+        "keeps_itself": programs::is_kept(),
+        "from": updates.from.as_ref().map(|(at, _)| at),
+        "looks": stops.is_empty(),
+        "stopped_by": why,
+        "policy": policy,
+        "until_ms": state.until_ms.filter(|_| policy == Policy::Pause),
+        "channel": state.channel,
+        "looked_ms": state.looked_ms,
+        "tried_ms": state.tried_ms,
+        "why": state.why,
+        "found": state.found.as_ref().map(release),
+        "ready": state.ready.as_ref().map(release),
+        "least": state.least,
+        "failed": failed,
+        "withdrawn": withdrawn,
+        "going": *updates.going.lock().unwrap(),
+        "notice": NOTICE,
+    }))
+}

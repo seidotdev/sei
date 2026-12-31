@@ -88,6 +88,7 @@ mod telemetry;
 mod terminal;
 mod tools;
 mod tunnel;
+mod updates;
 mod web;
 pub(crate) use checks::plain as one_line;
 pub(crate) use hosts::Elsewhere;
@@ -283,6 +284,7 @@ struct Shared {
     funnel: Option<u16>,
     observe: crate::provider::Observe,
     telemetry: telemetry::Telemetry,
+    updates: updates::Updates,
     /// Why nothing here goes on, if so. It can be read all the same.
     held: Option<Held>,
     /// History copied from other Spaces. Only somebody on this machine reads it.
@@ -523,6 +525,12 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "telemetry.set"
         | "telemetry.status"
         | "telemetry.told"
+        | "update.approve"
+        | "update.check"
+        | "update.prepare"
+        | "update.set"
+        | "update.status"
+        | "update.told"
         | "tools.add"
         | "tools.approve"
         | "tools.list"
@@ -556,6 +564,8 @@ fn harmless(method: &str) -> bool {
             | "telemetry.preview"
             | "telemetry.set"
             | "telemetry.status"
+            | "update.set"
+            | "update.status"
             | "worker.list"
             | "device.revoke"
             | "session.list"
@@ -1074,6 +1084,7 @@ pub async fn run(
     };
     let copied = crate::transfer::histories(&home);
     let telemetry = telemetry::Telemetry::new(&home, &store, &copied, &ambient, begun_ms);
+    let updates = updates::Updates::new(&home, &store, &ambient).map_err(DaemonError::Init)?;
     let shared = Arc::new(Shared {
         life: Mutex::new(Life {
             resident: explicit,
@@ -1147,6 +1158,7 @@ pub async fn run(
         funnel: config.funnel,
         observe: config.observe,
         telemetry,
+        updates,
         held,
         copied,
     });
@@ -1155,6 +1167,10 @@ pub async fn run(
     if explicit && let Some(notice) = shared.telemetry.notice(&shared) {
         eprintln!("{notice}");
         (shared.telemetry.told(&shared)).map_err(DaemonError::Init)?;
+    }
+    if explicit && let Some(notice) = shared.updates.notice(&shared) {
+        eprintln!("{notice}");
+        (shared.updates.told(&shared)).map_err(DaemonError::Init)?;
     }
     let remote = network::wanted(&shared).await.map_err(DaemonError::Init)?;
     let channels = channels::wanted(&shared).await.map_err(DaemonError::Init)?;
@@ -1190,6 +1206,7 @@ pub async fn run(
     let observing = tokio::spawn(observe::run(shared.clone(), sent));
     let telling = tokio::spawn(push::run(shared.clone()));
     let counting = tokio::spawn(telemetry::run(shared.clone()));
+    let renewing = tokio::spawn(updates::run(shared.clone()));
     let waking = tokio::spawn(tasks::wake(shared.clone(), left));
     let tests = shared.ambient.contains_key("SEI_TEST_PROTOCOLS");
     (shared.protocols.start(&shared.path, tests).await).map_err(DaemonError::Io)?;
@@ -1243,6 +1260,7 @@ pub async fn run(
     let _ = observing.await;
     telling.abort();
     counting.abort();
+    renewing.abort();
     waking.abort();
     let settled = tokio::time::timeout(crate::worker::STOP_GRACE * 2, async {
         loop {
@@ -1478,6 +1496,9 @@ async fn serve(mut stream: UnixStream, shared: Arc<Shared>, caller: Caller) {
     });
     if let (Caller::Local(_), Some(notice)) = (caller, shared.telemetry.notice(&shared)) {
         ready["telemetry_notice"] = json!(notice);
+    }
+    if let (Caller::Local(_), Some(notice)) = (caller, shared.updates.notice(&shared)) {
+        ready["update_notice"] = json!(notice);
     }
     let ready = match caller {
         Caller::Local(_) => Ok(ready),
@@ -2395,6 +2416,9 @@ async fn run_turn(
             json!({ "outcome": { "not_sent": "unavailable", "end": end } }),
         ))
     };
+    if let Some(why) = shared.updates.barred(&place.choice.provider) {
+        return not_sent(&why);
+    }
     let mut claimed = false;
     let mut told = prompt.to_owned();
     // It is told what the user says, and nothing of Sei's own.
@@ -3329,6 +3353,12 @@ async fn handle(
         "telemetry.preview" => telemetry::preview(shared),
         "telemetry.set" => telemetry::set(shared, params),
         "telemetry.told" => telemetry::told(shared),
+        "update.status" => updates::status(shared),
+        "update.check" => updates::check(shared).await,
+        "update.prepare" => updates::prepare(shared, params).await,
+        "update.approve" => updates::approve(shared, params).await,
+        "update.set" => updates::set(shared, params),
+        "update.told" => updates::told(shared),
         "device.pair_create" => network::invite(shared, params, None).await,
         "device.list" => network::list(shared).await,
         "worker.list" => hosts::list(shared).await,

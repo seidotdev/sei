@@ -1400,7 +1400,7 @@ fn a_stopped_goal_holds_its_own_work_only() {
         block_on(s.pool.intend(&effect(id, &run, mine))).unwrap();
     }
     let claim = |id: &str| block_on(s.pool.claim_effect(id)).unwrap();
-    assert!(matches!(claim("sent"), EffectClaim::Send(_)));
+    s.barred("push", || matches!(claim("sent"), EffectClaim::Send(_)));
 
     let bot = s.create(&draft("tester", &[s.a])).unwrap().id;
     let allowed = BotChange::AllowDispatch {
@@ -3369,6 +3369,20 @@ impl Space {
         next
     }
 
+    /// `begins` answers whether something goes out. It does not while this version is barred from
+    /// `ability`, and to be barred from all else is nothing to it.
+    fn barred(&self, ability: &str, begins: impl Fn() -> bool) {
+        self.pool.set_barred(vec![ability.into()]).unwrap();
+        assert!(!begins(), "{ability}");
+        let all = ["call", "channel", "deliver", "push", "request"];
+        let others = all.into_iter().filter(|one| *one != ability);
+        self.pool
+            .set_barred(others.map(Into::into).collect())
+            .unwrap();
+        assert!(begins(), "{ability}");
+        self.pool.set_barred(Vec::new()).unwrap();
+    }
+
     /// The name and text of the part that may go out now.
     fn sends(&self, channel: ConnectorId) -> (String, String) {
         match self.part(channel) {
@@ -3650,8 +3664,12 @@ fn connector_channel_binding_dedupes_delivery_key_and_handles_chunked_effect_out
         let sql = "UPDATE work_items SET estop_at=?1 WHERE id=?2";
         s.db().execute(sql, (at, what.to_string())).unwrap();
     };
-    let ready = block_on(s.pool.next_part(channel)).unwrap();
-    assert!(matches!(ready, NextPart::Send { .. }));
+    s.barred("channel", || {
+        matches!(
+            block_on(s.pool.next_part(channel)).unwrap(),
+            NextPart::Send { .. }
+        )
+    });
     let claim = || block_on(s.pool.claim_part(&format!("{first}:1"))).unwrap();
     for what in [goal, task] {
         halt(what, Some("2026-01-01T00:00:00.000Z"));
@@ -7437,6 +7455,9 @@ fn a_request_of_a_plugin_is_kept_before_it_is_sent_and_never_repeated_while_nobo
     install("3", "builds");
     ask(plugin.id, "o3", "main").unwrap();
     ask(plugin.id, "o3b", "next").unwrap();
+    s.pool.set_barred(vec!["request".into()]).unwrap();
+    assert!(matches!(claim("o3"), EffectClaim::Taken(state) if state == "pending"));
+    s.pool.set_barred(vec!["push".into()]).unwrap();
     let EffectClaim::Send(sent) = claim("o3") else {
         panic!("it can go");
     };
@@ -8606,7 +8627,7 @@ fn a_purge_leaves_nothing_of_a_call_but_that_nobody_knows_its_end() {
     .unwrap();
     let [lost, waits] = [set[0].id, set[1].id];
     let take = |id| block_on(s.pool.take_call(id, None, None, true)).map_err(|e| e.message);
-    take(lost).unwrap();
+    s.barred("call", || take(lost).is_ok());
     let why = CallAnswer::Unknown("ann closed the app".into());
     block_on(s.pool.answer_call(lost, None, true, why)).unwrap();
     s.end(&first, Outcome::Succeeded);
@@ -9881,7 +9902,9 @@ fn what_the_person_rejected_carries_nothing_further() {
         unchecked: false,
         ..intent("three")
     };
-    block_on(s.pool.begin_delivery(&again)).unwrap();
+    s.barred("deliver", || {
+        block_on(s.pool.begin_delivery(&again)).is_ok()
+    });
 }
 
 mod durable_waits {

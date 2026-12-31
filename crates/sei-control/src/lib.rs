@@ -33,6 +33,7 @@ pub mod terminal;
 pub mod transfer;
 pub mod trust;
 mod ui;
+mod update;
 mod upkeep;
 mod verify;
 mod ways;

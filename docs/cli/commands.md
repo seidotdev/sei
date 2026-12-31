@@ -962,6 +962,10 @@ When you release a stop, nothing starts again by itself. A turn that was suspend
 | `sei diary search "<words>" [--agent <id>] [--from <day>] [--to <day>] [--limit <N>] [--json]` | Find text in what you and your agents said, across all Sessions and Bots or in one, newest first: 20 results, at most 100. Every word must match; punctuation is literal, and Chinese works from one character. Days are `YYYY-MM-DD` in this machine's time zone, or the one in `time_zone = "Europe/Paris"` in the Space's `config.toml`. Tool output is not searched. The index is `search.db`; it can be deleted while the daemon is stopped, and Sei makes it again. Of an archived stretch only the title and the last report are found |
 | `sei diary read --agent <id> [--date <day>] [--before-seq <seq>] [--limit <N>] [--json]` | Show what one Session or Bot said and did, newest first: messages, and one line for each tool call and result. A page holds up to 100 entries and 16 KB; when there is more, the command says which `--before-seq` goes on. Agents have the same view as a tool, limited to their own Session since its last reset: they can look up earlier messages, and open large command output in parts of up to 16 KB |
 | `sei diary erase-event <event-id> [--allow [--vendor-transcripts] \| --grant <permission-id>]` | Empty one event for good; `sei logs --positions` lists the IDs. Without an option it only shows what would go and what it does not reach. `--allow` permits exactly that, once, within 15 minutes, and prints the permission's ID. `--grant` then purges it; the same again tells how that ended. Both need somebody at a terminal of this machine who types what is asked, and exit `3` otherwise. An archived event is refused. [What a purge does](../guide/security.md#purging) |
+| `sei update status\|check [--json]` | See [which version this Space uses](#newer-versions), what is known about newer ones, and what stops Sei from looking. `check` looks now, and downloads nothing |
+| `sei update get [<version>] [--agree] [--from <folder>]` | Download a newer version and check it. The one in use goes on |
+| `sei update apply [<version>] [--agree] [--from <folder>] [--wait <seconds>]` | The same, and then let it take over, as `sei daemon upgrade` does. `--agree` agrees to what it asks for that the one in use did not have. `--from` takes everything from a folder instead of the network |
+| `sei update set auto\|remind\|pause\|pin\|off [--days <N>] [--channel stable\|preview]` | Choose [what this Space does by itself](#newer-versions). A pause needs `--days` |
 | `sei telemetry status\|preview\|on\|off [--json]` | See or choose [what Sei tells its makers](#product-telemetry) about how this Space is used |
 | `sei trace <task\|run\|session> [--limit <N>] [--json]` | [Show where time and tokens went](#where-time-and-tokens-went), step by step |
 | `sei debug replay <session-id\|name> [--json]` | [Go through a Session's stored history again](#going-through-a-history-again), also when it is archived. No model is asked and nothing runs |
@@ -985,6 +989,46 @@ metrics = "127.0.0.1:9464"   # Prometheus reads /metrics here
 - Restart the daemon after changing `[observe]`. Traces start with new turns. Sei retries a backlog only while the same collector address stays configured. Changing the address, starting with OTLP off, or upgrading from a checkpoint without an address discards the export backlog. Your local history stays intact. After a crash, some spans may arrive twice with the same IDs.
 - Prometheus counters cover the whole local history. Both exports keep the model labels `gpt-5.4`, `claude-sonnet-4-6` and `unknown`. All other names appear as `custom`, with counters combined per harness. Use `sei usage` or `sei trace` locally to see the original names.
 - For vendor CLIs, set opt-outs in the environment that starts the daemon or remote Worker. Restart it after a change. Sei passes through `DO_NOT_TRACK`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` and `OTEL_SDK_DISABLED` when set to `1` or `true`. It passes through `CLAUDE_CODE_ENABLE_TELEMETRY` and `GEMINI_TELEMETRY_ENABLED` when set to `0` or `false`. Each CLI determines which values it supports. These settings do not control `[observe]`.
+
+### Newer Versions
+
+This version of Sei knows no place that says which versions there are, so it looks for none; `sei update status` says so. You update it the way you installed it, and then run `sei daemon upgrade`. The rules below already hold for the versions that will look.
+
+- **Nothing changes by itself.** At most a newer version is downloaded and checked. It takes over when you run `sei update apply`. That looks once more first: a version that was withdrawn meanwhile, or whose signatures are too old, does not take over.
+- **You are told first.** The first command prints on stderr what looking means. Sei looks ten minutes after that at the earliest, so that you can turn it off before. A command that an agent runs does not count as telling you.
+- **You choose, for each Space:**
+
+| `sei update set` | It looks once a day | It downloads by itself | It tells you |
+|---|---|---|---|
+| `auto` | Yes | Yes, but not over a network that costs something, and only with enough free space | Once for each version |
+| `remind` | Yes | No | Once for each version |
+| `pause --days <N>` | Yes | No | Only what cannot wait. After that it does what it did before |
+| `pin` | Yes | No | Only what cannot wait |
+| `off` | No | No | Nothing, also not that your version was withdrawn |
+
+Without a choice it is `remind`, or `auto` for a Space that was made with a copy that Sei keeps itself. Sei keeps such a copy from the first `sei update get` or `apply` on. Then `apply` moves this Space to it. Sei never writes to what Homebrew, Cargo or you installed.
+
+- **Not everybody gets a version on the same day.** Each Space draws its place for that by itself and tells nobody. `sei update check` and `get` do not wait for it. Something that cannot wait comes to everybody at once.
+- **You can have previews** with `--channel preview`. Leaving that channel goes back to no older version.
+- **A download that fails** is tried again after a while, five times at most, and goes on where it broke off. `sei update status` shows why.
+- **What is asked for says nothing about you.** Everybody gets the same public files. Whoever serves them sees your network address, the time and which files, and a download tells the version and the kind of computer. Your own version, this Space and how an update went are not sent. Sei follows no redirect.
+- **What it goes by is signed,** and by more than one key. Sei refuses a file that was changed, is too old, or is older than what it has seen already. It checks a folder in the same way.
+- **Without a network,** also with `sei daemon start --offline`, `--from <folder>` takes a copy of those public files that you brought.
+- **A new version may ask for more,** such as another permission of the system. Then it waits for your `--agree`.
+
+#### When a version is withdrawn
+
+Those who release Sei can withdraw a version. Nobody gets it any more, and the Spaces that use it get a card. That alone stops nothing.
+
+If a version does something harmful, they can also name what it must not begin any more. It is one of these, and nothing else:
+
+| Named | What does not begin |
+|---|---|
+| A harness or a plugin | Turns with it, also private questions |
+| Pushes, messages to channels, deliveries to a branch, calls that a device makes for an agent, or requests that a plugin fills in | New ones of that kind. They wait, and are not lost |
+| A version of the database | Making a database of that version, or changing one into it. One that is of that version already still opens |
+
+What has begun goes on. You can still see what became of it, export, purge and repair. No restart, offline start or choice of yours ends this: it ends when another version runs, or when it is taken back. Sei does not guess about a name that it does not know: it says so on the card, and stops nothing for it.
 
 ### Product telemetry
 
