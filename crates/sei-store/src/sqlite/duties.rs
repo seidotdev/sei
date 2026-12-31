@@ -180,12 +180,14 @@ pub(super) fn closed(tx: &Transaction<'_>, task: &str) -> Result<()> {
 /// Wake the leads of the batches `which` that nothing is missing from. What is only held, or tried
 /// again, is still missing. This happens once: a batch that was settled is not watched any more.
 fn settle(tx: &Transaction<'_>, which: &str, id: &str) -> Result<()> {
+    // By the Task: with `+`, SQLite does not go through all runs of the batch for each of them.
+    const RUNS: &str = "runs r WHERE r.task_id=w.id AND +r.dispatch_batch_id=d.batch_id";
     let back: Vec<String> = tx
         .prepare(&format!(
             "SELECT d.id FROM coordination_duties d WHERE d.status='watching_batch' AND d.duty_kind='batch_fanin' AND {which}
              AND NOT EXISTS(SELECT 1 FROM json_each(d.members_json) m JOIN work_items w ON w.id=m.value
-               LEFT JOIN runs r ON r.task_id=w.id AND r.dispatch_batch_id=d.batch_id
-               GROUP BY w.id HAVING count(r.id)>count(r.outcome) OR (count(r.id)=0 AND max({})))",
+               WHERE EXISTS(SELECT 1 FROM {RUNS} AND r.outcome IS NULL)
+                 OR (NOT EXISTS(SELECT 1 FROM {RUNS}) AND {}))",
             graph::UNDONE
         ))?
         .query_map([id], |r| r.get(0))?
