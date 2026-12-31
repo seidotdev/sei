@@ -11,7 +11,7 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     store::{
         Cited, FeedCard, HandedIn, LedElsewhere, NewFinding, OwnedResult, PartResult, ResultPage,
-        ResultStore, Shared, SharedResult, Sharing, StoreCaller, StoreResult,
+        ResultStore, Shared, SharedResult, Sharing, StoreCaller, StoreResult, Within,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -192,8 +192,13 @@ const PARTS: usize = 50;
 
 /// What is a part of a Goal of the Bot but has another lead. It sees what these handed in, where it
 /// works or may read just that, and nothing of any other project, not even that there is something. What a
-/// result says it sees where it works itself, or where the user shares it.
-pub(super) fn led_elsewhere(db: &Connection, bot: &str) -> Result<Vec<LedElsewhere>> {
+/// result says it sees where it works itself, or where the user shares it. A context of `within` gets no
+/// more than that holds.
+pub(super) fn led_elsewhere(
+    db: &Connection,
+    bot: &str,
+    within: &Within,
+) -> Result<Vec<LedElsewhere>> {
     let mut query = db.prepare_cached(&format!(
         "WITH RECURSIVE down(goal,id,its) AS (
            SELECT id,id,1 FROM work_items WHERE owner_agent_id=?1 AND kind='goal' AND lifecycle='open' AND plan_status='ready'
@@ -215,14 +220,14 @@ pub(super) fn led_elsewhere(db: &Connection, bot: &str) -> Result<Vec<LedElsewhe
         })
     })?;
     let hidden = ways::hidden(db, "")?;
-    let may = |project: &Option<String>| match project {
-        Some(project) => scope::reads(db, bot, project),
-        None => Ok(true),
+    let sees = |project: &Option<String>| match project {
+        Some(project) => scope::sees(db, bot, within, project),
+        None => Ok(Some(true)),
     };
     let mut all = Vec::new();
     for part in parts {
         let mut part = part?;
-        if hidden.contains(&part.id) || !may(&part.project_id)? {
+        if hidden.contains(&part.id) || sees(&part.project_id)?.is_none() {
             continue;
         }
         let mut inner = db.prepare_cached(&format!(
@@ -241,25 +246,23 @@ pub(super) fn led_elsewhere(db: &Connection, bot: &str) -> Result<Vec<LedElsewhe
         })?;
         for one in kept {
             let (id, project, entries, open): (_, Option<String>, _, _) = one?;
-            if part.results.len() == CITED || hidden.contains(&id) || !may(&project)? {
+            if part.results.len() == CITED || hidden.contains(&id) {
                 continue;
             }
+            let Some(all) = sees(&project)? else {
+                continue;
+            };
             let last = parse(entries)?
                 .into_iter()
                 .rev()
                 .find(|e| e.kind == "report");
-            // It is the end of what was said there, which can quote anything of that project.
-            let whole = open
-                || match &project {
-                    Some(project) => bots::allows(db, bot, project)?,
-                    None => true,
-                };
             part.results
                 .extend(last.filter(Entry::stands).map(|e| PartResult {
                     result: e.reference(),
+                    // It is the end of what was said there, which can quote anything of that project.
+                    summary: (all || (open && e.open())).then_some(e.summary),
                     title: e.title,
                     project_id: project,
-                    summary: whole.then_some(e.summary),
                 }));
         }
         all.push(part);

@@ -191,7 +191,7 @@ fn changed(tx: &Transaction<'_>, item: &str) -> Result<()> {
 
 /// Why other results cannot be chosen for the Task now, if so.
 fn refuses(tx: &Transaction<'_>, item: &str) -> Result<()> {
-    let split = "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)";
+    let split = super::graph::SPLIT;
     let why = against(
         tx,
         item,

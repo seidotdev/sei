@@ -91,7 +91,7 @@ A Goal that you made with `--ongoing` goes on until you end it. One without it e
 
 A Goal that ends cannot be completed while something in it still watches. Decide what becomes of that first:
 
-- **A check:** `sei tasks update <check-id> --goal <other-goal-id>` has it watch for another open Goal, with the Bot of that one. It keeps its times, what it saw last and what is still to be looked at, and what you rejected is not suggested again.
+- **A check:** `sei tasks update <check-id> --goal <other-goal-id>` has it watch for another open Goal, with the Bot of that one. It keeps its times, what it saw last and what is still to be looked at, and what you rejected is not suggested again. It cannot leave a Goal that is stopped, and from one with a budget only with a budget of its own.
 - **A Goal without an end that is a part of this one:** `sei tasks update <goal-id> --no-goal` lets it go on by itself, with the same ID, Tasks and history. If the Goal around it has a budget, give it one of its own first. While that Goal is stopped, it cannot leave it.
 - **Neither is needed any more:** `sei tasks end <goal-id>`, or `sei tasks cancel <check-id>` for one check.
 

@@ -595,7 +595,19 @@ pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
         return Ok(());
     }
     has_place(tx, goal, draft)?;
-    // It leaves nothing behind that holds for it now. `goal` was read as an id.
+    leaves(tx, root, goal)?;
+    let other = format!(
+        "w.lead_named=0 AND w.owner_agent_id IS NOT (SELECT o.owner_agent_id FROM work_items o WHERE o.id='{goal}')"
+    );
+    let why = "another Bot leads that Goal, so this would go over to it unseen; name a Bot for it first with `sei tasks lead`, \
+               which shows all that goes along";
+    refuse(against(tx, root, &[(&other, why)])?)?;
+    attach(tx, root, goal)
+}
+
+/// Refuse to move `root` to `goal` out of something that holds for it now and would not there.
+pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
+    // `goal` was read as an id.
     let left = |is: &str| {
         above_is(&format!(
             "{is} AND p.id NOT IN (WITH RECURSIVE over(id) AS (SELECT '{goal}' UNION SELECT x.parent_id FROM work_items x
@@ -606,12 +618,10 @@ pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
     // What is split up has no budget itself, but each of its parts can.
     let limited = format!(
         "{} AND EXISTS(WITH RECURSIVE tree(id) AS (SELECT w.id WHERE w.budget_json IS NULL UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id
-           WHERE c.budget_json IS NULL AND c.lifecycle IN ('open','completing','parked'))
-           SELECT 1 FROM tree WHERE NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=tree.id))",
-        left("p.budget_json IS NOT NULL")
-    );
-    let other = format!(
-        "w.lead_named=0 AND w.owner_agent_id IS NOT (SELECT o.owner_agent_id FROM work_items o WHERE o.id='{goal}')"
+           WHERE c.budget_json IS NULL AND c.lifecycle IN ('open','completing','parked') AND c.plan_status<>'rejected')
+           SELECT 1 FROM tree WHERE NOT {})",
+        left("p.budget_json IS NOT NULL"),
+        SPLIT.replace("w.id", "tree.id")
     );
     refuse(against(
         tx,
@@ -626,14 +636,8 @@ pub(super) fn link(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()> {
                 "what it is a part of has a budget, which would hold for it no longer; give it, or each of its parts, one of its own first, with \
                  `sei tasks update --budget-usd`",
             ),
-            (
-                &other,
-                "another Bot leads that Goal, so this would go over to it unseen; name a Bot for it first with `sei tasks lead`, \
-                 which shows all that goes along",
-            ),
         ],
-    )?)?;
-    attach(tx, root, goal)
+    )?)
 }
 
 pub(super) fn open_goal(db: &Connection, goal: &str) -> Result<()> {
@@ -768,7 +772,7 @@ pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
             // Only a person completes a Goal.
             "SELECT w.kind='task' AND w.review=0 AND NOT {} AND NOT {} AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {}
                AND NOT EXISTS(SELECT 1 FROM gates q WHERE q.status='pending' AND q.work_item_id=w.id),
-               EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id),
+               {SPLIT},
                -- Nothing holds the parts together against a check of its own.
                w.verifier_json->>'$.command' IS NULL
                  AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND {})
@@ -1064,6 +1068,10 @@ pub(super) fn change(
                     depend(tx, &id, &on.to_string())?;
                 }
                 inputs::update(tx, &id, uses, not_uses)?;
+                // Moved, it has to have what limits it from now on.
+                if let Some(asked) = budget {
+                    super::budget::set(tx, &id, asked)?;
+                }
                 if let Some(goal) = goal_id {
                     link(tx, &id, &goal.to_string())?;
                 }
@@ -1073,9 +1081,6 @@ pub(super) fn change(
                         &format!("UPDATE work_items SET max_open=coalesce(?,max_open),max_drafts=coalesce(?,max_drafts),updated_at={NOW} WHERE id=?"),
                         (max_open, max_drafts, &id),
                     )?;
-                }
-                if let Some(asked) = budget {
-                    super::budget::set(tx, &id, asked)?;
                 }
                 if let Some(on) = share_results {
                     results::set_open(tx, &id, *on)?;

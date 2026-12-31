@@ -269,7 +269,7 @@ pub(super) fn set(
     };
     type Row = (bool, String, Option<String>);
     let (whole, kind, goal): Row = tx.query_row(
-        "SELECT (parent_id IS NULL OR parent_id=goal_id) AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id),kind,goal_id FROM work_items w WHERE id=?",
+        "SELECT (parent_id IS NULL OR parent_id=goal_id) AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND c.plan_status<>'rejected'),kind,goal_id FROM work_items w WHERE id=?",
         [task],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;

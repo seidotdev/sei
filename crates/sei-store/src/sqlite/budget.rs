@@ -48,8 +48,9 @@ pub(super) fn set(tx: &Transaction<'_>, id: &str, asked: &Budget) -> Result<()> 
         return Err(StoreError::CannotRun("a Task has no such limit"));
     }
     let split = &format!(
-        "w.kind='task' AND NOT {} AND EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)",
-        race::IS.0
+        "w.kind='task' AND NOT {} AND {}",
+        race::IS.0,
+        super::graph::SPLIT
     );
     let why = "this Task is split up and uses nothing itself; limit its parts or its Goal";
     if let Some(why) = runs::against(tx, id, &[(split.as_str(), why)])? {

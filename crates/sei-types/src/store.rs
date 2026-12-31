@@ -6371,8 +6371,9 @@ pub trait BotStore {
         gate: crate::id::GateId,
         answer: Result<String, String>,
     ) -> StoreResult<()>;
-    /// The parts of its Goals that others lead, as far as it may read what they hand in.
-    async fn led_elsewhere(&self, bot: AgentId) -> StoreResult<Vec<LedElsewhere>>;
+    /// The parts of its Goals that others lead, as far as it may read what they hand in, and as far as a
+    /// context of `within` may hold that.
+    async fn led_elsewhere(&self, bot: AgentId, within: Within) -> StoreResult<Vec<LedElsewhere>>;
     /// Sessions of the Bot and its own conversation that still take a turn.
     async fn at_work_for(&self, bot: AgentId) -> StoreResult<Vec<AgentId>>;
     /// Add to a Task of the Bot what the user has just said about it, word for word.
@@ -6414,10 +6415,11 @@ pub trait BotStore {
     ) -> StoreResult<Proposed>;
     /// The last words of the last ended run of each Task the Bot is in charge of, by the run's
     /// own vendor session, and how Sei's own check of it ended. What came before a reset, or was
-    /// purged, is not among them.
+    /// purged, is not among them, and what was found about all of a Goal only as far as `within` holds it.
     async fn reports(
         &self,
         bot: AgentId,
+        within: Within,
     ) -> StoreResult<std::collections::HashMap<String, RunReport>>;
 }
 

@@ -579,10 +579,17 @@ fn at_rest(tx: &Transaction<'_>, agent: &str, req: &RunRequest) -> Result<()> {
     Ok(())
 }
 
-/// The last that the Session of `w` ran was for another Goal than `w` is for now. A Task that had none and
-/// joins its first one is still the same work.
-const ELSEWHERE: &str = "coalesce((SELECT r.nearest_goal IS NOT iif(w.kind='goal',w.id,w.goal_id) AND (r.nearest_goal IS NOT NULL OR w.kind='goal') FROM runs r
-    WHERE r.agent_id=w.bound_agent_id ORDER BY r.rowid DESC LIMIT 1),0)";
+/// The Goal that a run of `w` is for. Without one, whether `w` is a part of something or stands alone.
+const RUNS_FOR: &str = "iif(w.kind='goal',w.id,coalesce(w.goal_id,'a part of '||w.parent_id))";
+
+/// The last that the Session of `w` ran was for another Goal than `w` is for now. A Task that stood alone
+/// and joins its first one is still the same work.
+fn elsewhere() -> String {
+    format!(
+        "coalesce((SELECT r.nearest_goal IS NOT {RUNS_FOR} AND (r.nearest_goal IS NOT NULL OR w.kind='goal') FROM runs r
+           WHERE r.agent_id=w.bound_agent_id ORDER BY r.rowid DESC LIMIT 1),0)"
+    )
+}
 
 /// Why a run is not simply tried again.
 pub(super) const UNSEEN: &str = "nobody saw how this run ended; check what it left behind, then run the Task again with `--reviewed`";
@@ -766,7 +773,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         };
         tx.execute(
             &format!("INSERT INTO runs(id,task_id,task_revision,definition_snapshot_json,trigger_key,agent_id,initiator_member_id,input_sha256,dispatch_batch_id,budget_json,admitted_at,scheduled_at,nearest_goal)
-             VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW},?,(SELECT iif(kind='goal',id,goal_id) FROM work_items WHERE id=?2))"),
+             VALUES(?,?,?,?,?,?,?,?,?,(SELECT budget_json FROM work_items WHERE id=?2),{NOW},?,(SELECT {RUNS_FOR} FROM work_items w WHERE w.id=?2))"),
             (&run_id, &id, task.revision, definition.to_string(), trigger, agent, member,
              &input, &batch, &req.scheduled_at),
         )?;
@@ -777,7 +784,7 @@ fn run(tx: &Transaction<'_>, caller: &StoreCaller, req: &RunRequest) -> Result<R
         None => false,
     };
     // The same run goes on where it was. Another one is for what the work is a part of now.
-    let elsewhere = req.retry.is_none() && against(tx, &id, &[(ELSEWHERE, "")])?.is_some();
+    let elsewhere = req.retry.is_none() && against(tx, &id, &[(&elsewhere(), "")])?.is_some();
     if isolated
         && (req.retry.is_some()
             || dispatch::unresolved(tx, task.bound.as_deref().unwrap_or_default())?)

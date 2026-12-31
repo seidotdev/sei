@@ -629,7 +629,7 @@ async fn board(
     projects: &[Project],
     within: &Within,
 ) -> Result<Value, SeiError> {
-    let mut reports = store.reports(bot.id).await?;
+    let mut reports = store.reports(bot.id, within.clone()).await?;
     let mut tasks = store.work_items(None).await?;
     tasks.retain(|task| task.bot_id == Some(bot.id));
     if within.is_some() {
@@ -698,16 +698,7 @@ async fn board(
         }
         shown
     });
-    let mut others = store.led_elsewhere(bot.id).await?;
-    if let Some(within) = within {
-        let held = |of: &Option<String>| {
-            (of.as_ref()).is_none_or(|of| within.iter().any(|p| p.project().to_string() == *of))
-        };
-        others.retain(|part| held(&part.project_id));
-        for part in &mut others {
-            part.results.retain(|one| held(&one.project_id));
-        }
-    }
+    let others = store.led_elsewhere(bot.id, within.clone()).await?;
     let others = others.iter().map(|part| {
         let handed_in = part.results.iter().map(|one| {
             json!({ "result": one.result, "title": one.title, "project": one.project_id, "summary": one.summary })

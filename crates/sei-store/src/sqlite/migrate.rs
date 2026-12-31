@@ -599,6 +599,18 @@ mod tests {
         let why = install_schema(&mut db, 60).unwrap_err().to_string();
         assert!(why.contains("a Goal that somebody outside wrote"), "{why}");
         assert_eq!(all(&db, PARENTS), parents);
+        assert!(why.contains(": wrk_a, wrk_b. With"), "{why}");
+        // Done as it says, the upgrade goes through, and these stay where they were.
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.db");
+        db.execute("VACUUM INTO ?", [copy.to_str().unwrap()])
+            .unwrap();
+        let mut ended = Connection::open(&copy).unwrap();
+        let end = "UPDATE work_items SET lifecycle='archived' WHERE id IN ('wrk_a','wrk_b')";
+        ended.execute_batch(end).unwrap();
+        install_schema(&mut ended, 60).unwrap();
+        let theirs = "SELECT parent_id||' '||origin_role FROM work_items WHERE id='wrk_a'";
+        assert_eq!(all(&ended, theirs), ["wrk_goal owner"]);
         wrote(&db, "owner");
 
         install_schema(&mut db, 60).unwrap();
@@ -689,6 +701,11 @@ mod tests {
             ))
             .unwrap();
         }
+        db.execute_batch(
+            "INSERT INTO work_items(id,kind,origin_role,title,created_at,updated_at) VALUES('wrk_5','task','owner','t','now','now');
+             UPDATE work_items SET parent_id='wrk_5' WHERE id='wrk_4';",
+        )
+        .unwrap();
         let receipt = serde_json::json!({ "run_id": "run_3",
             "session": { "session_id": agt('3'), "coordinator_id": one } });
         db.execute(
@@ -743,6 +760,14 @@ mod tests {
             .unwrap();
         let session = agt('3').replace("agt_", "ses_");
         assert_eq!(now, (session.clone(), session));
+        let ran_for: Vec<Option<String>> = db
+            .prepare("SELECT nearest_goal FROM runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ran_for, [None, Some("a part of wrk_5".into())]);
         let waits: Vec<String> = db
             .prepare("SELECT status FROM agent_queue_items ORDER BY id")
             .unwrap()

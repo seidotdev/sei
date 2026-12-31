@@ -10,7 +10,7 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     store::{
         Choice, Gap, Left, Part, Review, ReviewStore, ReviewSubject, ReviewView, StoreResult,
-        Verdict, Whole,
+        Verdict, Whole, Within,
     },
 };
 use serde_json::{Value, json};
@@ -314,7 +314,7 @@ pub(super) fn gaps(db: &Connection, id: &str, goal: bool) -> Result<Vec<Gap>> {
     if lead(db, id)?.is_some() {
         let why = match whole(db, id)? {
             Some(whole) if whole.done => None,
-            Some(whole) => Some(format!("its lead found: {}", whole.missing.join("; "))),
+            Some(whole) => Some(format!("{LEAD_FOUND}{}", whole.missing.join("; "))),
             None => Some(
                 "its lead did not say yet whether all of it together is what was wanted".into(),
             ),
@@ -657,8 +657,12 @@ fn view(db: &Connection, id: &str) -> Result<ReviewView> {
 }
 
 /// What there is to say about the reviews of open work that the Bot leads, and about its Goals of which
-/// all is over.
-pub(super) fn led(db: &Connection, bot: &str) -> Result<Vec<(String, ReviewView)>> {
+/// all is over. A context of `within` gets no more than that holds.
+pub(super) fn led(
+    db: &Connection,
+    bot: &str,
+    within: &Within,
+) -> Result<Vec<(String, ReviewView)>> {
     let all: Vec<String> = db
         .prepare_cached(&format!(
             "SELECT w.id FROM work_items w WHERE w.owner_agent_id=? AND w.origin_role='owner' AND w.lifecycle='open' AND w.plan_status='ready'
@@ -668,13 +672,53 @@ pub(super) fn led(db: &Connection, bot: &str) -> Result<Vec<(String, ReviewView)
         .collect::<rusqlite::Result<_>>()?;
     let mut led = Vec::new();
     for id in all {
-        let view = view(db, &id)?;
+        let mut view = view(db, &id)?;
+        let mut all = true;
+        for project in scope::of_work(db, &id)? {
+            all &= scope::sees(db, bot, within, &project)? == Some(true);
+        }
+        if !all {
+            limit(db, bot, within, &mut view)?;
+        }
         if view.required || view.current.is_some() || view.over {
             led.push((id, view));
         }
     }
     Ok(led)
 }
+
+/// Take out what is about a project that the Bot gets nothing of, and all words of somebody who saw every
+/// part, as these can quote what the Bot does not read.
+fn limit(db: &Connection, bot: &str, within: &Within, view: &mut ReviewView) -> Result<()> {
+    let mut gaps = Vec::new();
+    for mut gap in std::mem::take(&mut view.gaps) {
+        if let Some(task) = &gap.task_id {
+            let project: Option<String> = db
+                .prepare_cached("SELECT project_id FROM work_items WHERE id=?")?
+                .query_row([task], |r| r.get(0))?;
+            if let Some(project) = project
+                && scope::sees(db, bot, within, &project)?.is_none()
+            {
+                continue;
+            }
+        } else if gap.why.starts_with(LEAD_FOUND) {
+            gap.why = "its lead found that something is missing".into();
+        }
+        gaps.push(gap);
+    }
+    view.gaps = gaps;
+    view.whole = None;
+    if let Some(review) = &mut view.current
+        && !review.findings.is_empty()
+    {
+        review.findings = vec![
+            "what it found is shown to the user only, as it can quote what you do not read".into(),
+        ];
+    }
+    Ok(())
+}
+
+const LEAD_FOUND: &str = "its lead found: ";
 
 /// Whether one begins by itself, so that nobody has to do anything yet.
 pub(super) fn coming(db: &Connection, id: &str) -> Result<bool> {

@@ -782,6 +782,7 @@ pub(super) fn moved(tx: &Transaction<'_>, id: &str, goal: &str) -> Result<bool> 
             "the Bot of that Goal does not work in the project of this check",
         ));
     }
+    graph::leaves(tx, id, goal)?;
     let mut kept = sources(tx, id)?;
     kept.was_in.push(check.goal.clone());
     keep(tx, id, &kept)?;

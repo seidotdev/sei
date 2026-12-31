@@ -13,7 +13,7 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     store::{
         BotChange, BotDraft, BotPlan, BotStore, BotView, Choice, DispatchGrant, Finding, Lane,
-        LedElsewhere, LookInto, Proposal, Proposed, RunReport, StoreCaller, StoreResult,
+        LedElsewhere, LookInto, Proposal, Proposed, RunReport, StoreCaller, StoreResult, Within,
     },
 };
 use serde_json::{Value, json};
@@ -1024,8 +1024,8 @@ impl BotStore for StorePool {
             .await
     }
 
-    async fn led_elsewhere(&self, bot: AgentId) -> StoreResult<Vec<LedElsewhere>> {
-        self.reading(move |db| super::results::led_elsewhere(db, &bot.to_string()))
+    async fn led_elsewhere(&self, bot: AgentId, within: Within) -> StoreResult<Vec<LedElsewhere>> {
+        self.reading(move |db| super::results::led_elsewhere(db, &bot.to_string(), &within))
             .await
     }
 
@@ -1102,6 +1102,7 @@ impl BotStore for StorePool {
     async fn reports(
         &self,
         bot: AgentId,
+        within: Within,
     ) -> StoreResult<std::collections::HashMap<String, RunReport>> {
         self.reading(move |db| {
             let observed = session::OBSERVED;
@@ -1175,7 +1176,7 @@ impl BotStore for StorePool {
                 let (task, title) = row?;
                 reports.entry(task).or_default().asks.push(title);
             }
-            for (task, view) in super::review::led(db, &bot.to_string())? {
+            for (task, view) in super::review::led(db, &bot.to_string(), &within)? {
                 reports.entry(task).or_default().review = Some(view);
             }
             Ok(reports)

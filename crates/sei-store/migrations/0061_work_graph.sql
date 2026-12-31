@@ -102,11 +102,15 @@ INSERT INTO upgrade_check SELECT (SELECT count(*) FROM work_items_new)=(
         UNION SELECT c.id FROM work_items_new c JOIN down ON c.parent_id=down.id)
     SELECT count(*) FROM down);
 DROP TABLE upgrade_check;
--- Nothing changes silently whose words these are. The name of the constraint is what the user reads.
-CREATE TABLE upgrade_check (same INTEGER NOT NULL, CONSTRAINT "a Task of yours is in a Goal that somebody outside wrote; end one of the two with the version before, then upgrade" CHECK (same = 1)) STRICT;
-INSERT INTO upgrade_check SELECT NOT EXISTS(
-    SELECT 1 FROM work_items_new w JOIN work_items_new p ON p.id=w.parent_id
-    WHERE (CASE w.origin_role WHEN 'owner' THEN 0 WHEN 'member' THEN 1 ELSE 2 END)<(CASE p.origin_role WHEN 'owner' THEN 0 WHEN 'member' THEN 1 ELSE 2 END));
+-- Nothing changes silently whose words these are. What is over stays where it is: nothing runs it again.
+CREATE TABLE upgrade_check (ids TEXT NOT NULL) STRICT;
+CREATE TRIGGER trg_upgrade_check BEFORE INSERT ON upgrade_check
+BEGIN
+    SELECT RAISE(ABORT, 'a Task of yours is in a Goal that somebody outside wrote, which cannot be any more: '||NEW.ids
+        ||'. With the version before, end each of these with `sei tasks cancel`, then upgrade');
+END;
+INSERT INTO upgrade_check SELECT group_concat(id,', ') FROM (SELECT w.id FROM work_items_new w JOIN work_items_new p ON p.id=w.parent_id
+    WHERE w.lifecycle IN ('open','completing','parked') AND (CASE w.origin_role WHEN 'owner' THEN 0 WHEN 'member' THEN 1 ELSE 2 END)<(CASE p.origin_role WHEN 'owner' THEN 0 WHEN 'member' THEN 1 ELSE 2 END) ORDER BY w.id) HAVING count(*)>0;
 DROP TABLE upgrade_check;
 
 -- The triggers and views of other tables name `work_items` while there is none.
@@ -192,7 +196,7 @@ BEGIN
     -- A patrol goes along with the Goal it watches.
     UPDATE work_items SET owner_agent_id=NEW.owner_agent_id
     WHERE goal_id=NEW.id AND execution_mode='wake_bot' AND NEW.owner_agent_id IS NOT NULL AND owner_agent_id IS OLD.owner_agent_id
-      AND lifecycle IN ('open','parked');
+      AND lifecycle IN ('open','parked') AND cancel_at IS NULL;
 END;
 
 CREATE TRIGGER trg_work_items_binding_ins BEFORE INSERT ON work_items
@@ -351,6 +355,8 @@ BEGIN
 END;
 
 -- The Goal that a run was for: its work itself, or the nearest above. A Session that worked for one holds
--- what is no matter of another.
+-- what is no matter of another. For a part of a Task that is in no Goal it says that; nothing means that
+-- the work stood alone. The Goal of a Session could not change until now, so that shows what it ran for.
 ALTER TABLE runs ADD COLUMN nearest_goal TEXT;
-UPDATE runs SET nearest_goal=(SELECT goal_id FROM work_items WHERE id=runs.task_id);
+UPDATE runs SET nearest_goal=coalesce((SELECT goal_id FROM agents WHERE id=runs.agent_id),
+    (SELECT 'a part of '||parent_id FROM work_items WHERE id=runs.task_id));

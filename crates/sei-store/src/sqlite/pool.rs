@@ -332,7 +332,7 @@ impl StorePool {
         result
     }
 
-    /// Atomically attach an independent task tree to a goal, preserving its ordinary parent edges.
+    /// Atomically let an independent task tree work towards a goal, as a person does it.
     pub fn attach_task_tree(
         &self,
         root: sei_types::id::WorkItemId,
@@ -340,7 +340,7 @@ impl StorePool {
     ) -> Result<()> {
         let (root, goal) = (root.to_string(), goal.to_string());
         self.writer
-            .transaction(None, move |tx| super::graph::attach(tx, &root, &goal))
+            .transaction(None, move |tx| super::graph::link(tx, &root, &goal))
     }
 
     /// Report a stream's schema fence. Writers repeat this check inside their transaction.

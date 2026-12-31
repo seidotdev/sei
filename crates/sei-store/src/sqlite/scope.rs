@@ -183,6 +183,29 @@ pub(super) fn reads(db: &Connection, bot: &str, project: &str) -> Result<bool> {
             .exists([bot, project])?)
 }
 
+/// How much of this project the Bot gets in a context of `within` now: nothing, only what was handed in, or
+/// all of it.
+pub(super) fn sees(
+    db: &Connection,
+    bot: &str,
+    within: &Within,
+    project: &str,
+) -> Result<Option<bool>> {
+    let held = match within {
+        None => Some(true),
+        Some(all) => (all
+            .iter()
+            .filter(|held| held.project().to_string() == project))
+        .map(|held| matches!(held, Held::All(_)))
+        .max(),
+    };
+    Ok(match held {
+        Some(all) if bots::allows(db, bot, project)? => Some(all),
+        Some(_) if reads(db, bot, project)? => Some(false),
+        _ => None,
+    })
+}
+
 /// Each still as much as it was.
 fn bound(db: &Connection, bot: &str, all: &BTreeSet<Held>) -> Result<bool> {
     for held in all {

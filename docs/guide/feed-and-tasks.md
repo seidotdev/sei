@@ -219,9 +219,9 @@ Sei checks the whole tree, including access, budget, available slots and Session
 
 - **The same Bot leads both,** or you named a Bot for what moves. Otherwise Sei asks you to [hand it over](./bots-and-sessions.md#hand-work-to-another-bot) first, which shows you all that goes along.
 - **Nothing above it is stopped or set aside,** because it would go on in the other Goal.
-- **If a Goal above it has a budget,** what moves has one of its own, or each of its parts has.
+- **If a Goal above it has a budget,** what moves has one of its own, or each of its parts has. You can set it in the same command; what counts is what it has after the move.
 
-In another Goal, or once you made a Goal of it, the next run gets a new Session, because the old one knows what is no matter of that Goal. A Task that was in no Goal keeps its Session when it joins its first one, and trying a failed run again always stays in the same one. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
+In another Goal, or once you made a Goal of it, the next run gets a new Session, because the old one knows what is no matter of that Goal. A Task that stood alone keeps its Session when it joins its first Goal, and trying a failed run again always stays in the same one. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
 
 ### Goals in Goals
 

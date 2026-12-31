@@ -59,8 +59,9 @@ pub(super) fn again(tx: &Transaction<'_>, id: &str) -> Result<()> {
         .prepare_cached(&format!(
             "SELECT w.goal_id,w.parent_id IS w.goal_id,EXISTS(SELECT 1 FROM agents a WHERE a.id=w.bound_agent_id AND EXISTS({OPEN}))
              FROM work_items w WHERE w.id=? AND w.kind='task' AND w.lifecycle='completed' AND w.execution_mode<>'wake_bot'
-               AND NOT ({is}) AND NOT ({candidate}) AND NOT EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)
-               AND NOT EXISTS(SELECT 1 FROM work_items u WHERE u.id IN (w.parent_id,w.goal_id) AND u.lifecycle<>'open')"
+               AND NOT ({is}) AND NOT ({candidate}) AND NOT {}
+               AND NOT EXISTS(SELECT 1 FROM work_items u WHERE u.id IN (w.parent_id,w.goal_id) AND u.lifecycle<>'open')",
+            super::graph::SPLIT
         ))?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
@@ -115,7 +116,7 @@ pub(super) fn plan(
         .ok_or(StoreError::CannotRun(
             "no Task belongs to that; to go on in a Session of your own, just write to it",
         ))?;
-    let children = "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id)";
+    let children = super::graph::SPLIT;
     let not = [
         (
             "w.lifecycle IN ('open','parked')",

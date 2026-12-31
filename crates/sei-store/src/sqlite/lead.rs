@@ -69,6 +69,7 @@ fn plan(db: &Connection, id: &str, to: AgentId, also: &[WorkItemId]) -> Result<H
            json_array(w.owner_agent_id,w.parent_id,w.project_id,w.lead_named,w.lifecycle,w.trigger_kind,
              (SELECT json_group_array(g.id) FROM (SELECT id FROM standing_grants WHERE scope=w.id AND revoked_at IS NULL ORDER BY id) g),
              (SELECT json_group_array(r.id||'/'||r.attempt_no) FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL),
+             (SELECT json_array(count(*),sum(r.attempt_no)) FROM runs r WHERE r.task_id=w.id),
              (SELECT json_group_array(g.id||g.status) FROM (SELECT id,status FROM gates WHERE work_item_id=w.id AND status IN ('pending','approved') ORDER BY id) g),
              (SELECT json_group_array(e.operation_id||e.state) FROM (SELECT operation_id,state FROM effect_receipts
                 WHERE work_item_id=w.id AND state IN ('pending','sending','unknown') ORDER BY operation_id) e),

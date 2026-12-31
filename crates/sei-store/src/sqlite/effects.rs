@@ -65,7 +65,7 @@ fn allowed(tx: &Transaction<'_>, id: &str) -> Result<()> {
              AND r.task_id=e.work_item_id AND r.agent_id=e.agent_id),
            EXISTS(SELECT 1 FROM gates g WHERE g.id=e.grant_ref AND g.status='approved'
              AND g.payload_json->>'$.request_sha256'=e.request_sha256 AND (g.work_item_id=e.work_item_id OR (g.work_item_id IS NULL AND g.agent_id=e.agent_id))
-             AND (g.payload_json->>'$.revision' IS NULL OR g.payload_json->>'$.revision'=(SELECT t.revision FROM work_items t WHERE t.id=g.work_item_id))
+             AND (g.work_item_id IS NULL OR g.payload_json->>'$.revision'=(SELECT t.revision FROM work_items t WHERE t.id=g.work_item_id))
              AND NOT EXISTS(SELECT 1 FROM effect_receipts o WHERE o.grant_ref=g.id AND o.operation_id<>e.operation_id)
              AND NOT EXISTS(SELECT 1 FROM paired_devices d WHERE d.id=g.resolution_json->>'$.device_id' AND d.revoked_at IS NOT NULL))
            OR (e.grant_ref='project' AND EXISTS(SELECT 1 FROM agents a JOIN workspaces k ON k.id=a.workspace_id
@@ -175,7 +175,7 @@ fn permit(tx: &Transaction<'_>, wish: &Wish) -> Result<Permit> {
     let asked: Option<(String, String)> = tx
         .query_row(
             &format!("SELECT id,status FROM gates g WHERE {SAME} AND status<>'expired'
-             AND (g.payload_json->>'$.revision' IS NULL OR g.payload_json->>'$.revision'=(SELECT revision FROM work_items WHERE id=?3))
+             AND (g.work_item_id IS NULL OR g.payload_json->>'$.revision'=(SELECT revision FROM work_items WHERE id=?3))
              AND NOT EXISTS(SELECT 1 FROM effect_receipts e WHERE e.grant_ref=g.id) ORDER BY rowid DESC LIMIT 1"),
             (&agent, &digest, task),
             |r| Ok((r.get(0)?, r.get(1)?)),
