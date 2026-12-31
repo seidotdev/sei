@@ -64,6 +64,8 @@ fn offline_mode_blocks_all_public_egress_from_the_first_moment() {
         let mut pids = said.split(' ').filter_map(|pid| pid.parse().ok());
         !pids.any(alive)
     });
+    // Whoever is connected gets 2 seconds to leave, and the relay is in use until then.
+    std::thread::sleep(Duration::from_secs(5));
     // It tries a relay that does not answer again after at most twice the time so far.
     let before = reached();
     std::thread::sleep(since.elapsed() * 2 + Duration::from_secs(1));

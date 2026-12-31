@@ -212,16 +212,26 @@ fn waits(dir: &Path) -> Vec<(String, Value)> {
 
 /// Send one command with a key of the caller's, as often as it takes.
 fn keyed(dir: &Path, method: &str, params: &Value, times: usize) {
+    use sei_link::{frame, rpc, uds};
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
         for _ in 0..times {
-            let link = sei_link::local::connect(&dir.join("space"), false, None).await;
-            let mut link = link.unwrap().unwrap();
+            let socket = dir.join("space").join(uds::SOCKET);
+            let mut stream = sei_os::net::UnixStream::connect(socket).await.unwrap();
+            // By hand: a client says that nobody sits here, where a build runs these tests.
+            let hello = rpc::hello("test", "0");
+            let hello = rpc::request("1".into(), "session.hello", hello, None);
             let key = Some("the-key".to_owned());
-            link.call_keyed(method, params.clone(), key).await.unwrap();
+            let asks = rpc::request("2".into(), method, params.clone(), key);
+            for ask in [hello, asks] {
+                frame::write(&mut stream, &ask).await.unwrap();
+                let said = frame::read(&mut stream).await.unwrap();
+                let said = serde_json::to_value(said).unwrap();
+                assert_eq!(said["ok"], true, "{said}");
+            }
         }
     });
 }
