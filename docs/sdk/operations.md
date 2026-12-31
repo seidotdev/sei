@@ -392,7 +392,7 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `protocol.stop` | command | `system.control` * | `protocol`, `version` | Give nothing new to it |
 | `protocol.withdraw` | command | `system.control` * | `protocol`, `version` | Take it out at once |
 | `protocol.restore` | command | `system.control` * | `protocol`, `version` | Have it back |
-| `daemon.status` | query | `daemon.read` * |  | Whether it is offline, and what is wrong with its storage |
+| `daemon.status` | query | `daemon.read` * |  | Whether it is offline, what is wrong with its storage, and as `program` which version serves the Space: `version`, `path` and `installed_by`, which is `cargo`, `homebrew`, `sei` or `null` |
 | `daemon.db_verify` | query | `system.control` * |  | Whether the database and the files are whole |
 | `daemon.db_backup` | command | `system.control` * | `path` | Copy the database to a new file on the machine of the Space |
 | `daemon.start` | command | `system.control` * | `generation`, `offline?` | Keep the daemon running, or take it off the public network |

@@ -897,6 +897,7 @@ pub async fn run(
 ) -> Result<(), DaemonError> {
     let config = crate::provider::Config::read(home).map_err(DaemonError::Config)?;
     crate::transfer::check_start(home).map_err(DaemonError::Init)?;
+    crate::programs::enter(home, replaces.as_deref()).map_err(DaemonError::Init)?;
     let taken = match &replaces {
         Some(generation) => Some(
             sei_link::local::take_over(home, generation)
@@ -908,6 +909,7 @@ pub async fn run(
     let store = open(home, taken.is_some()).await?;
     // Every Space has its `@sei` from the start.
     let space = store.init_space().await.map_err(DaemonError::Init)?;
+    crate::programs::entered(home, &store).map_err(DaemonError::Init)?;
     use sei_store::DeviceStore as _;
     for device in (store.devices().await).map_err(DaemonError::Init)? {
         // Whoever asked is told of one that is not there once this runs.
@@ -3251,7 +3253,7 @@ async fn handle(
             let life = shared.life.lock().unwrap();
             Ok(
                 json!({ "launch_generation": shared.generation, "resident": life.resident, "clients": life.clients,
-                        "remote": life.remote, "offline": shared.providers.offline(),
+                        "remote": life.remote, "offline": shared.providers.offline(), "program": crate::programs::about(),
                         "draining": life.phase == Phase::Draining, "storage": shared.store.problems() }),
             )
         }

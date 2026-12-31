@@ -20,6 +20,7 @@ pub(crate) mod live;
 pub mod log;
 pub(crate) use log::log;
 pub mod plugin;
+pub mod programs;
 pub mod project;
 mod provider;
 mod reach;

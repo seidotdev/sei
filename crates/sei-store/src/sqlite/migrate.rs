@@ -280,6 +280,28 @@ pub(super) fn inspect(path: &Path) -> Result<i64> {
     Ok(version)
 }
 
+/// The format of the database at `path`, whoever can serve it, and whether it was written down which
+/// program may. `None` without one. Never writes.
+pub(super) fn chosen(path: &Path) -> Result<Option<(i64, bool)>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(file) if file.len() == 0 => return Ok(None),
+        Ok(_) => {}
+    }
+    check_sidecars(path)?;
+    let db = snapshot(path)?;
+    let format = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let sql =
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('space_state') WHERE name='program_chosen')";
+    let knows: bool = db.query_row(sql, [], |r| r.get(0))?;
+    let sql = "SELECT EXISTS(SELECT 1 FROM space_state WHERE program_chosen=1)";
+    Ok(Some((
+        format,
+        knows && db.query_row(sql, [], |r| r.get(0))?,
+    )))
+}
+
 /// Run the upgrade on a copy inside `scratch`, so that one that cannot work is found out while
 /// the database is still in use.
 pub(super) fn rehearse(path: &Path, scratch: &Path) -> Result<()> {
@@ -356,7 +378,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 52] = [
+const LATER: [&str; 53] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -409,6 +431,7 @@ const LATER: [&str; 52] = [
     include_str!(concat!(env!("OUT_DIR"), "/0051_project_context.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0052_library.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0053_pulls.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0054_chosen_program.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.

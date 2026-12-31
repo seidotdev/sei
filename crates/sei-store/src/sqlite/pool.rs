@@ -280,6 +280,22 @@ impl StorePool {
         }
     }
 
+    /// The format of the Space's database, whoever can serve it, and whether it was written down which
+    /// program may. `None` without a database.
+    pub fn chosen(home: &Path) -> Result<Option<(i64, bool)>> {
+        migrate::chosen(&home.join("sei.db"))
+    }
+
+    /// From now on this Space is opened only by the program that was written down.
+    pub fn program_chosen(&self) -> Result<()> {
+        self.writer
+            .transaction(None, |tx: &rusqlite::Transaction<'_>| {
+                let sql = "UPDATE space_state SET program_chosen=1 WHERE program_chosen=0";
+                tx.execute(sql, [])?;
+                Ok(())
+            })
+    }
+
     /// Numbers about the Space at `home`, and why this program cannot serve it, if it cannot.
     /// Reads only, also while it is served.
     pub fn census(home: &Path) -> Result<(super::Census, Option<super::StoreError>)> {
@@ -470,7 +486,11 @@ impl StorePool {
                 self.writer.maintenance.check_space()
             })
         })?;
-        super::transfer::set_frozen(&Connection::open(tmp.path())?, true)?;
+        let made = Connection::open(tmp.path())?;
+        super::transfer::set_frozen(&made, true)?;
+        // Which program it had is written down beside the original only.
+        made.execute("UPDATE space_state SET program_chosen=0", [])?;
+        drop(made);
         tmp.as_file().sync_all()?;
         check()?;
         Ok(tmp)

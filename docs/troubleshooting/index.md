@@ -38,7 +38,7 @@ Sei diagnoses connection issues step by step:
 
 Version 0.2 connects devices in a new way, which 0.1 does not know. Your Sessions, Tasks and settings stay, and so do Spaces that you exported.
 
-1. **Upgrade both ends together:** the Space's machine, every other machine with `sei`, each Worker, and applications with a client library. A 0.1 and a 0.2 cannot connect to each other.
+1. **Upgrade both ends together:** the Space's machine, every other machine with `sei`, each Worker, and applications with a client library. A 0.1 and a 0.2 cannot connect to each other. On the Space's machine, then run `sei daemon upgrade`: Sei [asks for that](../cli/commands.md#which-version-opens-a-space) once.
 2. **Pair each device once more.** `sei device list` on the Space's machine shows which ones need it. For each of them, run `sei device pair --replace <dev-id>` there. The device keeps its name, its rights, and all that it set up or approved.
 3. **Use the link on that device.** On another machine with `sei`, run `sei space add '<link>' --name <name>` with the name it had. On a Worker, run `sei worker join '<link>'`: its workspaces stay. Links that 0.1 made do not work any more.
 

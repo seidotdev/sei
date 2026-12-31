@@ -1077,23 +1077,19 @@ fn a_machine_gives_its_work_no_more_than_it_was_told_to() {
     assert_eq!(facts["ram_bytes"], 2_u64 << 30, "{facts}");
     let at = on(home, &project, "build");
     let at = (at.0.clone(), build.copy(home, &at.1));
-    let over = std::sync::atomic::AtomicBool::new(false);
     let seen = std::thread::scope(|scope| {
-        let seen = scope.spawn(|| {
-            let mut seen = false;
-            while !over.load(std::sync::atomic::Ordering::Relaxed) {
-                let ps = Command::new("ps")
-                    .args(["-axo", "cgroup:200,args"])
-                    .output();
-                let ps = text(&ps.unwrap().stdout);
-                seen |= (ps.lines())
-                    .any(|line| line.contains("seiworker") && line.contains("sleep 2.917"));
-            }
-            seen
-        });
-        inside(home, &at, "codex", &json!([sh("sleep 2.917")]));
-        over.store(true, std::sync::atomic::Ordering::Relaxed);
-        seen.join().unwrap()
+        let work = scope.spawn(|| inside(home, &at, "codex", &json!([sh("sleep 2.917")])));
+        let mut seen = false;
+        while !work.is_finished() {
+            let ps = Command::new("ps")
+                .args(["-axo", "cgroup:200,args"])
+                .output();
+            let ps = text(&ps.unwrap().stdout);
+            seen |=
+                (ps.lines()).any(|line| line.contains("seiworker") && line.contains("sleep 2.917"));
+        }
+        work.join().unwrap();
+        seen
     });
     assert!(seen, "it ran outside of the slice with the limits");
 

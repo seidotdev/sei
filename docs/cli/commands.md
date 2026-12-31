@@ -18,7 +18,7 @@ You rarely start the daemon yourself. The first local command that needs it star
 | `sei daemon protocols withdraw <name>@<version>` | Take this version out at once, such as when it is not safe. Every answer through it is cut off, also when that leaves devices without a way in, which the command then lists. The work itself goes on. It stays out, also after a restart, until `restore`. The commands of `sei` on this machine never need it |
 | `sei daemon protocols restore <name>@<version>` | Have a version back that was stopped or withdrawn |
 | `sei daemon db verify [--json]` | Check that the database, up to 500 of the stored files and the newest [automatic backup](../guide/security.md#automatic-backups) are whole, and that no attachment is missing. Exits `1` if something is damaged. That all is whole does not show that it is the latest state |
-| `sei daemon upgrade [--wait <seconds>]` | After you install a new version of Sei, let it take over from the running daemon. Sei first tries the upgrade on a copy of the Space's data; if that fails, nothing changes. Running turns and background jobs go on under the new version, in the same processes; with `--wait`, they get that long to end first, and no new turn starts meanwhile. Commands and queued inputs wait for the moment the switch takes. If the new version cannot take over, the old one goes on; if it fails later than that, the next command starts Sei again, and turns that still run are picked up. Repository services stop, as with `sei daemon stop`. Run it where the variables that your projects receive are set, because the new daemon takes them from there. An older version of Sei changes nothing in a Space that a newer one upgraded: it says so and exits with `5` |
+| `sei daemon upgrade [--wait <seconds>]` | After you install a new version of Sei, let it take over from the running daemon. Sei first tries the upgrade on a copy of the Space's data; if that fails, nothing changes. Running turns and background jobs go on under the new version, in the same processes; with `--wait`, they get that long to end first, and no new turn starts meanwhile. Commands and queued inputs wait for the moment the switch takes. If the new version cannot take over, the old one goes on; if it fails later than that, the next command starts Sei again, and turns that still run are picked up. Repository services stop, as with `sei daemon stop`. Run it where the variables that your projects receive are set, because the new daemon takes them from there. If no daemon runs, it only notes that this version opens [the Space](#which-version-opens-a-space) from now on. An older version of Sei changes nothing in a Space that a newer one upgraded: it says so and exits with `5` |
 | `sei daemon start --hold` | Start the daemon, and stay until it stops. If this command ends first, the daemon goes on. It is for [Windows](../getting-started/install.md#windows), where WSL ends a Linux in which no command runs |
 | `sei daemon start --no-worker` | Give the Space's own machine no Sessions from now on, only the turns of Bots, as `sei worker drain local` does |
 | `sei daemon start --revoke <dev-id>...` | Revoke these devices before any device can connect, such as a phone that was lost while this Space was off. On a daemon that runs already, it is done at once. Exits with an error if there is no such device |
@@ -39,6 +39,15 @@ Each Space keeps its data in one directory, and one machine can run several Spac
 sei --home ~/.sei-work daemon start
 sei --home ~/.sei-work daemon status
 ```
+
+### Which Version Opens a Space
+
+A machine can have several versions of Sei, such as one from Homebrew and one that you built. Each Space keeps the one it has, noted in `program.json` in its directory, so to try a new version in one Space changes no other.
+
+- **Whichever `sei` you call,** it starts the version of the Space. `sei daemon status` shows its path and version, and whether Homebrew or Cargo installed it, if that can be told.
+- **To have another version open a Space,** run `sei daemon upgrade` with that one. You can go back in the same way, unless the newer one changed the database.
+- **When an installer replaces the program** in the same place, as `cargo install` and `brew upgrade` do, the Space goes on with the new one at its next start. Sei never writes to a program that something else installed.
+- **If that is not certain,** no version opens the Space: `program.json` is gone or damaged, the program that it names is gone, or an earlier version, which wrote no such file, used the Space last. The error says so, and `sei daemon upgrade` settles it.
 
 | Command | Description |
 |---|---|

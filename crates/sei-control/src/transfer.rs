@@ -106,6 +106,7 @@ fn open(home: &Path) -> Result<StorePool, SeiError> {
     if !home.join(DB).is_file() {
         return Err(refuse("there is no Space in this directory"));
     }
+    crate::programs::enter(home, None)?;
     StorePool::open(home).map_err(|e| match e {
         StoreError::WriterActive => {
             refuse("this Space is in use; stop it first with `sei daemon stop`")
@@ -524,6 +525,8 @@ pub fn import(
                 moved => moved.map_err(failed)?,
             }
         }
+        // Which program it had is of the machine that it came from.
+        crate::programs::choose(&home)?;
         forget(&home, CANCELLED)?;
         forget(&home, REQUEST)?;
         remove(&stage).map_err(failed)?;

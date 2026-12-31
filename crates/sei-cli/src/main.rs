@@ -1171,6 +1171,7 @@ fn run() -> ExitCode {
     // On macOS a sandbox closes them as it starts.
     #[cfg(target_os = "linux")]
     close_fds::CloseFdsBuilder::new().cloexecfrom(3);
+    sei_control::programs::hold();
     let args: Vec<String> = std::env::args().collect();
     if request::wanted(&args) {
         let request = request::Request::parse_from(&args);
@@ -2708,15 +2709,30 @@ fn launch(home: &Path) -> Result<Child, LinkError> {
     launch_with(home, &[""; 0])
 }
 
+/// With the version that this Space uses, which may be another one than this.
 fn launch_with(home: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Child, LinkError> {
+    let other = sei_control::programs::start(home).map_err(LinkError::Refused)?;
+    launch_as(other, home, args)
+}
+
+fn launch_as(
+    other: Option<PathBuf>,
+    home: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+) -> Result<Child, LinkError> {
     use std::io::Write;
     // The daemon has no terminal to explain a bad configuration or a newer Space on.
     sei_control::Config::read(home)?;
-    sei_control::daemon::check_database(home).map_err(LinkError::Refused)?;
+    if other.is_none() {
+        sei_control::daemon::check_database(home).map_err(LinkError::Refused)?;
+    }
     let ambient: std::collections::BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| !sei_worker::process::is_base(k))
         .collect();
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(match other {
+        Some(other) => other,
+        None => std::env::current_exe()?,
+    });
     command
         .arg("--home")
         .arg(home)
@@ -2874,7 +2890,8 @@ async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
     let successor = |home: &Path, generation: &str, old: &Value| {
         let mut args = vec!["--replaces", generation];
         args.extend((old["offline"] == true).then_some("--offline"));
-        launch_with(home, &args)
+        sei_control::programs::hand_over(home, generation).map_err(LinkError::Refused)?;
+        launch_as(None, home, &args)
     };
     let replaced = (local::replace(home, &launch, successor, wait).await).map_err(|e| match e {
         LinkError::Refused(_) => fail(e),
@@ -2887,6 +2904,10 @@ async fn upgrade(home: &Path, wait: u64) -> Result<(), (u8, String)> {
         }
     })?;
     let Some((old, mut new)) = replaced else {
+        if home.exists() {
+            let chosen = sei_control::programs::choose(home);
+            chosen.map_err(|e| fail(LinkError::Refused(e)))?;
+        }
         println!("Sei daemon is not running; the next command starts version {version}.");
         return Ok(());
     };

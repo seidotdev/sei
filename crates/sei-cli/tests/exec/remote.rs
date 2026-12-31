@@ -654,6 +654,10 @@ fn devices_and_workers_from_before_the_upgrade_go_on_as_themselves_once_paired_a
         assert_eq!(code, 0, "{args:?}: {said}");
         told
     };
+    // It takes a person to have another version open it.
+    let (code, _, said) = run(dir, &["agents"]);
+    assert!(code != 0 && said.contains("sei daemon upgrade"), "{said}");
+    done(dir, &["daemon", "upgrade"]);
     // It has a chat that is not to be asked.
     done(dir, &["daemon", "start", "--offline"]);
     let _stop = Resident(dir.to_owned());

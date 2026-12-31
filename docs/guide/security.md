@@ -86,7 +86,7 @@ For a copy elsewhere, use [`sei space export`](../cli/commands.md#moving-copying
 
 `sei daemon db verify` checks the database, a part of the stored files and the newest automatic backup.
 
-To read one, stop the daemon, make an empty directory that only you can open (`chmod 700`), and copy the backup there under the name `sei.db`. Copy `blobs`, `purge` and `revoked` from the Space next to it, as far as they exist. Then use `sei --home <that directory> logs <session-id>`. It can only be read; nothing in it can be continued. Delete the directory when you are done, because a later purge does not reach it.
+To read one, stop the daemon, make an empty directory that only you can open (`chmod 700`), and copy the backup there under the name `sei.db`. Copy `blobs`, `purge` and `revoked` from the Space next to it, as far as they exist. Then use `sei --home <that directory> logs <session-id>`. If you installed another version of Sei since the backup was made, run `sei --home <that directory> daemon upgrade` first. It can only be read; nothing in it can be continued. Delete the directory when you are done, because a later purge does not reach it.
 
 #### Restoring or copying a Space
 
