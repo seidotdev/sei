@@ -21,7 +21,7 @@ impl Here {
         let new = dir.path().join("new/sei");
         fs::create_dir(new.parent().unwrap()).unwrap();
         other(&new);
-        let new = new.canonicalize().unwrap();
+        let new = sei_os::fs::full(&new).unwrap();
         Self { dir, new }
     }
 
@@ -190,6 +190,12 @@ fn what_is_not_known_for_sure_opens_nothing() {
     refused("is gone, so it is not known");
     fs::write(&file, &good[..good.len() / 2]).unwrap();
     refused("cannot be read");
+    // While a daemon has the Space, what it writes can look like that. Whoever started another one waits.
+    let lock = fs::File::open(here.at("a/sei.lock")).unwrap();
+    lock.lock().unwrap();
+    let second = here.run(OWN, "a", &["daemon", "run"]);
+    assert_eq!(second.status.code(), Some(75), "{second:?}");
+    drop(lock);
     // A person says which one, and that is enough.
     here.done(OWN, "a", &["daemon", "upgrade"]);
     assert_eq!(here.started(&here.new, "a"), own());

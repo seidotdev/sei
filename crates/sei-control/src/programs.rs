@@ -200,10 +200,21 @@ fn other(home: &Path, own: &Chosen, replaces: Option<&str>) -> Result<Option<Cho
     Ok((now.program != own.program).then_some(now))
 }
 
+/// Whether a daemon has the Space. What it writes as it begins can look like something unknown.
+pub(crate) fn held(home: &Path) -> bool {
+    let lock = fs::File::open(home.join("sei.lock"));
+    lock.is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)))
+}
+
 /// What to start for the Space at `home`. `None` is this program.
 pub fn start(home: &Path) -> Result<Option<PathBuf>, SeiError> {
     let own = own().map_err(failed)?;
-    let Some(other) = other(home, &own, None)? else {
+    let other = match other(home, &own, None) {
+        // Started now, this one finds out that another daemon has the Space, and says that.
+        Err(_) if held(home) => None,
+        other => other?,
+    };
+    let Some(other) = other else {
         return Ok(None);
     };
     let at = file(&other.program).map_err(failed)?;
@@ -406,7 +417,7 @@ pub fn add(all: &Path, from: &Path, version: &str, launch: u32, id: &str) -> io:
                 write_private(&new.join(ABOUT), &about, true)?;
                 sei_os::fs::folder(&new.join(CHOSEN))?;
                 sei_os::fs::create(&new.join(IN_USE))?;
-                fs::rename(&new, &to)?;
+                moved(&new, &to)?;
                 sei_os::fs::sync_folder(all)?;
             }
         }
@@ -419,6 +430,24 @@ pub fn add(all: &Path, from: &Path, version: &str, launch: u32, id: &str) -> io:
     })();
     let _ = fs::remove_dir_all(&new);
     made
+}
+
+/// Windows does not move a folder while something reads a file in it, and virus scanners read every
+/// new program.
+fn moved(from: &Path, to: &Path) -> io::Result<()> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5 | 32))
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Remove the copies in `all` that no Space has chosen and no process runs from. One where that does not show
