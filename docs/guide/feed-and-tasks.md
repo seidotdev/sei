@@ -75,7 +75,7 @@ If you [erase](./security.md#purging) the message, its words go from the Tasks t
 When you accept a Task, its Session has nothing left to do and takes no more input. What you accepted stays as it is. There are three ways to go on:
 
 - **Ask about it.** `sei session send <session> --btw "<question>"` answers from the history and changes nothing.
-- **Do the same once more.** `sei tasks run <task-id>` opens the Task again in its own Session. It is done again only when you accept what the new run brings; the earlier runs stay on record. Only you can do this: a Task that is done never starts again by itself.
+- **Do the same once more.** `sei tasks run <task-id>` opens the Task again in its own Session. It is done again only when you accept what the new run brings; the earlier runs stay on record. Apart from you, only a [pull request that Sei follows](#pull-requests-that-agents-open) opens a Task again that is done.
 - **Have something new done.** `sei session continue <session|task-id> "<what>"` makes a new Task, which names the earlier one. Add `--dry-run` to see first where it would go on.
 
 A new Task goes on in the same Session, with what that knows and with its files, if both work towards the same open Goal and nothing speaks against it. Otherwise it gets a new Session, and Sei says why: another Bot leads the new work, the files were put away or are gone, the Session is at work on something else, or it holds what a stranger wrote. A new Session is given what the earlier Task was asked for and its report. If you have not delivered yet what that one left, the new one starts with those files. Use `--new-session` if you want a clean start.
@@ -219,7 +219,7 @@ Sei checks the whole tree, including access, budget, available slots and Session
 
 - **The same Bot leads both,** or you named a Bot for what moves. Otherwise Sei asks you to [hand it over](./bots-and-sessions.md#hand-work-to-another-bot) first, which shows you all that goes along.
 - **Nothing above it is stopped or set aside,** because it would go on in the other Goal.
-- **If something above it has a budget,** what moves has one of its own, or each of its parts and checks has. You can set it in the same command; what counts is what it has after the move. What is finished needs none: only you can have that done once more, and then the budgets count of what it is in by then.
+- **If something above it has a budget,** what moves has one of its own, or each of its parts and checks has. You can set it in the same command; what counts is what it has after the move. What is finished needs none, unless Sei still [follows a pull request](#pull-requests-that-agents-open) of it. If you have it done once more, the budgets count of what it is in by then.
 
 In another Goal, or once you made a Goal of it, the next run gets a new Session, because the old one knows what is no matter of that Goal. A Task that stood alone keeps its Session when it joins its first Goal, and trying a failed run again always stays in the same one. After an upgrade from a version that did not note the Goal of a run, a Task whose last run was erased gets a new Session too. Neither way shares private chats or grants permission. What the Task used until then stays on the bill of what it was a part of before.
 

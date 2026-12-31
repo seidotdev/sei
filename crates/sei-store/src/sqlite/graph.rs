@@ -620,12 +620,14 @@ pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()>
         ))
     };
     let stopped = left("(p.estop_at IS NOT NULL OR p.lifecycle='parked')");
-    // What is split up has no budget itself, but each of its parts can, and each check of a Goal.
+    // What is split up has no budget itself, but each of its parts can, and each check of a Goal. What is
+    // done goes on by itself only for a pull request that Sei follows.
     let limited = format!(
         "{} AND EXISTS(WITH RECURSIVE tree(id) AS (SELECT w.id WHERE w.budget_json IS NULL UNION SELECT c.id FROM work_items c JOIN tree ON c.parent_id=tree.id OR (c.goal_id=tree.id AND c.execution_mode='wake_bot')
-           WHERE c.budget_json IS NULL AND c.lifecycle IN ('open','completing','parked') AND c.plan_status<>'rejected')
+           WHERE c.budget_json IS NULL AND c.plan_status<>'rejected' AND (c.lifecycle IN ('open','completing','parked') OR (c.lifecycle='completed' AND {})))
            SELECT 1 FROM tree WHERE NOT {})",
         left("p.budget_json IS NOT NULL"),
+        super::pulls::FOLLOWED,
         SPLIT.replace("w.id", "tree.id")
     );
     refuse(against(

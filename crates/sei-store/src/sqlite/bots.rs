@@ -1176,25 +1176,33 @@ impl BotStore for StorePool {
                 let (task, title) = row?;
                 reports.entry(task).or_default().asks.push(title);
             }
-            // What its Tasks wait for or work from can be of a project that it gets nothing of. Only what was
-            // looked at here is shown.
-            let mut query = db.prepare(
-                "SELECT e.task_id,e.depends_on_id,e.depends_on_id FROM work_item_edges e JOIN work_items w ON w.id=e.task_id WHERE w.owner_agent_id=?1
-                 UNION SELECT e.work_item_id,e.refers_to,e.refers_to FROM work_refs e JOIN work_items w ON w.id=e.work_item_id WHERE w.owner_agent_id=?1
-                 UNION SELECT i.work_item_id,i.from_id,i.artifact_id||'@'||i.version FROM work_inputs i JOIN work_items w ON w.id=i.work_item_id
-                   WHERE w.owner_agent_id=?1",
-            )?;
-            let rows = query.query_map([bot.to_string()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?))
-            })?;
-            for row in rows {
-                let (task, of, named) = row?;
-                let seen = match of {
-                    Some(of) => super::scope::sees_work(db, &bot.to_string(), &within, &of)?,
-                    None => true,
-                };
-                if seen {
-                    reports.entry(task).or_default().seen.push(named);
+            // What its Tasks wait for or work from can be of a project that it gets nothing of. How that stands
+            // is read together with whether it may know.
+            let its = bot.to_string();
+            let of = |sql: &str| -> Result<Vec<String>> {
+                let all = db.prepare(sql)?.query_map([&its], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                Ok(all)
+            };
+            for task in of(
+                "SELECT id FROM work_items WHERE owner_agent_id=? AND (id IN (SELECT task_id FROM work_item_edges)
+                   OR id IN (SELECT work_item_id FROM work_refs))",
+            )? {
+                for need in super::ways::needs(db, &task)? {
+                    if super::scope::sees_work(db, &its, &within, &need.work_item_id)? {
+                        reports.entry(task.clone()).or_default().needs.push(need);
+                    }
+                }
+            }
+            for task in of(
+                "SELECT id FROM work_items WHERE owner_agent_id=? AND id IN (SELECT work_item_id FROM work_inputs)",
+            )? {
+                for (from, input) in super::inputs::from(db, &task)? {
+                    if match from {
+                        Some(from) => super::scope::sees_work(db, &its, &within, &from)?,
+                        None => true,
+                    } {
+                        reports.entry(task.clone()).or_default().inputs.push(input);
+                    }
                 }
             }
             for (task, view) in super::review::led(db, &bot.to_string(), &within)? {

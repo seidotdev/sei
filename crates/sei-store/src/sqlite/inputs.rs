@@ -336,6 +336,11 @@ pub(super) fn tell(db: &Connection, item: &str, kept: &Value) -> Result<Option<S
 
 /// For whoever looks at the Task.
 pub(super) fn of(db: &Connection, item: &str) -> Result<Vec<WorkInput>> {
+    Ok(from(db, item)?.into_iter().map(|(_, one)| one).collect())
+}
+
+/// Each with the work that handed it in, if any did.
+pub(super) fn from(db: &Connection, item: &str) -> Result<Vec<(Option<String>, WorkInput)>> {
     let mut query = db.prepare_cached(&format!(
         "SELECT i.artifact_id||'@'||i.version,i.digest,i.fixed,
            coalesce((SELECT nullif(concat_ws(' ',iif(e.value->>'$.state'='rejected','rejected',NULL),
@@ -347,7 +352,7 @@ pub(super) fn of(db: &Connection, item: &str) -> Result<Vec<WorkInput>> {
              AND e.value->>'$.state'<>'rejected' AND e.value->>'$.gone' IS NULL),
              (SELECT max(f.version) FROM library_files f WHERE f.id=i.artifact_id AND f.version>i.version AND f.state='kept')),
            coalesce((SELECT nullif(e.value->>'$.title','') FROM {NAMED}),
-             (SELECT f.path FROM library_files f WHERE f.id=i.artifact_id AND f.version=i.version))
+             (SELECT f.path FROM library_files f WHERE f.id=i.artifact_id AND f.version=i.version)),i.from_id
          FROM work_inputs i JOIN work_items w ON w.id=i.work_item_id WHERE i.work_item_id=? ORDER BY i.artifact_id",
         counts("w")
     ))?;
@@ -355,14 +360,15 @@ pub(super) fn of(db: &Connection, item: &str) -> Result<Vec<WorkInput>> {
         let result: String = r.get(0)?;
         let newer: Option<i64> = r.get(4)?;
         let newer = newer.and_then(|v| Some(format!("{}@{v}", result.split('@').next()?)));
-        Ok(WorkInput {
+        let one = WorkInput {
             digest: r.get(1)?,
             fixed: r.get(2)?,
             state: r.get(3)?,
             title: r.get(5)?,
             newer,
             result,
-        })
+        };
+        Ok((r.get(6)?, one))
     })?;
     Ok(all.collect::<rusqlite::Result<_>>()?)
 }

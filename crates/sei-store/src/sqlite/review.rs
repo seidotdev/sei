@@ -686,7 +686,7 @@ pub(super) fn led(
 fn told(db: &Connection, bot: &str, within: &Within, id: &str) -> Result<ReviewView> {
     let mut view = view(db, id)?;
     let mut all = true;
-    for project in scope::of_work(db, id)? {
+    for project in scope::of_parts(db, id)? {
         all &= scope::sees(db, bot, within, &project)? == Some(true);
     }
     if !all {

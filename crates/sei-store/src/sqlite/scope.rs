@@ -58,8 +58,22 @@ pub(super) fn of_turn(db: &Connection, turn: &str) -> Result<Option<String>> {
         .flatten())
 }
 
-/// The projects of the work, with all that its parts are in: a part of a Task can be a Goal.
+/// The projects that a context for this work holds: for a Goal all that its parts are in. A Task is of its
+/// own project, also where a part of it goes further, so whoever leads it can still be told of it.
 pub(super) fn of_work(db: &Connection, item: &str) -> Result<BTreeSet<String>> {
+    let (goal, own): (bool, Option<String>) = db
+        .prepare_cached("SELECT kind='goal',project_id FROM work_items WHERE id=?")?
+        .query_row([item], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or_default();
+    match goal {
+        true => of_parts(db, item),
+        false => Ok(own.into_iter().collect()),
+    }
+}
+
+/// The projects that the work and all below it are in, which is what a review of it goes through.
+pub(super) fn of_parts(db: &Connection, item: &str) -> Result<BTreeSet<String>> {
     let mut query = db.prepare_cached(
         "SELECT project_id FROM work_items WHERE id=?1 AND project_id IS NOT NULL
          UNION SELECT t.project_id FROM work_items t WHERE t.project_id IS NOT NULL AND t.plan_status='ready' AND t.id IN (

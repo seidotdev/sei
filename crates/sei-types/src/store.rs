@@ -2876,8 +2876,10 @@ pub struct RunReport {
     /// What its Session asks the user and waits for, oldest first.
     pub asks: Vec<String>,
     pub review: Option<ReviewView>,
-    /// The work that it waits for and the results that it works from, as far as the Bot gets anything of them.
-    pub seen: Vec<String>,
+    /// What it waits for or would like to know from, as far as the Bot gets anything of that.
+    pub needs: Vec<Need>,
+    /// The results that it works from, in the same way.
+    pub inputs: Vec<WorkInput>,
 }
 
 /// How much may be under way before what no person started waits.

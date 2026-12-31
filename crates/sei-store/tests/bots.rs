@@ -16842,6 +16842,38 @@ mod pulls {
     }
 
     #[test]
+    fn what_is_done_and_can_still_start_for_a_pull_request_takes_a_limit_along() {
+        let p = Pulls::new();
+        p.follow(true);
+        p.is("opened", pull(FIRST));
+        p.compared(FIRST, "b1", &[]);
+        let (top, to) = (p.s.goal("Top"), p.s.goal("To"));
+        let sub = p.s.add(&WorkItemDraft {
+            kind: WorkItemKind::Goal,
+            parent_id: Some(top),
+            ..task(&p.s, "Sub")
+        });
+        let goes = |goal| graph::update(vec![], Some(goal), None);
+        p.s.set("in", p.task, goes(sub)).unwrap();
+        p.s.set("done", p.task, WorkItemChange::Complete).unwrap();
+        let few = sei_types::policy::Budget {
+            max_tokens_per_task: Some(1000),
+            ..Default::default()
+        };
+        p.s.set("few", top, graph::update(vec![], None, Some(few)))
+            .unwrap();
+        assert!(why(p.s.set("goes", sub, goes(to))).contains("one of its own first"));
+        p.follow(false);
+        p.s.set("goes now", sub, goes(to)).unwrap();
+        // That is why: a check that fails opens it again.
+        p.follow(true);
+        p.check(FIRST, "failure");
+        assert_eq!(view_of(&p.s, p.task).lifecycle, "completed");
+        p.goes_on().unwrap();
+        assert_eq!(view_of(&p.s, p.task).lifecycle, "open");
+    }
+
+    #[test]
     fn a_clash_that_is_gone_before_anybody_was_told_starts_nobody() {
         let p = Pulls::new();
         p.follow(true);
@@ -18626,7 +18658,7 @@ mod graph {
         }
     }
 
-    fn update(
+    pub(super) fn update(
         depends_on: Vec<WorkItemId>,
         goal_id: Option<WorkItemId>,
         budget: Option<sei_types::policy::Budget>,
@@ -19465,6 +19497,15 @@ mod graph {
         assert!(view.current.is_some());
         let said = serde_json::to_string(&view).unwrap();
         assert!(!said.contains("SECRET"), "{said}");
+        // Who leads that Task is still told of it where it works, and can ask for a review.
+        s.hands(whole, x);
+        let sees = block_on((s.pool).work_within(Some(vec![a_all]), vec![whole.to_string()]));
+        assert_eq!(sees.unwrap().len(), 1);
+        let turn = s.about(x, "is it done?", &About::Project(s.a));
+        let asked = block_on(s.pool.ask_review(turn.physical_session_id, whole)).unwrap();
+        assert!(asked.current.is_some());
+        let said = serde_json::to_string(&asked).unwrap();
+        assert!(!said.contains("SECRET"), "{said}");
     }
 
     #[test]
@@ -19483,7 +19524,10 @@ mod graph {
         s.needs("there", last, there).unwrap();
         let seen = |bot: AgentId, within: Within| {
             let mut all = block_on(s.pool.reports(bot, within)).unwrap();
-            all.remove(&last.to_string()).unwrap_or_default().seen
+            let its = all.remove(&last.to_string()).unwrap_or_default().needs;
+            its.into_iter()
+                .map(|need| need.work_item_id)
+                .collect::<Vec<_>>()
         };
         assert_eq!(seen(a, None), [t.to_string()]);
         assert!(view_of(&s, last).held_back.is_some());
@@ -19503,6 +19547,7 @@ mod graph {
         block_on(s.pool.watch_batch("both", g, &[t, there])).unwrap();
         s.runs(t, "t1", Outcome::Succeeded);
         let run = s.run_in(there, "b1", s.sandbox_of(s.b)).unwrap();
+        s.says(&run.session, "SECRET WORDS");
         s.ran(run, Outcome::Succeeded);
         s.wakes().unwrap();
         let waits = block_on(s.pool.queue(a)).unwrap();
@@ -19517,8 +19562,22 @@ mod graph {
                 .collect::<Vec<_>>()
         };
         assert_eq!(parts(), [t, there].map(|id| id.to_string()));
+        // One cannot choose a result of another project, so this is as an old version could leave it.
+        let sql =
+            "INSERT INTO work_inputs(work_item_id,artifact_id,version,digest,from_id,by_bot,fixed)
+             SELECT ?1,e.value->>'$.artifact_id',e.value->>'$.version',e.value->>'$.digest',w.id,0,1
+             FROM work_items w,json_each(w.artifacts_json) e WHERE w.id=?2";
+        let known = [last, there].map(|id| id.to_string());
+        assert_eq!(s.db().execute(sql, known).unwrap(), 1);
+        let from = || {
+            let mut all = block_on(s.pool.reports(a, None)).unwrap();
+            all.remove(&last.to_string()).unwrap_or_default().inputs
+        };
+        assert_eq!(from().len(), 1);
         its(vec![], vec![s.b]);
         assert_eq!(parts(), [t.to_string()]);
+        assert_eq!(from(), []);
+        s.db().execute("DELETE FROM work_inputs", []).unwrap();
         // The agent that does it knows that something is there which it does not have.
         let run = s.run(last, "l1").unwrap();
         assert!(

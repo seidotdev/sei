@@ -481,6 +481,9 @@ fn moved(tx: &Transaction<'_>, channel: &ChannelView, new: &ChannelEvent) -> Res
     Ok(false)
 }
 
+/// Sei can start the Task `c` for a pull request, also if that is done.
+pub(super) const FOLLOWED: &str = "EXISTS(SELECT 1 FROM external_links l WHERE l.kind='pr' AND l.pr_auto_fix=1 AND l.state IN ('open','draft') AND l.meta_json->>'$.task'=c.id)";
+
 /// Those that may go on now: the Task is nobody else's at the moment, and nothing is stopped.
 const FREE: &str = "l.state IN ('open','draft') AND EXISTS(SELECT 1 FROM workspaces k JOIN projects p ON p.id=k.project_id
     WHERE k.id=l.workspace_id AND k.archived_at IS NULL AND p.paused_at IS NULL AND p.archived_at IS NULL AND p.deleted_at IS NULL)";
