@@ -639,7 +639,7 @@ fn complete(tx: &Transaction<'_>, id: &str, seen: bool) -> Result<()> {
         r.get(0)
     })?;
     if goal {
-        return review::complete_goal(tx, id);
+        return review::complete_goal(tx, id, seen);
     }
     refuse(undeliverable(tx, id)?)?;
     if unchecked(tx, id)? {
@@ -680,11 +680,27 @@ pub(super) fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if may && (if split { parts } else { shown(tx, id)? }) && undeliverable(tx, id)?.is_none() {
+    // One that was cancelled did not do its part, so somebody has to look at the rest.
+    let whole = match split {
+        true => parts && review::gaps(tx, id, false)?.is_empty(),
+        false => shown(tx, id)? && !review::against(tx, id)?,
+    };
+    if may && whole && undeliverable(tx, id)?.is_none() {
         results::deliver(tx, id)?;
         close(tx, id, "lifecycle='completed'")?;
     }
     Ok(())
+}
+
+/// The same for what may be a Goal, which only a person completes.
+pub(super) fn settle_task(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let task = tx
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND kind='task' AND lifecycle='open'")?
+        .exists([id])?;
+    match task {
+        true => settle(tx, id),
+        false => Ok(()),
+    }
 }
 
 /// Whether the last run shows that the Task is done as it reads now. One that began with other text

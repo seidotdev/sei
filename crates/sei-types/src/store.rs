@@ -2372,6 +2372,8 @@ pub struct Wording {
     /// As `WorkItemDraft` has it.
     pub verify: Option<Value>,
     pub ongoing: Option<bool>,
+    /// Whether it can only be accepted once a model that had no part in it says that it is done.
+    pub review: Option<bool>,
 }
 
 /// What a suggested piece of work is about. Only two that agree in all of it are the same.
@@ -2772,6 +2774,7 @@ pub struct RunReport {
     pub found: Vec<(String, String)>,
     /// What its Session asks the user and waits for, oldest first.
     pub asks: Vec<String>,
+    pub review: Option<ReviewView>,
 }
 
 /// How much may be under way before what no person started waits.
@@ -3870,7 +3873,7 @@ pub enum Verdict {
 }
 
 /// What a model said that had no part in the work, or why none could say anything.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
     /// What exactly it is about. It says nothing about anything else.
     pub version: String,
@@ -3888,11 +3891,40 @@ pub struct Review {
     pub at: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// Something that a Goal, or a Task with parts, lacks although all of it is over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub why: String,
+}
+
+impl std::fmt::Display for Gap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.title {
+            Some(title) => write!(f, "\"{title}\" {}", self.why),
+            None => f.write_str(&self.why),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReviewView {
     pub task_id: String,
     /// It cannot be accepted without one.
     pub required: bool,
+    /// `earlier` if that is only because every Goal needed one when it was made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_from: Option<String>,
+    /// All that it consists of is over.
+    pub over: bool,
+    /// What it lacks all the same.
+    pub gaps: Vec<Gap>,
+    /// Of a Goal: with this a person accepts it with these gaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
     /// The last one, if it is about what is there now.
     pub current: Option<Review>,
     pub earlier: usize,
@@ -3947,7 +3979,13 @@ pub trait ReviewStore {
     /// Keep it, and close the Task if that was all it waited for.
     async fn reviewed(&self, id: crate::id::WorkItemId, review: &Review)
     -> StoreResult<ReviewView>;
-    /// Tasks that wait for nothing but a review.
+    /// The Bot whose turn this is wants one of what it leads.
+    async fn ask_review(
+        &self,
+        turn: crate::id::PhysicalSessionId,
+        id: crate::id::WorkItemId,
+    ) -> StoreResult<ReviewView>;
+    /// Tasks that wait for nothing but a review, and what its lead wants one of.
     async fn reviews_due(&self) -> StoreResult<Vec<crate::id::WorkItemId>>;
 }
 

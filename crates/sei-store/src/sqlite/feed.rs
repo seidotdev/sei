@@ -379,7 +379,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         let proof = match kind {
             "review" | "failed" => {
                 json!({ "command": row.command, "gone": results::gone(db, &row.id)?,
-                "parts": review::parts(db, &row.id, false)? })
+                "parts": review::parts(db, &row.id, false)?, "gaps": review::gaps(db, &row.id, false)? })
             }
             _ => Value::Null,
         };
@@ -589,9 +589,19 @@ pub(super) fn cards(db: &Connection) -> Result<Vec<FeedCard>> {
 
 /// Refuse an answer to a card that is gone, or that asks something else by now.
 pub(super) fn unchanged(db: &Connection, id: &str, seen: &str) -> Result<()> {
-    let card = cards(db)?.into_iter().find(|card| card.card_id == id);
-    let card = card.ok_or_else(|| StoreError::GateClosed("closed".into()))?;
-    match !seen.is_empty() && card.version.starts_with(seen) {
+    // Nobody is asked about a Goal, but they can look at what is missing.
+    let goal = db
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND kind='goal'")?
+        .exists([id])?;
+    let version = match goal {
+        true => review::seen(db, id)?,
+        false => {
+            let card = cards(db)?.into_iter().find(|card| card.card_id == id);
+            card.ok_or_else(|| StoreError::GateClosed("closed".into()))?
+                .version
+        }
+    };
+    match !seen.is_empty() && version.starts_with(seen) {
         true => Ok(()),
         false => Err(StoreError::CannotRun(
             "this has changed since you looked at it; look at the card again",

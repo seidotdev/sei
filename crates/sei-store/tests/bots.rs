@@ -15115,10 +15115,11 @@ mod projects {
     fn a_task_names_where_it_works_and_only_what_the_project_has() {
         let s = space();
         let settings = block_on(s.pool.project_settings(s.a)).unwrap();
+        let at = |path: &str| path.replacen('/', if cfg!(windows) { "C:/" } else { "/" }, 1);
         let has = |all: &[(&str, &str)]| {
             let all = all.iter().map(|(name, path)| Repository {
                 name: (*name).into(),
-                path: (*path).into(),
+                path: at(path),
             });
             let to = ProjectSettings {
                 repositories: all.collect(),
@@ -15160,7 +15161,7 @@ mod projects {
             .iter()
             .map(|one| one.path.as_str())
             .collect();
-        assert_eq!(paths, ["/r/web"]);
+        assert_eq!(paths, [at("/r/web")]);
         let race = RaceStart {
             start: "c0".into(),
             left_out: vec![],
@@ -15182,19 +15183,19 @@ mod projects {
         use sei_types::schema::{DeviceGrant, GrantTarget, Permission};
         let s = space();
         let run = s.add(&task(&s, "work"));
-        let place = s.workspace("own", CheckoutKind::Worktree, "/s/own/alpha".into());
+        let place = s.workspace("own", CheckoutKind::Worktree, format!("{S}/own/alpha"));
         let run = s.run_in(run, "work", place).unwrap();
         let turn = run.session.physical_session_id;
-        let own = json!({ "name": "alpha", "worktreePath": "/s/own/alpha" });
-        let web = json!({ "name": "web", "repoPath": "/r/web", "worktreePath": "/s/own/web/web" });
+        let own = json!({ "name": "alpha", "worktreePath": format!("{S}/own/alpha") });
+        let web = json!({ "name": "web", "repoPath": format!("{S}/web"), "worktreePath": format!("{S}/own/web/web") });
         // It is not enough that somebody made a copy.
         let add = |turn| block_on(s.pool.add_copy(turn, own.clone(), web.clone()));
         assert!(why(add(turn)).contains("does not have"));
         let sha256 = "a".repeat(64);
         let asked = Asked {
-            what: "Add /r/web".into(),
+            what: "Add web".into(),
             tool: sei_types::store::ADD_REPOSITORY.into(),
-            params: json!({ "path": "/r/web" }),
+            params: json!({ "path": format!("{S}/web") }),
             sha256: sha256.clone(),
         };
         let agreed = |turn, to: &str| block_on(s.pool.repository_agreed(turn, to)).unwrap();
@@ -15244,7 +15245,7 @@ mod projects {
         let mut to = block_on(s.pool.project_settings(s.a)).unwrap();
         to.repositories.push(Repository {
             name: "web".into(),
-            path: "/r/web".into(),
+            path: format!("{S}/web"),
         });
         block_on((s.pool).set_project_settings(&StoreCaller::Host, s.a, &to)).unwrap();
         add(turn).unwrap();
@@ -16297,5 +16298,216 @@ mod totals {
             (50, &json!({ "codex.completed": 50 }))
         );
         assert_eq!(s.pool.telemetry_since(zero).unwrap(), []);
+    }
+}
+
+/// Whether all that a Goal was for is done, and who has to say so.
+mod whole {
+    use super::*;
+
+    /// A Goal of which each of these passed its check and was accepted, or else was cancelled.
+    fn goal_of(s: &Space, key: &str, parts: &[(&str, bool)]) -> WorkItemId {
+        let goal = s.goal(key);
+        for (name, passes) in parts {
+            let of = WorkItemDraft {
+                goal_id: Some(goal),
+                ..checked(s, &format!("{key} {name}"))
+            };
+            let part = s.add(&of);
+            match passes {
+                true => s.passes(part, &format!("{key}{name}"), || {}),
+                false => {
+                    s.runs(part, &format!("{key}{name}"), Outcome::Failed);
+                    s.set(&format!("{key}{name}-c"), part, WorkItemChange::Cancel)
+                        .unwrap();
+                }
+            }
+        }
+        goal
+    }
+
+    fn says(s: &Space, task: WorkItemId, verdict: Verdict) {
+        let review = Review {
+            version: block_on(s.pool.review_subject(task)).unwrap().version,
+            verdict,
+            reviewer: None,
+            independence: None,
+            fallback: None,
+            findings: vec!["the two do not fit".into()],
+            at: String::new(),
+        };
+        block_on(s.pool.reviewed(task, &review)).unwrap();
+    }
+
+    fn needs(s: &Space, key: &str, task: WorkItemId, review: bool) {
+        let review = Some(review);
+        let new = Wording {
+            review,
+            ..Wording::default()
+        };
+        s.set(key, task, WorkItemChange::Edit(new)).unwrap();
+    }
+
+    #[test]
+    fn a_goal_is_complete_without_a_review_unless_a_person_wants_one() {
+        let s = space();
+        let done = |key: &str, goal| s.set(key, goal, WorkItemChange::Complete);
+        let both = [("python", true), ("rust", true)];
+        let plain = goal_of(&s, "plain", &both);
+        assert!(!block_on(ReviewStore::review(&s.pool, plain)).unwrap().required);
+        done("1", plain).unwrap();
+        assert_eq!(s.is(plain), "completed");
+
+        // Nothing at all is not a success, and one that goes on is not over with what it has so far.
+        assert!(why(done("2", s.goal("empty"))).contains("none of its Tasks"));
+        let goes_on = goal_of(&s, "ongoing", &both);
+        let new = Wording {
+            ongoing: Some(true),
+            ..Wording::default()
+        };
+        s.set("on", goes_on, WorkItemChange::Edit(new)).unwrap();
+        assert!(why(done("3", goes_on)).contains("until you end it"));
+        assert_eq!(s.is(goes_on), "open");
+
+        // Where they want one, it is as if nobody had looked until one says that all is done.
+        let strict = goal_of(&s, "strict", &both);
+        let before = view_of(&s, strict).revision;
+        needs(&s, "need", strict, true);
+        assert_eq!(view_of(&s, strict).revision, before);
+        assert!(why(done("4", strict)).contains("had no part"));
+        says(&s, strict, Verdict::Blocked);
+        assert!(why(done("5", strict)).contains("had no part"));
+        says(&s, strict, Verdict::Done);
+        done("6", strict).unwrap();
+
+        // Of an older one nobody knows whether its user counted on that.
+        let older = goal_of(&s, "older", &both);
+        s.db()
+            .execute_batch(include_str!("../migrations/0057_reviews_on_demand.sql"))
+            .unwrap();
+        let view = block_on(ReviewStore::review(&s.pool, older)).unwrap();
+        assert_eq!(view.required_from.as_deref(), Some("earlier"));
+        assert!(why(done("7", older)).contains("--review off"));
+        needs(&s, "no need", older, false);
+        done("8", older).unwrap();
+    }
+
+    #[test]
+    fn what_a_goal_lacks_is_named_and_let_pass_only_by_who_saw_it() {
+        let s = space();
+        // Each passed its own check, and what tried them together did not.
+        let parts = [("python", true), ("rust", true), ("together", false)];
+        let goal = goal_of(&s, "port", &parts);
+        let refused = why(s.set("1", goal, WorkItemChange::Complete));
+        assert!(
+            refused.contains("\"port together\" was cancelled") && refused.contains("--seen"),
+            "{refused}"
+        );
+        let answer = |key: &str, seen: &str| {
+            block_on((s.pool).answer_task(None, key, goal, &WorkItemChange::Complete, seen))
+        };
+        let seen = || block_on(ReviewStore::review(&s.pool, goal)).unwrap().seen.unwrap();
+        let first = seen();
+        // Nobody had to have it reviewed, and what that found counts all the same.
+        says(&s, goal, Verdict::Continue);
+        assert!(why(answer("2", &first)).contains("changed since"));
+        let gaps = block_on(ReviewStore::review(&s.pool, goal)).unwrap().gaps;
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        assert_eq!(s.is(goal), "open");
+        answer("3", &seen()).unwrap();
+        assert_eq!(s.is(goal), "completed");
+
+        // The same holds for a Task in parts, which nobody wanted to look at.
+        let split = s.add(&WorkItemDraft {
+            no_review: true,
+            ..task(&s, "split")
+        });
+        let part = |key: &str| {
+            s.add(&WorkItemDraft {
+                parent_id: Some(split),
+                ..checked(&s, key)
+            })
+        };
+        let (one, two) = (part("one"), part("two"));
+        s.passes(one, "one", || {});
+        s.set("no", two, WorkItemChange::Cancel).unwrap();
+        assert_eq!(s.is(split), "open");
+        let card = s.card(split);
+        assert_eq!(card.details["proof"]["gaps"][0]["title"], "two");
+        assert!(card.needs_you && card.options[0].refused.is_none());
+    }
+
+    #[test]
+    fn a_review_that_found_something_is_not_undone_by_wanting_none() {
+        let s = space();
+        let one = s.add(&WorkItemDraft {
+            independent_review: true,
+            ..checked(&s, "one")
+        });
+        s.passes(one, "one", || {});
+        says(&s, one, Verdict::Continue);
+        needs(&s, "off", one, false);
+        assert_eq!(s.is(one), "open");
+        s.set("accept", one, WorkItemChange::Complete).unwrap();
+
+        let two = s.add(&WorkItemDraft {
+            independent_review: true,
+            ..checked(&s, "two")
+        });
+        s.passes(two, "two", || {});
+        assert_eq!(s.is(two), "open");
+        needs(&s, "off2", two, false);
+        assert_eq!(s.is(two), "completed", "nothing else was missing");
+    }
+
+    #[test]
+    fn a_lead_has_its_own_work_reviewed_once_and_hears_of_it() {
+        let s = space();
+        let lead = s.coordinator();
+        let of = |key: &str| WorkItemDraft {
+            no_review: false,
+            ..checked(&s, key)
+        };
+        let (one, other) = (s.add(&of("one")), s.add(&of("other")));
+        s.passes(one, "one", || {});
+        let due = || block_on(s.pool.reviews_due()).unwrap();
+        assert_eq!(due(), []);
+        let turn = s.turn(lead, "look", true);
+        let ask = |turn: &DelegatedSession, task| {
+            block_on(s.pool.ask_review(turn.physical_session_id, task))
+        };
+        assert!(why(ask(&turn, other)).contains("not run yet"));
+        let stranger = s.create(&draft("stranger", &[s.a])).unwrap().id;
+        let its = s.turn(stranger, "stranger looks", true);
+        assert!(why(ask(&its, one)).contains("that you lead"));
+        ask(&turn, one).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(due(), [one]);
+
+        // It ran again before anybody looked, so its lead has to want that anew.
+        s.passes(one, "again", || {});
+        assert_eq!(due(), []);
+        let turn = s.turn(lead, "look again", true);
+        ask(&turn, one).unwrap();
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(due(), [one]);
+        says(&s, one, Verdict::Continue);
+        assert_eq!(due(), []);
+        s.later();
+        let turn = s.woken(lead);
+        let read = s.reads_now(turn.physical_session_id);
+        let why = read.iter().filter_map(|woken| woken.why.as_deref());
+        assert!(
+            why.into_iter().any(|why| why.contains("the review")),
+            "{read:?}"
+        );
+        let report = block_on(s.pool.reports(lead)).unwrap();
+        let review = report[&one.to_string()].review.as_ref().unwrap();
+        assert!(!review.required && review.current.is_some());
+        // The same is not looked at twice.
+        assert!(ask(&turn, one).unwrap().current.is_some());
+        s.dealt_with(&turn, &read);
+        s.end(&turn, Outcome::Succeeded);
+        assert_eq!(due(), []);
     }
 }

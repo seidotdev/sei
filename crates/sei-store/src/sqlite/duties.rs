@@ -262,20 +262,47 @@ pub(super) fn changed(tx: &Transaction<'_>, item: &str, what: &str) -> Result<()
             Some(project) if !bots::allows(tx, &lead, project)? => "work it depends on".into(),
             _ => format!("the {kind} {item}"),
         };
-        let why = format!("a person changed {named}: {what}");
-        let id = format!("dty_{}", ulid::Ulid::generate());
+        look_once(tx, item, &own, &lead, &format!("a person changed {named}: {what}"))?;
+    }
+    Ok(())
+}
+
+/// Its lead wanted it reviewed, and there is an answer.
+pub(super) fn reviewed(tx: &Transaction<'_>, item: &str) -> Result<()> {
+    let lead: Option<String> = tx
+        .query_row(
+            "SELECT owner_agent_id FROM work_items WHERE id=? AND lifecycle='open' AND cancel_at IS NULL AND origin_role='owner'",
+            [item],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    match lead {
+        Some(lead) => look_once(tx, item, item, &lead, "the review that you asked for is there"),
+        None => Ok(()),
+    }
+}
+
+/// Have `lead` look at `own` once because of `item`.
+fn look_once(
+    tx: &Transaction<'_>,
+    item: &str,
+    own: &str,
+    lead: &str,
+    why: &str,
+) -> Result<()> {
+    let id = format!("dty_{}", ulid::Ulid::generate());
         let new = tx.execute(
             &format!("INSERT INTO coordination_duties(id,work_item_id,batch_id,duty_kind,trigger_item_id,trigger_key,lead_agent_id,status,created_at,updated_at)
              SELECT ?1,?2,?1,'exception',?3,'changed/'||?1,?4,'watching_batch',{NOW},{NOW}
              -- It has not even been told of the last one.
              WHERE NOT EXISTS(SELECT 1 FROM coordination_duties d WHERE d.work_item_id=?2 AND d.lead_agent_id=?4 AND d.wake_reason=?5
                AND d.status='awaiting_fulfillment' AND d.admitted_ref IS NULL)"),
-            (&id, &own, item, &lead, &why),
+            (&id, own, item, lead, why),
         )?;
         if new > 0 {
-            wake(tx, &id, &why)?;
+            wake(tx, &id, why)?;
         }
-    }
     Ok(())
 }
 

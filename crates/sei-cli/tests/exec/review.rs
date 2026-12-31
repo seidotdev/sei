@@ -171,7 +171,8 @@ fn a_review_counts_only_for_what_it_saw_and_accepts_nothing() {
 fn a_goal_is_done_when_all_its_tasks_are_and_somebody_else_says_so() {
     let (_dir, t, up) = track("2");
     let log = t.home.join("turns.log");
-    let goal = create(&t.home, &t.project, &["--kind", "goal", "Raise all"]);
+    let kind = ["--kind", "goal", "--review", "Raise all"];
+    let goal = create(&t.home, &t.project, &kind);
     let does = script("echo 3 >answer.txt");
     let make = |title| {
         create(
@@ -231,8 +232,22 @@ fn a_goal_is_done_when_all_its_tasks_are_and_somebody_else_says_so() {
     assert_eq!(tasks(&t.home, &["complete", &third]).0, 0);
     refused(&t, &["complete", &goal], NO_PART);
     assert_eq!(tasks(&t.home, &["review", &goal]).0, 0);
-    assert_eq!(tasks(&t.home, &["complete", &goal]).0, 0);
+    // What was cancelled is not done, whatever a model says about the rest.
+    refused(&t, &["complete", &goal], "\"Second\" was cancelled");
+    let seen = last(&t, &goal)["seen"].as_str().unwrap().to_owned();
+    assert_eq!(tasks(&t.home, &["complete", &goal, "--seen", &seen]).0, 0);
     assert_eq!(t.lifecycle(&goal), "completed");
+
+    // Nobody can review this one either, and nobody has to.
+    let _up = configure(&t.home, &log, _up, "[review]\nby = [\"claude:opus\"]\n");
+    let goal = create(&t.home, &t.project, &["--kind", "goal", "Raise it"]);
+    let args = ["--goal", &goal, "--objective", &does, "Only"];
+    let only = create(&t.home, &t.project, &args);
+    assert_eq!(run(&t.home, &only, &[]).0, 0);
+    assert_eq!(tasks(&t.home, &["complete", &only]).0, 0);
+    let (code, _, said) = tasks(&t.home, &["review", &goal, "--last"]);
+    assert_eq!(code, 1, "{said}");
+    assert_eq!(tasks(&t.home, &["complete", &goal]).0, 0);
 }
 
 #[test]
@@ -305,4 +320,29 @@ fn a_race_is_only_won_by_the_candidate_that_was_reviewed_itself() {
     wait_for("the choice", || t.compare(&task)["picked"] == good.as_str());
     assert_eq!(t.lifecycle(&good), "open");
     assert_eq!(sh(&t.demo, "cat answer.txt"), "2");
+
+    // Nobody had to have this one reviewed, and what somebody found counts all the same.
+    let go = t.home.join("go");
+    let late = format!(
+        "while [ ! -e {} ]; do sleep 0.1; done; echo 0 >answer.txt",
+        go.display()
+    );
+    let each = [("good", "echo 3 >answer.txt"), ("late", &late[..])];
+    let args = ["--objective", &t.prompt(&each), "--verify", "sh tests/strict.sh"];
+    let task = create(&t.home, &t.project, &[&args[..], &["Optional"]].concat());
+    let with = ["--with", "codex:good,codex:late", "--auto-pick", "--no-wait"];
+    let (code, _, said) = t.race(&task, &with);
+    assert_eq!(code, 0, "{said}");
+    wait_for("the first of them", || {
+        verdicts(&t.compare(&task)).first() == Some(&"passed")
+    });
+    let race = t.compare(&task);
+    let good = of(&race, 0, "task_id").to_owned();
+    assert_eq!(tasks(&t.home, &["review", &good, "--with", "codex"]).0, 1);
+    fs::write(&go, "").unwrap();
+    wait_for("the other one", || {
+        verdicts(&t.compare(&task)) == ["passed", "failed"]
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(t.compare(&task)["picked"].is_null());
 }

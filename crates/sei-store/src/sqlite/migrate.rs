@@ -378,7 +378,7 @@ pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
 }
 
 /// Each leads from one version to the next. One that was published is never changed.
-const LATER: [&str; 55] = [
+const LATER: [&str; 56] = [
     RUN_ENGINE,
     include_str!(concat!(env!("OUT_DIR"), "/0003_session_seals.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0004_governance_ledgers.sql")),
@@ -434,6 +434,7 @@ const LATER: [&str; 55] = [
     include_str!(concat!(env!("OUT_DIR"), "/0054_chosen_program.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0055_telemetry_choice.sql")),
     include_str!(concat!(env!("OUT_DIR"), "/0056_receipts_are_json.sql")),
+    include_str!(concat!(env!("OUT_DIR"), "/0057_reviews_on_demand.sql")),
 ];
 
 /// How many of [`LATER`] a database of this version has behind it. The first leads to version 3.

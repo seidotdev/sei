@@ -1136,6 +1136,9 @@ impl BotStore for StorePool {
                 let (task, title) = row?;
                 reports.entry(task).or_default().asks.push(title);
             }
+            for (task, view) in super::review::led(db, &bot.to_string())? {
+                reports.entry(task).or_default().review = Some(view);
+            }
             Ok(reports)
         })
         .await

@@ -216,6 +216,21 @@ pub async fn answer(
                 false => json!({ "state": "taken back" }),
             })
         }
+        // Why is kept with the call in the Bot's history.
+        Some("sei_ask_review") => {
+            use sei_store::ReviewStore;
+            let work = asked["work"].as_str().and_then(|id| id.parse().ok());
+            let work = work.ok_or_else(|| invalid("name the work by its ID"))?;
+            if asked["why"].as_str().is_none_or(|why| why.trim().is_empty()) {
+                return Err(invalid("say why it needs one"));
+            }
+            let view = store.ask_review(session.physical_session_id, work).await?;
+            Ok(match view.current {
+                Some(_) => json!({ "state": "there", "review": reviewed(&view) }),
+                None => json!({ "state": "asked for",
+                    "note": "It is done after this turn, and you are woken when there is an answer." }),
+            })
+        }
         Some("sei_propose_task") => propose(store, session, redactor, &projects, asked).await,
         Some("sei_go_to_project") => {
             let goal = asked["goal"].as_str().and_then(|id| id.parse().ok());
@@ -642,6 +657,10 @@ async fn board(
             ("asks_the_user", json!(asks.collect::<Vec<_>>())),
             ("delivered", json!(went.collect::<Vec<_>>())),
             ("repositories", json!(repositories(&task.repositories))),
+            ("review", match (&report.review, task.outside) {
+                (Some(view), false) => reviewed(view),
+                _ => Value::Null,
+            }),
         ] {
             if !value.is_null() && value != json!([]) {
                 shown[name] = value;
@@ -673,6 +692,23 @@ async fn board(
                 "on": grant.on.iter().map(|route| &route.choice).collect::<Vec<_>>() }))
             .collect::<Vec<_>>(),
     }))
+}
+
+/// What is known about whether it is done as a whole.
+fn reviewed(view: &sei_types::store::ReviewView) -> Value {
+    let line = |text: &str| crate::daemon::one_line(text, 200);
+    let mut shown = json!({ "needed": view.required, "says": "nobody reviewed what is there now" });
+    if let Some(review) = &view.current {
+        shown["says"] = json!(review.verdict);
+        let found = review.findings.iter().take(MOST_FOUND);
+        shown["found"] = json!(found.map(|one| line(one)).collect::<Vec<_>>());
+    }
+    if view.over {
+        let gaps = view.gaps.iter().take(MOST_FOUND);
+        shown["all_is_over"] = json!(true);
+        shown["gaps"] = json!(gaps.map(|gap| line(&gap.to_string())).collect::<Vec<_>>());
+    }
+    shown
 }
 
 fn repositories(all: &[sei_types::store::Repository]) -> Vec<&str> {

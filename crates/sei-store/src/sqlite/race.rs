@@ -56,6 +56,12 @@ pub(super) struct Kept {
     /// It cannot be accepted before a model without a part in it says that it is done.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
+    /// Where that comes from, if nobody can say that a person asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_from: Option<String>,
+    /// What its lead wants reviewed, as [`Review::version`] has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<Review>,
     /// Of a Goal: it goes on until a person ends it.
@@ -723,7 +729,12 @@ fn only(race: &RaceView) -> Option<&CandidateView> {
 fn clear(race: &RaceView) -> Option<&CandidateView> {
     // Whoever took a choice back wants to make it.
     let may = race.auto_pick && race.picks.is_empty();
-    only(race).filter(|only| may && (!race.review || vouched(only)))
+    // What a review found does not go away because nobody had to have one.
+    let good = |only: &&CandidateView| match only.review {
+        Some(_) => vouched(only),
+        None => !race.review,
+    };
+    only(race).filter(|only| may && good(only))
 }
 
 fn choose(

@@ -31,6 +31,12 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
             "only an open Goal can go on without an end",
         ));
     }
+    if new.review.is_some() {
+        reasons.push((
+            "w.execution_mode='wake_bot'",
+            "nobody accepts what a check does, so there is nothing to review",
+        ));
+    }
     if let Some(why) = against(tx, id, &reasons)? {
         return Err(StoreError::CannotRun(why));
     }
@@ -64,9 +70,25 @@ pub(super) fn edit(tx: &Transaction<'_>, id: &str, new: &Wording) -> Result<()> 
         kept.reviews.clear();
         race::store(tx, id, &kept)?;
     }
-    if !says && !ends {
-        return Ok(());
+    let asks = new
+        .review
+        .is_some_and(|review| review != kept.review || kept.review_from.is_some());
+    if asks {
+        kept.review = new.review == Some(true);
+        kept.review_from = None;
+        race::store(tx, id, &kept)?;
     }
+    if says || ends {
+        reworded(tx, id, says, ends)?;
+    }
+    if asks {
+        duties::changed(tx, id, "whether it needs a review")?;
+        graph::settle_task(tx, id)?;
+    }
+    Ok(())
+}
+
+fn reworded(tx: &Transaction<'_>, id: &str, says: bool, ends: bool) -> Result<()> {
     tx.execute("UPDATE work_items SET revision=revision+1 WHERE id=?", [id])?;
     if says {
         // Its parts were made of what it said until now, so somebody has to look at them together.

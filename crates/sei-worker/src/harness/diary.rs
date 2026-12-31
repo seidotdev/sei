@@ -289,6 +289,8 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                     not be run again. An open one also has what it is `for`, `asks_the_user` with what its \
                     agent waits for, and `found_so_far` with what that found, assumed or could not get at. \
                     `needs` and `delivered` say what has to come first and what is on which branch already. \
+                    `review` says what somebody without a part in it found, if anybody looked, and of a Goal \
+                    of which `all_is_over` the `gaps`. \
                     `waiting` is what Sei woke you for, with what was said in a Task's Session \
                     while the user had taken it over. One with `look_for` is a check: find out \
                     from this board whether its Goal needs something new, and suggest only that. If \
@@ -436,6 +438,21 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                         "why": text("What shows it, and what would go wrong"),
                     }),
                     &["result"],
+                ),
+            },
+            Tool {
+                name: "sei_ask_review",
+                description: "Have a model that had no part in it look at what a Task or a Goal of yours left, \
+                    once all of it is over. That costs money, so do it only if parts from different places have to \
+                    fit together, if what you know contradicts itself, or if a mistake would be costly and \
+                    nothing shows that there is none. Where the user asked for a review, Sei does it by itself for a Task. \
+                    It accepts nothing. What it finds is a hint: look whether it is so.",
+                schema: schema(
+                    json!({
+                        "work": text("The ID of the Task or the Goal"),
+                        "why": text("What it is to settle"),
+                    }),
+                    &["work", "why"],
                 ),
             },
             Tool {

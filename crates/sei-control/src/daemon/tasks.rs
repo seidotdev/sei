@@ -269,6 +269,7 @@ async fn wording(
         done_when: text("done_when"),
         verify,
         ongoing: params["ongoing"].as_bool(),
+        review: params["review"].as_bool(),
     };
     Ok((new, cut))
 }

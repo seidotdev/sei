@@ -109,7 +109,7 @@ pub enum Tasks {
     /// Change what a Task or a Goal says. A run that began already keeps the text it began with,
     /// and so does `sei run retry`. The next run gets the new one.
     #[command(group = clap::ArgGroup::new("what").required(true).multiple(true)
-        .args(["title", "objective", "done_when", "command", "ongoing"]))]
+        .args(["title", "objective", "done_when", "command", "ongoing", "review"]))]
     Edit {
         id: String,
         #[arg(long, value_name = "TEXT")]
@@ -123,6 +123,9 @@ pub enum Tasks {
         /// For a Goal: whether it goes on until you end it.
         #[arg(long, value_name = "on|off", value_parser = super::on_off)]
         ongoing: Option<bool>,
+        /// Whether it can only be accepted once a model that had no part in it says that it is done.
+        #[arg(long, value_name = "on|off", value_parser = super::on_off)]
+        review: Option<bool>,
         #[command(flatten)]
         verify: Verify,
     },
@@ -822,10 +825,14 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             objective,
             done_when,
             ongoing,
+            review,
             verify,
         } => {
+            if review.is_some() {
+                by_a_person().map_err(fail)?;
+            }
             let params = json!({ "work_item_id": id, "title": title, "objective": objective,
-                "done_when": done_when, "ongoing": ongoing, "verify": verify.command,
+                "done_when": done_when, "ongoing": ongoing, "review": review, "verify": verify.command,
                 "repair_attempts": verify.repair_attempts });
             change(home, "work_item.edit", params).await
         }
@@ -976,6 +983,12 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                 println!("nobody reviewed what is there now");
             } else {
                 reviewed(review, |told| println!("{told}"));
+            }
+            if !json {
+                for gap in found["gaps"].as_array().into_iter().flatten() {
+                    let title = gap["title"].as_str().map(|title| format!("\"{}\" ", line(title)));
+                    println!("missing: {}{}", title.unwrap_or_default(), line(text(gap, "why")));
+                }
             }
             match review["verdict"].as_str() {
                 Some("done") => Ok(()),

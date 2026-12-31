@@ -104,7 +104,7 @@ Independent read-only review works for both code changes and non-code deliverabl
 
 - **Clear deliverable lifecycle** — Deliverables advance from `draft` (working output) to `submitted` (frozen snapshot for verification and review), then `verified` or `rejected`. Reviewers inspect submitted snapshots rather than mutable drafts, and Sei checks that the evidence still applies before delivery.
 - **Multiple check types** — Pair tasks with shell commands, structured schema checks, or rubric-based review by an independent evaluator.
-- **Goal-level acceptance** — A finite Goal needs at least one required delivery. All required deliveries must pass before independent review. Cancelled tasks and background checks do not count as successful deliveries.
+- **Goal-level acceptance** — A finite Goal needs at least one required delivery. All required deliveries must pass. Whether another model has to review it is [up to you](#complete-a-goal). Cancelled tasks and background checks do not count as successful deliveries.
 - **Revision-bound proofs** — Changing a deliverable automatically invalidates earlier verification results so stale checks never carry over.
 
 ### Share results across tasks
@@ -319,10 +319,18 @@ sei tasks review <task-id>          # or ask for one at any time
 It starts with nothing but what was asked for, the changes, and how Sei's own run of the check ended. It cannot change anything, and says one of three things: all is done, something is missing, or nobody can tell from this. Then it names the places.
 
 - **It counts for exactly what it saw.** When the Task runs again, when you change its text, or when something it handed in is rejected or erased, you need a new one. Change the text back, and the review of that text counts again. In a race, a review of one candidate says nothing about another, even if both left the same files.
-- **It does not decide.** You still accept the result yourself. Only a race that you started with `--auto-pick` and a Task with `--no-review` go on without you, and then only if the reviewer said that all is done.
+- **It does not decide.** You still accept the result yourself. Only a race that you started with `--auto-pick` and a Task with `--no-review` go on without you. If you asked for a review, that takes one that says that all is done. If nobody had to have one, but there is one that found something, they wait for you too.
 - **You see who said it.** A model of another vendor finds more of what the first one overlooks, so Sei prefers one that you allowed. Otherwise it asks the same vendor, and tells you so.
 
-A Goal is only complete when its Tasks are, and when such a review says that together they are what you wanted.
+You decide whether a review is needed, for a Task as for a Goal, and however risky the work is: `--review` when you create it, or `sei tasks edit <id> --review on` or `off` later. Turning it off does not make what a reviewer found go away. A Bot that leads the work can ask for a review as well, where parts have to fit together or a mistake would be costly. It hears what came of it, and cannot accept anything with it. Work that nobody reviewed is never shown as reviewed.
+
+### Complete a Goal
+
+Parts can each pass their own check, and still not work together. So a Bot that leads a Goal holds what came of it against the Goal itself, and suggests a Task that tries the parts together if nothing shows that yet. It then tells you how far the Goal is reached, what is missing, and in which order to merge. It cannot complete the Goal, merge or publish.
+
+`sei tasks complete <goal-id>` is yours. All Tasks of the Goal have to be over, and at least one has to be done. If one was cancelled, or was accepted although its check did not pass, or handed in what you rejected later, or if the last review found something, Sei names that and completes nothing. Have it done, or accept the Goal as it is with the `--seen` that Sei prints. If anything changes in between, you are asked again.
+
+A Goal that you made with `--ongoing` is not over because something was delivered. A Goal from before reviews were up to you still needs one, until you say `sei tasks edit <goal-id> --review off`.
 
 ### When you change a Task after it ran
 
@@ -331,7 +339,7 @@ The work stays, and changing the text starts no run. Sei then looks at each thin
 - **The check** still counts if the Task has the same command and what the run left is the same. New words alone do not make it run again.
 - **Accepting it** is another matter, because the title may be all that says what you wanted. A Task with `--no-review` no longer closes by itself. Accept it, let another model look at it, or run it again.
 - **A new check** has not run on anything yet, so nothing closes by itself. You can still accept the work, but not by accident: its card says that the check did not pass, and `sei tasks complete` needs `--seen` with the version of that card. The check then runs before the work is delivered.
-- **A Task that was split up** waits for you once its parts are done, if you changed it in the meantime or if it has a check of its own.
+- **A Task that was split up** waits for you once its parts are done, if you changed it in the meantime, if it has a check of its own, or if one of its parts was cancelled.
 
 If what a run was given was erased, Sei cannot tell what its check was, and treats it as one that did not run.
 

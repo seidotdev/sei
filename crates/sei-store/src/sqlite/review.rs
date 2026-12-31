@@ -1,21 +1,23 @@
 //! What a model says about work that it had no part in. It counts for exactly what it looked at:
 //! when a Task runs again, or a Goal gets another one, it says nothing any more.
 use super::{
-    Result, StoreError, StorePool, budget, evidence, feed, graph, patrols, project::NOW, race,
-    results, session,
+    Result, StoreError, StorePool, bots, budget, duties, estop, evidence, feed, graph, patrols,
+    project::NOW, race, results, scope, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::WorkItemId,
+    id::{PhysicalSessionId, WorkItemId},
     sanitize::canonical_content_sha256,
     store::{
-        Choice, Left, Part, Review, ReviewStore, ReviewSubject, ReviewView, StoreResult, Verdict,
+        Choice, Gap, Left, Part, Review, ReviewStore, ReviewSubject, ReviewView, StoreResult, Verdict,
     },
 };
 use serde_json::{Value, json};
 
 const MISSING: &str =
     "a model that had no part in it has to say first that it is done; `sei tasks review` asks one";
+const EARLIER: &str = "a model that had no part in it has to say first that it is done; `sei tasks review` asks one. It is from \
+     when every Goal needed that: if you did not count on it, `sei tasks edit --review off` ends it";
 /// So many are kept of each Task.
 const KEPT: usize = 20;
 
@@ -125,11 +127,69 @@ pub(super) fn done(db: &Connection, id: &str) -> Result<bool> {
 
 /// Why it cannot be accepted yet, if that is for want of a review.
 pub(super) fn missing(db: &Connection, id: &str) -> Result<Option<&'static str>> {
-    let required = format!("(w.kind='goal' OR {REQUIRED})");
-    if super::runs::against(db, id, &[(&required, MISSING)])?.is_none() {
+    let kept = race::load(db, id)?;
+    if !kept.review || done(db, id)? {
         return Ok(None);
     }
-    Ok((!done(db, id)?).then_some(MISSING))
+    Ok(Some(match kept.review_from {
+        Some(_) => EARLIER,
+        None => MISSING,
+    }))
+}
+
+/// Whether the last review of what there is now found it wanting, also if nobody had to have one.
+pub(super) fn against(db: &Connection, id: &str) -> Result<bool> {
+    Ok(current(db, id)?.is_some_and(|review| review.verdict != Verdict::Done))
+}
+
+/// What does not show that its parts together are what was wanted, although all of them are over.
+pub(super) fn gaps(db: &Connection, id: &str, goal: bool) -> Result<Vec<Gap>> {
+    let mut gaps = Vec::new();
+    let mut query = db.prepare_cached(&format!(
+        "SELECT c.title,c.lifecycle='archived',{},c.work_refs_json->'$.unchecked' IS NOT NULL AND c.work_refs_json->>'$.unchecked.run' IS
+           (SELECT r.id FROM runs r WHERE r.task_id=c.id ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1)
+         FROM work_items c WHERE c.id=? AND c.plan_status<>'rejected'",
+        results::rejected("c")
+    ))?;
+    for (part, ..) in parts(db, id, goal)? {
+        let found = query
+            .query_row([&part], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((title, cancelled, rejected, unchecked)) = found else {
+            continue;
+        };
+        let title: String = title;
+        for (is, why) in [
+            (cancelled, "was cancelled"),
+            (rejected, "handed in what was rejected later"),
+            (unchecked, "was accepted although its check did not pass"),
+        ] {
+            if is {
+                gaps.push(Gap {
+                    task_id: Some(part.clone()),
+                    title: Some(title.clone()),
+                    why: why.into(),
+                });
+            }
+        }
+    }
+    if against(db, id)? {
+        gaps.push(Gap {
+            task_id: None,
+            title: None,
+            why: "a model that had no part in it did not find that all is done".into(),
+        });
+    }
+    Ok(gaps)
+}
+
+/// Stands for all that somebody saw who accepts a Goal as it is.
+pub(super) fn seen(db: &Connection, goal: &str) -> Result<String> {
+    Ok(canonical_content_sha256(
+        &json!([version(db, goal)?, gaps(db, goal, true)?]),
+    )?)
 }
 
 fn open(db: &Connection, goal: &str) -> Result<bool> {
@@ -137,8 +197,8 @@ fn open(db: &Connection, goal: &str) -> Result<bool> {
     Ok(db.query_row(open, [goal], |r| r.get(0))?)
 }
 
-/// All that the Goal was for is done, and nothing new begins for it.
-pub(super) fn complete_goal(tx: &Transaction<'_>, goal: &str) -> Result<()> {
+/// All that the Goal was for is done, and nothing new begins for it. `accepts`: they saw what is missing.
+pub(super) fn complete_goal(tx: &Transaction<'_>, goal: &str, accepts: bool) -> Result<()> {
     let closed = [(
         "w.lifecycle NOT IN ('open','completing')",
         "the Goal is closed",
@@ -154,6 +214,24 @@ pub(super) fn complete_goal(tx: &Transaction<'_>, goal: &str) -> Result<()> {
     version(tx, goal)?;
     if let Some(why) = missing(tx, goal)? {
         return Err(StoreError::CannotRun(why));
+    }
+    let gaps = gaps(tx, goal, true)?;
+    if !gaps.is_empty() {
+        if !accepts {
+            let all: Vec<_> = gaps.iter().map(ToString::to_string).collect();
+            let seen = seen(tx, goal)?;
+            return Err(StoreError::Refused(format!(
+                "not all that this Goal was for is shown to be done: {}. Have that done, or accept it as it is with `sei tasks complete {goal} --seen {}`",
+                all.join("; "),
+                &seen[..12]
+            )));
+        }
+        // It is on record that a person let it pass, and with what.
+        let of: Vec<_> = (gaps.iter()).map(|gap| json!({ "task": gap.task_id, "why": gap.why })).collect();
+        tx.execute(
+            &format!("UPDATE work_items SET work_refs_json=json_set(coalesce(work_refs_json,'{{}}'),'$.gaps',json_object('at',{NOW},'all',json(?2))) WHERE id=?1"),
+            (goal, json!(of).to_string()),
+        )?;
     }
     if open(tx, goal)? {
         patrols::end(tx, goal)?;
@@ -184,6 +262,39 @@ pub(super) fn forget(tx: &Transaction<'_>, session: &str) -> Result<()> {
         race::store(tx, &id, &kept)?;
     }
     Ok(())
+}
+
+/// Whoever leads it wants somebody else to look at what there is now. Nobody looks twice at the same.
+fn ask(tx: &Transaction<'_>, turn: &str, id: &str) -> Result<ReviewView> {
+    let bot = bots::speaking(tx, turn)?;
+    estop::refuse_new(tx, None)?;
+    let its = tx
+        .prepare_cached(
+            "SELECT project_id FROM work_items WHERE id=? AND owner_agent_id=? AND origin_role='owner' AND execution_mode<>'wake_bot'
+               AND plan_status='ready' AND lifecycle='open' AND cancel_at IS NULL AND held_by_member_id IS NULL",
+        )?
+        .query_row((id, &bot), |r| r.get::<_, Option<String>>(0))
+        .optional()?;
+    let within = scope::of_turn(tx, turn)?;
+    let may = match its {
+        Some(Some(project)) => {
+            bots::allows(tx, &bot, &project)? && scope::shows(tx, within.as_deref(), id)?
+        }
+        _ => false,
+    };
+    if !may {
+        return Err(StoreError::CannotRun("no open work that you lead here has this ID"));
+    }
+    let version = version(tx, id)?;
+    if let Some(why) = budget::used_up(tx, id)? {
+        return Err(StoreError::OverBudget(why));
+    }
+    if current(tx, id)?.is_none() {
+        let mut kept = race::load(tx, id)?;
+        kept.wanted = Some(version);
+        race::store(tx, id, &kept)?;
+    }
+    view(tx, id)
 }
 
 /// What the last run of the Task said at its end, or its parts did.
@@ -336,12 +447,45 @@ fn subject(db: &Connection, id: &str) -> Result<ReviewSubject> {
 fn view(db: &Connection, id: &str) -> Result<ReviewView> {
     let kept = race::load(db, id)?;
     let current = current(db, id)?;
+    let of = of(db, id)?;
+    // Until all of it is over there is nothing to look at.
+    let over = (of.goal || of.split) && version(db, id).is_ok();
     Ok(ReviewView {
         task_id: id.to_owned(),
-        required: kept.review || of(db, id)?.goal,
+        required: kept.review,
+        required_from: kept.review_from,
+        gaps: match over {
+            true => gaps(db, id, of.goal)?,
+            false => Vec::new(),
+        },
+        seen: match over && of.goal {
+            true => Some(seen(db, id)?),
+            false => None,
+        },
+        over,
         earlier: kept.reviews.len() - usize::from(current.is_some()),
         current,
     })
+}
+
+/// What there is to say about the reviews of open work that the Bot leads, and about its Goals of which
+/// all is over.
+pub(super) fn led(db: &Connection, bot: &str) -> Result<Vec<(String, ReviewView)>> {
+    let all: Vec<String> = db
+        .prepare_cached(&format!(
+            "SELECT w.id FROM work_items w WHERE w.owner_agent_id=? AND w.origin_role='owner' AND w.lifecycle='open' AND w.plan_status='ready'
+               AND w.execution_mode<>'wake_bot' AND (w.kind='goal' OR {REQUIRED} OR w.plan_artifact_json->'$.reviews' IS NOT NULL)"
+        ))?
+        .query_map([bot], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut led = Vec::new();
+    for id in all {
+        let view = view(db, &id)?;
+        if view.required || view.current.is_some() || view.over {
+            led.push((id, view));
+        }
+    }
+    Ok(led)
 }
 
 /// Whether one begins by itself, so that nobody has to do anything yet.
@@ -362,7 +506,28 @@ fn due(db: &Connection) -> Result<Vec<String>> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut due = Vec::new();
+    let wanted: Vec<String> = db
+        .prepare_cached(&format!(
+            "SELECT w.id FROM work_items w WHERE w.plan_artifact_json->>'$.wanted' IS NOT NULL AND w.lifecycle='open'
+               AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND NOT {} ORDER BY w.id",
+            feed::HELD.0
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in wanted {
+        let wanted = race::load(db, &id)?.wanted;
+        // Something happened since, so its lead looks again first.
+        if version(db, &id).ok() == wanted
+            && current(db, &id)?.is_none()
+            && budget::used_up(db, &id)?.is_none()
+        {
+            due.push(id);
+        }
+    }
     for id in waiting {
+        if due.contains(&id) {
+            continue;
+        }
         let ready = match race::of(db, &id)? {
             // Nobody pays for a review of one that is not gone on with.
             Some(race) => race::ahead(db, &race)?.as_deref() == Some(id.as_str()),
@@ -397,6 +562,7 @@ impl ReviewStore for StorePool {
         self.queued(move |tx| {
             let id = id.to_string();
             let mut kept = race::load(tx, &id)?;
+            let wanted = kept.wanted.take_if(|wanted| *wanted == review.version);
             review.at = tx.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?;
             kept.reviews.push(review);
             let more = kept.reviews.len().saturating_sub(KEPT);
@@ -408,9 +574,21 @@ impl ReviewStore for StorePool {
             if let Some(race) = race::of(tx, &id)? {
                 race::decide(tx, &race)?;
             }
+            if wanted.is_some() {
+                duties::reviewed(tx, &id)?;
+            }
             view(tx, &id)
         })
         .await
+    }
+
+    async fn ask_review(
+        &self,
+        turn: PhysicalSessionId,
+        id: WorkItemId,
+    ) -> StoreResult<ReviewView> {
+        self.queued(move |tx| ask(tx, &turn.to_string(), &id.to_string()))
+            .await
     }
 
     async fn reviews_due(&self) -> StoreResult<Vec<WorkItemId>> {

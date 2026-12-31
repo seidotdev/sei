@@ -87,7 +87,7 @@ A page that does not answer, or an answer that makes no sense, is a failed look.
 
 ### End the watch
 
-A Goal that you made with `--ongoing` goes on until you end it. One without it ends when all of its Tasks are done and a review says so. `sei tasks edit <goal-id> --ongoing on` or `off` changes that later; the Goal keeps its Tasks, its budget and what you rejected.
+A Goal that you made with `--ongoing` goes on until you end it. One without it ends when all of its Tasks are over and [you complete it](feed-and-tasks.md#complete-a-goal). `sei tasks edit <goal-id> --ongoing on` or `off` changes that later; the Goal keeps its Tasks, its budget and what you rejected.
 
 `sei tasks end <goal-id>` stops the checks and schedules of a Goal. Open suggestions can no longer be approved. Work that you approved is still finished, and may be split up, but nothing new can be added to the Goal. If something else turns out to be necessary first, change what the Task delivers or cancel it.
 
