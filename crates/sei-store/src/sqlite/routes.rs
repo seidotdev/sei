@@ -92,6 +92,20 @@ pub(super) fn within(
     project: &str,
     choice: Option<&Choice>,
 ) -> Result<bool> {
+    Ok(beyond(db, task, project, choice)?.is_none())
+}
+
+/// What the user did not say of one of those Goals, if that is so.
+fn beyond(
+    db: &Connection,
+    task: &str,
+    project: &str,
+    choice: Option<&Choice>,
+) -> Result<Option<String>> {
+    let goal: Option<String> = db
+        .prepare_cached("SELECT goal_id FROM work_items WHERE id=?")?
+        .query_row([task], |r| r.get(0))?;
+    let goal = goal.unwrap_or_default();
     for above in said(db, task)? {
         let on = above.on(project);
         let fits = match choice {
@@ -106,11 +120,36 @@ pub(super) fn within(
                 graph::UNDONE
             ))?
             .query_row([&above.goal, task], |r| r.get(0))?;
-        if !fits || (choice.is_some() && begun >= above.scope.max_open) {
-            return Ok(false);
-        }
+        // Not which one: whoever reads this may not see that.
+        let of = match above.goal == goal {
+            true => "its Goal",
+            false => "a Goal above its own",
+        };
+        let lacks = match choice {
+            _ if !above.holds => format!("what was allowed for {of} does not hold any more"),
+            _ if on.is_empty() => {
+                format!("what was allowed for {of} does not hold for this project")
+            }
+            Some(choice) if !fits => {
+                let on = bots::runs_on(choice);
+                format!("what was allowed for {of} does not hold for {on}")
+            }
+            Some(_) if begun >= above.scope.max_open => {
+                format!("as many as were allowed for {of} are open already")
+            }
+            _ => continue,
+        };
+        return Ok(Some(lacks));
     }
-    Ok(true)
+    Ok(None)
+}
+
+/// Whether the user let something begin without asking, and if not, what is lacking.
+enum May {
+    By(String),
+    Lacks(String),
+    /// Nothing that was said is about this.
+    Unsaid,
 }
 
 /// What lets `bot` begin `task` on `choice` without asking, since that is for a Goal it leads.
@@ -119,17 +158,45 @@ fn for_goal(
     task: &str,
     (bot, project): (&str, &str),
     choice: Option<&Choice>,
-) -> Result<Option<String>> {
+) -> Result<May> {
     let by = (said(db, task)?.into_iter()).find(|said| said.holds && said.lets(bot));
-    let Some(by) = by else { return Ok(None) };
-    let may = bots::allows(db, bot, project)? && within(db, task, project, choice)?;
-    Ok(may.then_some(by.scope.id))
+    let Some(by) = by else {
+        return Ok(May::Unsaid);
+    };
+    if !bots::allows(db, bot, project)? {
+        return Ok(May::Lacks("its Bot does not work in this project".into()));
+    }
+    Ok(match beyond(db, task, project, choice)? {
+        Some(lacks) => May::Lacks(lacks),
+        None => May::By(by.scope.id),
+    })
+}
+
+/// What the user has to allow for the draft `task` to begin without asking, if it is one that could.
+pub(super) fn lacks(db: &Connection, task: &str) -> Result<Option<String>> {
+    Ok(match in_goal(db, task)? {
+        May::Lacks(why) => Some(why),
+        _ => None,
+    })
 }
 
 /// Let the draft `task` of this Bot begin, if it is for a Goal and the user allowed that.
 pub(super) fn begin_in_goal(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    let May::By(grant) = in_goal(tx, task)? else {
+        return Ok(());
+    };
+    match graph::approve(tx, task) {
+        Ok(()) => by(tx, task, Some(&grant)),
+        // It waits for somebody, as any other suggestion does.
+        Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn in_goal(db: &Connection, task: &str) -> Result<May> {
     let plain = [(
         "w.plan_status<>'draft' OR w.lifecycle<>'open' OR w.cancel_at IS NOT NULL OR w.parent_id IS NOT w.goal_id OR w.goal_id IS NULL
+           OR w.owner_agent_id IS NULL OR w.project_id IS NULL
            OR w.plan_artifact_json IS NOT NULL OR trim(coalesce(w.done_when_md,''))=''
            -- There is no sandbox for several.
            OR json_array_length(coalesce(w.way_json->'$.repositories','[]'))>1
@@ -140,36 +207,28 @@ pub(super) fn begin_in_goal(tx: &Transaction<'_>, task: &str) -> Result<()> {
            OR EXISTS(SELECT 1 FROM coordination_duties d JOIN json_each(d.members_json) m ON m.value=w.id WHERE d.duty_kind='patrol')",
         "",
     )];
-    if against(tx, task, &plain)?.is_some() {
-        return Ok(());
+    if against(db, task, &plain)?.is_some() {
+        return Ok(May::Unsaid);
     }
-    let (bot, project, goal): (String, String, bool) = tx.query_row(
+    let (bot, project, goal): (String, String, bool) = db.query_row(
         "SELECT owner_agent_id,project_id,kind='goal' FROM work_items WHERE id=?",
         [task],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let (_, worker, _) = ways::of(tx, task)?;
+    let (_, worker, _) = ways::of(db, task)?;
     // Another Bot is not its to send.
     if worker.as_ref().is_some_and(|worker| worker.bot.is_some()) {
-        return Ok(());
+        return Ok(May::Unsaid);
     }
     let runs = match worker {
         Some(worker) => Some(worker.choice),
-        None => bots::choice(tx, &bot)?,
+        None => bots::choice(db, &bot)?,
     };
     if runs.is_none() {
-        return Ok(());
+        return Ok(May::Unsaid);
     }
     let runs = runs.filter(|_| !goal);
-    let Some(grant) = for_goal(tx, task, (&bot, &project), runs.as_ref())? else {
-        return Ok(());
-    };
-    match graph::approve(tx, task) {
-        Ok(()) => by(tx, task, Some(&grant)),
-        // It waits for somebody, as any other suggestion does.
-        Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(()),
-        Err(e) => Err(e),
-    }
+    for_goal(db, task, (&bot, &project), runs.as_ref())
 }
 
 /// The user says what may begin in this Goal without asking, in place of what was said before.
@@ -594,7 +653,10 @@ fn run_on(
     }
     let grant = match granted(tx, (&bot, &project), bots::START, choice, "1")? {
         Some((grant, _)) if within(tx, &id, &project, Some(choice))? => Some(grant),
-        _ => for_goal(tx, &id, (&bot, &project), Some(choice))?,
+        _ => match for_goal(tx, &id, (&bot, &project), Some(choice))? {
+            May::By(grant) => Some(grant),
+            _ => None,
+        },
     };
     let grant = grant.ok_or_else(|| {
         StoreError::Refused(format!(

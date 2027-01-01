@@ -215,7 +215,22 @@ There are three ways, and in each of them the Task keeps its ID, its parts, its 
 - **Add a Goal above it:** `sei tasks create --kind goal --from-task <task-id>`. The Goal has its own ID.
 - **Put it into a Goal that is there already:** `sei tasks update <task-id> --goal <goal-id>`. It can go on to another Goal later. A Goal goes into another one in the same way.
 
-Sei checks the whole tree, including access, budget, available slots and Session context. If any part does not fit, nothing changes. To move work from one Goal to another, three things have to hold:
+Sei checks the whole tree, including access, budget, available slots and Session context. If any part does not fit, nothing changes.
+
+#### Look before you move work
+
+The first and the third way change what holds for the work, and so does `--no-goal`. So the command first changes nothing and shows you what would be different:
+
+```bash
+sei tasks update <task-id> --goal <goal-id>                 # shows what that would bring, and changes nothing
+sei tasks update <task-id> --goal <goal-id> --seen <code>
+```
+
+You see all open work that goes along, each with the version of its text. For each you see what changes: what it is a part of, which Bot leads it, whose budgets limit it, who may see its results, and whether something in it can then begin without asking you. The code stands for exactly that. If you meanwhile change a text, a budget or what you allowed, or something is added, the code is no longer good and you look again. Only you can agree, no agent can. To be in a Goal lets nobody read another project: the Bot of the Goal works and reads where you let it, as before.
+
+#### What has to hold
+
+To move work from one Goal to another, three things have to hold:
 
 - **The same Bot leads both,** or you named a Bot for what moves. Otherwise Sei asks you to [hand it over](./bots-and-sessions.md#hand-work-to-another-bot) first, which shows you all that goes along.
 - **Nothing above it is stopped or set aside,** because it would go on in the other Goal.
@@ -248,7 +263,9 @@ The Bot that leads the Goal then splits it up and begins the Tasks, each in a sa
 - comes from a check, unless you [allowed that check](./triggers.md#what-a-suggestion-becomes) too,
 - or comes when as many as you allowed are open already.
 
-What you allow for a Goal holds for all of its parts, and is a limit for them: what you say of a part can only be less. Sei looks at all of it once more before each turn of this work sends anything to a model.
+If a permission was there and did not reach as far as the suggestion, `sei feed list` and `sei tasks board` say what was lacking, for example that it does not hold for this project. What you allow after that is for new suggestions; those that wait already still need your answer.
+
+What you allow for a Goal holds for all of its parts, and is a limit for them: what you say of a part can only be less. Sei looks at all of it once more before each turn of this work sends anything to a model. If you take a project or a model back, what runs there stops at its next turn. If you only allow fewer at once, what has begun goes on and nothing new begins until there is room.
 
 It ends when its time is over, when you end it with `--off`, when you take away the last budget that holds for the Goal, hand the Goal to another Bot, change what it says, move it into another Goal, or cancel what came of it. If you hand the Goal to another Bot, that one has to ask, and what you said stays a limit for the parts that the first Bot still leads. An emergency stop of the whole Space suspends it until you let it go on. Publishing, sending and spending still need [their own approval](../cli/commands.md#what-waits-for-you).
 

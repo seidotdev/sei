@@ -1070,12 +1070,47 @@ fn a_goal_goes_over_with_the_parts_you_name_and_lets_go_of_what_never_ends() {
         "{}",
         text(&out.stderr)
     );
-    good(&["tasks", "update", &watch, "--no-goal"]);
+    // You see first what that would bring. Nobody agrees to it for you, nor to something else.
+    let agree = |args: &[&str]| {
+        let shown = good(args);
+        let seen = shown.trim().rsplit(' ').next().unwrap().to_owned();
+        let go = [args, &["--seen", &seen]].concat();
+        assert!(shown.trim().ends_with(&go.join(" ")), "{shown}");
+        let agent = command(dir, "hang", &go).env("CLAUDECODE", "1").output();
+        assert!(!agent.unwrap().status.success(), "only the user decides");
+        (
+            shown,
+            go.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+        )
+    };
+    let (shown, go) = agree(&["tasks", "update", &watch, "--no-goal"]);
+    let from = format!("part of: {goal} -> nothing");
+    assert!(
+        shown.contains(&from) && shown.contains("Watch it"),
+        "{shown}"
+    );
+    assert_eq!(on_board(&watch)["goal_id"], goal.as_str());
+    good(&["tasks", "edit", &watch, "--objective", "Something else"]);
+    let go: Vec<&str> = go.iter().map(String::as_str).collect();
+    let out = sei(dir, "hang", &go);
+    let told = text(&out.stderr);
+    assert!(
+        !out.status.success() && told.contains("has changed since"),
+        "{told}"
+    );
+    let (_, go) = agree(&["tasks", "update", &watch, "--no-goal"]);
+    good(&go.iter().map(String::as_str).collect::<Vec<_>>());
     let watch = on_board(&watch);
     assert_eq!(
         (&watch["goal_id"], &watch["bot_id"]),
         (&Value::Null, &release)
     );
+    let small = create(dir, &project, &["Small it"]);
+    let (shown, go) = agree(&["tasks", "promote", &small]);
+    assert!(shown.contains("it is a: task -> goal"), "{shown}");
+    assert_eq!(on_board(&small)["kind"], "task");
+    good(&go.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(on_board(&small)["kind"], "goal");
 
     let status = || good(&["bot", "status", "release"]);
     good(&[

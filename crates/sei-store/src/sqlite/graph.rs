@@ -1,6 +1,6 @@
 //! What waits for what: Tasks, their parts, what they depend on, and the places a Goal has.
 use super::{
-    Result, StoreError, StorePool, budget, duties, effects, evidence, feed, handed, inputs,
+    Result, StoreError, StorePool, budget, duties, effects, evidence, feed, handed, inputs, moving,
     patrols,
     project::NOW,
     queue, race, results, review, routes,
@@ -968,7 +968,13 @@ pub(super) fn change(
     seen: Option<&str>,
     lanes: &[Lane],
 ) -> Result<Vec<MutualWait>> {
+    let digest = canonical_content_sha256(&json!({ "id": id, "change": change }))?;
+    let (change, agreed) = match change {
+        WorkItemChange::Confirmed { seen, change } => (&**change, Some(seen)),
+        change => (change, None),
+    };
     let method = match change {
+        WorkItemChange::Confirmed { .. } => return Err(StoreError::InvalidEvent),
         WorkItemChange::Approve => "work_item.approve",
         WorkItemChange::Complete => "work_item.complete",
         WorkItemChange::Cancel => "work_item.cancel",
@@ -987,8 +993,10 @@ pub(super) fn change(
     if key.trim().is_empty() {
         return Err(StoreError::InvalidEvent);
     }
-    let digest = canonical_content_sha256(&json!({ "id": id, "change": change }))?;
     if session::prior_receipt(tx, caller, key, method, &digest)?.is_none() {
+        if let Some(seen) = agreed {
+            moving::agreed(&moving::look(tx, id, change, device, lanes)?, seen)?;
+        }
         let id = id.to_string();
         if let Some(seen) = seen {
             super::feed::unchanged(tx, &id, seen)?;
@@ -1002,6 +1010,8 @@ pub(super) fn change(
             patrols::unpark(tx, &id)?;
         }
         match change {
+            // It was taken apart above.
+            WorkItemChange::Confirmed { .. } => return Err(StoreError::InvalidEvent),
             WorkItemChange::Approve => {
                 if seen.is_none() {
                     let grows = format!("w.plan_status='draft' AND {}", super::channels::FROM);

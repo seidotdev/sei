@@ -270,7 +270,11 @@ fn what_a_person_did_is_counted_once_and_says_nothing_of_what_it_was_about() {
     for by in ["CLAUDECODE", "CI"] {
         made(&["Plumcake of a program"], &[(by, "1")]);
     }
-    with(home, &["tasks", "update", &task, "--goal", &goal], &[]);
+    let to = ["tasks", "update", &task, "--goal", &goal];
+    // To look at it first is nothing that a person did to it.
+    let shown = with(home, &to, &[]).0;
+    let seen = shown.trim().rsplit(' ').next().unwrap();
+    with(home, &[&to[..], &["--seen", seen]].concat(), &[]);
     // A reply that was lost is asked for again.
     let new = json!({ "project_id": project, "kind": "task", "title": "Plumcake again" });
     keyed(home, "work_item.create", &new, 3);

@@ -47,6 +47,7 @@ mod maintenance;
 mod memory;
 mod migrate;
 mod mirror;
+mod moving;
 mod native;
 mod notes;
 mod open_work;

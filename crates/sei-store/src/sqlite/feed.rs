@@ -409,7 +409,11 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         let inputs = super::inputs::of(db, &row.id)?;
         let how = super::ways::shown(db, &row.id)?;
         let by = super::handed::of(db, &row.id)?;
-        cards.push(versioned(FeedCard {
+        let lacks = match kind {
+            "proposal" => super::routes::lacks(db, &row.id)?,
+            _ => None,
+        };
+        let mut card = versioned(FeedCard {
             card_id: row.id.clone(),
             kind: kind.into(),
             version: String::new(),
@@ -424,7 +428,10 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 "reworded": reworded, "evidence": shown, "proof": proof, "unchecked": unchecked, "refused_before": refused, "follows": row.follows, "program": row.program, "race": row.race, "review": review, "run_id": row.run, "outcome": row.outcome, "reason": reason, "schedule": schedule, "over_budget": over_budget }),
             blocks,
             created_at: row.updated_at,
-        })?);
+        })?;
+        // That changes with other work, and the suggestion stays the same one.
+        card.details["lacks"] = json!(lacks);
+        cards.push(card);
     }
     Ok(())
 }

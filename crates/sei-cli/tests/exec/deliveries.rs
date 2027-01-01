@@ -318,6 +318,23 @@ fn a_check_that_passed_on_another_machine_runs_again_here_and_only_the_user_can_
     assert_eq!(code, 0, "{said}");
     assert_ne!(w.line(), line);
     assert!(w.cards().is_empty());
+    // What work is a part of is only shown to who may see all of it.
+    let more = create(home, &w.project, &["Three more"]);
+    let look = ["tasks", "promote", &more];
+    let (blind, _) = remote::paired(
+        home,
+        "blind",
+        &[
+            "--allow",
+            "automation.manage,terminal.write,workspace.write",
+        ],
+    );
+    let (code, shown, said) = remote::there(blind.path(), &look);
+    assert!(code != 0 && said.contains("may not see all"), "{said}");
+    assert!(!format!("{shown}{said}").contains("Three"), "{said}");
+    let (code, shown, said) = remote::there(full.path(), &look);
+    assert!(code == 0 && shown.contains("Three"), "{said}");
+    assert!(shown.contains("--host work tasks promote"), "{shown}");
 
     // When the branch moves meanwhile, the check runs here once more. Whoever puts the card away
     // before that is over ends the delivery, however the check ends.

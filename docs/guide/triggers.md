@@ -89,7 +89,7 @@ A page that does not answer, or an answer that makes no sense, is a failed look.
 
 A Goal that you made with `--ongoing` goes on until you end it. One without it ends when all of its Tasks are over and [you complete it](feed-and-tasks.md#complete-a-goal). `sei tasks edit <goal-id> --ongoing on` or `off` changes that later; the Goal keeps its Tasks, its budget and what you rejected.
 
-A Goal that ends cannot be completed while something in it still watches. Decide what becomes of that first:
+A Goal that ends cannot be completed while something in it still watches. Decide what becomes of that first. The first two [show you what they would bring](feed-and-tasks.md#look-before-you-move-work) and do it when you add `--seen <code>`:
 
 - **A check:** `sei tasks update <check-id> --goal <other-goal-id>` has it watch for another open Goal, with the Bot of that one. It keeps its times, what it saw last and what is still to be looked at, and what you rejected is not suggested again. It cannot leave a Goal that is stopped, and from one with a budget only with a budget of its own.
 - **A Goal without an end that is a part of this one:** `sei tasks update <goal-id> --no-goal` lets it go on by itself, with the same ID, Tasks and history. If what it is a part of has a budget, give it one of its own first. While that is stopped, it cannot leave it.

@@ -13,9 +13,9 @@ use sei_types::{
     store::{
         AttemptView, CancelProgress, Delegated, DelegatedSession, Delegation, DispatchTask, DueRun,
         DueStep, GateAnswer, GateAnswered, GateView, GoalView, GoesOn, HandOver, LedTo, Most,
-        MutualWait, NextStep, RunRequest, RunStarted, RunState, RunView, StartsFrom, StepView,
-        StoreCaller, StoreResult, TaskStore, TurnSettlement, Way, WorkItemChange, WorkItemDraft,
-        WorkItemView,
+        Moving, MutualWait, NextStep, RunRequest, RunStarted, RunState, RunView, StartsFrom,
+        StepView, StoreCaller, StoreResult, TaskStore, TurnSettlement, Way, WorkItemChange,
+        WorkItemDraft, WorkItemView,
     },
 };
 use serde_json::{Value, json};
@@ -1114,6 +1114,12 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             .collect::<rusqlite::Result<_>>()?;
         if view.lifecycle == "open" {
             view.held_back = graph::held_back(db, &view.id)?.map(str::to_owned);
+            if view.proposed
+                && let Some(lacks) = routes::lacks(db, &view.id)?
+            {
+                let why = view.held_back.unwrap_or_default();
+                view.held_back = Some(format!("{why}; it did not begin by itself: {lacks}"));
+            }
         }
         view.deliveries = deliveries::last(db, Some(&view.id))?;
         if view.goal_id.is_some() {
@@ -1216,6 +1222,10 @@ impl TaskStore for StorePool {
         change: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>> {
         self.work_item_changed(caller, key, id, change).await
+    }
+
+    async fn would_bring(&self, id: WorkItemId, change: WorkItemChange) -> StoreResult<Moving> {
+        self.would_move(id, change).await
     }
 
     async fn led_by(

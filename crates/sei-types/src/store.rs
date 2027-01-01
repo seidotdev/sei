@@ -2698,6 +2698,11 @@ pub enum WorkItemChange {
     },
     /// A Goal without an end that is a part of something goes on by itself, as it is.
     Alone,
+    /// Do this, if what the person was shown of it still holds.
+    Confirmed {
+        seen: String,
+        change: Box<WorkItemChange>,
+    },
     Update {
         depends_on: Vec<crate::id::WorkItemId>,
         not_depends_on: Vec<crate::id::WorkItemId>,
@@ -2719,6 +2724,40 @@ pub enum WorkItemChange {
         #[serde(skip_serializing_if = "Option::is_none")]
         share_results: Option<bool>,
     },
+}
+
+/// What a change brings for the work and for all that goes along with it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Moving {
+    pub work: Vec<Moved>,
+    /// Stands for all of this, and for what it is a part of.
+    pub seen: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Moved {
+    pub id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub revision: i64,
+    pub now: Standing,
+    pub then: Standing,
+}
+
+/// What holds for work because of where it stands.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Standing {
+    pub kind: String,
+    pub parent_id: Option<String>,
+    pub goal_id: Option<String>,
+    pub bot_id: Option<String>,
+    /// Other work in the project may see what it finds and delivers.
+    pub shared: bool,
+    /// Each that limits it, its own and those above it.
+    pub budgets: std::collections::BTreeMap<String, crate::policy::Budget>,
+    /// The Goals and checks of which the user said that work begins without asking. It is for their
+    /// Bot only, in the projects and on the models that were named.
+    pub begins: Vec<String>,
 }
 
 /// What another Bot would take over.
@@ -4278,6 +4317,12 @@ pub trait TaskStore {
         id: crate::id::WorkItemId,
         change: &WorkItemChange,
     ) -> StoreResult<Vec<MutualWait>>;
+    /// What this change would bring, or why it cannot be. Nothing is changed by that.
+    async fn would_bring(
+        &self,
+        id: crate::id::WorkItemId,
+        change: WorkItemChange,
+    ) -> StoreResult<Moving>;
     /// What changes if this Bot leads the Task or Goal, or why it cannot.
     async fn led_by(
         &self,

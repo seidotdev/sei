@@ -907,6 +907,8 @@ pub(super) fn saw(
         "work_item.lead" if !params["seen"].is_null() => {
             keep(once("lead"), "task_reassigned", work(task));
         }
+        // The same.
+        "work_item.update" if !params["goal_id"].is_null() && params["seen"].is_null() => {}
         "work_item.update" => {
             let changed = |list: &str| params[list].as_array().is_some_and(|all| !all.is_empty());
             let to = &params["goal_id"];

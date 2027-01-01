@@ -18985,6 +18985,53 @@ mod graph {
     }
 
     #[test]
+    fn a_bot_named_for_a_part_begins_there_only_within_what_holds_above_it() {
+        let s = space();
+        let lead = s.bot("lead");
+        let there = s.create(&draft("there", &[s.b])).unwrap().id;
+        s.change("there runs", there, BotChange::Choose(codex()))
+            .unwrap();
+        let g = s.paid("G", lead);
+        let part = s.add(&WorkItemDraft {
+            kind: WorkItemKind::Goal,
+            parent_id: Some(g),
+            project_id: s.b,
+            ..task(&s, "part")
+        });
+        s.hands(part, there);
+        // What was said of the whole is for its lead, and nobody else has it by that.
+        s.allows("whole", g, &[s.a, s.b], 9).unwrap();
+        let (done, _) = s.wants(there, part, "unsaid", &[(s.b, "b0", false)]);
+        assert_eq!(done.granted, []);
+        s.allows("part", part, &[s.b], 9).unwrap();
+        let (done, ids) = s.wants(
+            there,
+            part,
+            "said",
+            &[(s.b, "b1", false), (s.b, "b2", false)],
+        );
+        assert_eq!(done.granted, ids);
+        let runs = [(ids[0], "r1"), (ids[1], "r2")].map(|(id, key)| s.led_run(id, key));
+        assert_eq!(runs.each_ref().map(|run| s.goes(run)), [None, None]);
+
+        // Less room above is for what would begin. What began in the room there was goes on.
+        s.allows("one", g, &[s.a, s.b], 1).unwrap();
+        assert_eq!(runs.each_ref().map(|run| s.goes(run)), [None, None]);
+        let (done, _) = s.wants(there, part, "full", &[(s.b, "full", false)]);
+        assert_eq!(done.granted, []);
+        // To be named for it is no way round what was taken back above.
+        s.allows("not there", g, &[s.a], 9).unwrap();
+        assert!(runs.iter().all(|run| s.goes(run).is_some()));
+        let (done, ids) = s.wants(there, part, "after", &[(s.b, "b3", false)]);
+        assert_eq!(done.granted, []);
+        let why = view_of(&s, ids[0]).held_back.unwrap();
+        assert!(
+            why.contains("a Goal above its own does not hold for this project"),
+            "{why}"
+        );
+    }
+
+    #[test]
     fn what_was_allowed_for_a_goal_ends_with_what_it_was_said_of() {
         let s = space();
         let bot = in_both(&s, "lead");
@@ -19496,6 +19543,182 @@ mod graph {
             max_drafts: None,
             budget: None,
         }
+    }
+
+    #[test]
+    fn what_another_place_would_bring_is_shown_first_and_holds_until_that_is_different() {
+        let s = space();
+        let a = s.bot("lead");
+        let to = s.paid("G", a);
+        s.allows("yes", to, &[s.a], 3).unwrap();
+        let from = s.goal("old");
+        s.hands(from, a);
+        s.set("closed", from, share(false)).unwrap();
+        let whole = s.inner(from, "whole");
+        s.set("whole shared", whole, share(true)).unwrap();
+        let part = s.add(&WorkItemDraft {
+            goal_id: Some(whole),
+            ..task(&s, "part")
+        });
+        let check = s.check(whole, "Releases", &["svc:repo:/releases"]);
+        let look = |id, change| block_on(s.pool.would_bring(id, change));
+        let moves = || update(vec![], Some(to), None);
+        let agree = |key: &str, seen: &str, change| {
+            let (seen, change) = (seen.to_owned(), Box::new(change));
+            s.set(key, whole, WorkItemChange::Confirmed { seen, change })
+        };
+        let all = || {
+            let tables = [
+                "work_items",
+                "standing_grants",
+                "coordination_duties",
+                "rpc_idempotency_receipts",
+                "work_item_edges",
+            ];
+            tables.map(|table| {
+                let db = s.db();
+                let mut rows = db
+                    .prepare(&format!("SELECT * FROM {table} ORDER BY 1,2"))
+                    .unwrap();
+                let n = rows.column_count();
+                rows.query_map([], |r| {
+                    (0..n)
+                        .map(|i| Ok(format!("{:?}", r.get_ref(i)?)))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            })
+        };
+
+        let was = all();
+        let plan = look(whole, moves()).unwrap();
+        assert_eq!(all(), was, "looking changes nothing");
+        let ids: Vec<&str> = plan.work.iter().map(|one| &*one.id).collect();
+        let (own, goal) = (whole.to_string(), to.to_string());
+        assert_eq!(ids[0], own);
+        for id in [part, check] {
+            assert!(ids.contains(&&*id.to_string()), "{ids:?}");
+        }
+        for one in &plan.work {
+            assert!(
+                one.now.budgets.is_empty() && one.now.begins.is_empty(),
+                "{one:?}"
+            );
+            assert_eq!(one.then.budgets.keys().collect::<Vec<_>>(), [&goal]);
+            assert_eq!(one.then.begins, std::slice::from_ref(&goal));
+            assert!(
+                !one.now.shared && !one.then.shared,
+                "what was kept back stays so"
+            );
+        }
+        assert_eq!(plan.work[0].then.parent_id, Some(goal));
+        assert_eq!(plan.work[0].revision, view_of(&s, whole).revision);
+
+        // What limits it, what it may do without asking, its text and what it consists of all count.
+        let same = || look(whole, moves()).unwrap().seen;
+        assert_eq!(same(), plan.seen);
+        let mut seen = plan.seen;
+        let mut differs = |key: &str| {
+            let no = why(agree(&format!("agree {key}"), &seen, moves()));
+            assert!(no.contains("has changed since"), "{key}: {no}");
+            assert_eq!(
+                view_of(&s, whole).parent_id,
+                Some(from.to_string()),
+                "{key}"
+            );
+            seen = same();
+        };
+        s.set("less", to, update(vec![], None, Some(at_most(20.0))))
+            .unwrap();
+        differs("budget");
+        s.set("no", to, WorkItemChange::Allow { days: None })
+            .unwrap();
+        differs("permission");
+        let new = Wording {
+            objective: Some("Something else".into()),
+            ..Wording::default()
+        };
+        s.set("text", part, WorkItemChange::Edit(new)).unwrap();
+        differs("text");
+        s.add(&WorkItemDraft {
+            goal_id: Some(whole),
+            ..task(&s, "another")
+        });
+        differs("parts");
+        let new = Wording {
+            objective: Some("Another end".into()),
+            ..Wording::default()
+        };
+        s.set("its text", to, WorkItemChange::Edit(new)).unwrap();
+        differs("what it is for");
+        // It is for that one change only.
+        let waits = s.add(&task(&s, "waits"));
+        let more = update(vec![waits], Some(to), None);
+        assert!(why(agree("more", &seen, more)).contains("has changed since"));
+        assert!(why(agree("other", &seen, WorkItemChange::Promote)).contains("already"));
+        let (seen, other) = (same(), s.goal("other"));
+        s.hands(other, a);
+        let elsewhere = update(vec![], Some(other), None);
+        assert!(why(agree("elsewhere", &seen, elsewhere)).contains("has changed since"));
+
+        agree("go", &seen, moves()).unwrap();
+        agree("go", &seen, moves()).unwrap();
+        agree("the answer was lost", &seen, moves()).unwrap();
+        assert_eq!(view_of(&s, whole).parent_id, Some(to.to_string()));
+
+        // What cannot be says so at once, and a Task is shown as the Goal that it would be.
+        assert!(why(look(to, moves())).contains("part of itself"));
+        let up = look(part, WorkItemChange::Promote).unwrap();
+        let kinds = (&*up.work[0].now.kind, &*up.work[0].then.kind);
+        assert_eq!((up.work.len(), kinds), (1, ("task", "goal")));
+        assert_eq!(view_of(&s, part).kind, "task");
+    }
+
+    #[test]
+    fn a_suggestion_says_which_permission_it_lacks_and_stays_the_same_one() {
+        let s = space();
+        let bot = in_both(&s, "lead");
+        let g = s.paid("G", bot);
+        let (_, ids) = s.wants(bot, g, "unsaid", &[(s.a, "unsaid", false)]);
+        let lacks = |id| view_of(&s, id).held_back.unwrap_or_default();
+        assert!(!lacks(ids[0]).contains("by itself"), "{}", lacks(ids[0]));
+        s.allows("yes", g, &[s.a], 1).unwrap();
+        let part = s.inner(g, "part");
+        let all = [
+            (s.a, "one", false),
+            (s.a, "two", false),
+            (s.b, "elsewhere", false),
+        ];
+        let (done, ids) = s.wants(bot, part, "all", &all);
+        assert_eq!(done.granted, [ids[0]]);
+        assert!(
+            lacks(ids[1]).contains("as many as were allowed for a Goal above its own"),
+            "{}",
+            lacks(ids[1])
+        );
+        let no = lacks(ids[2]);
+        assert!(
+            no.contains("a Goal above its own does not hold for this project"),
+            "{no}"
+        );
+        let card = || {
+            let cards = block_on(s.pool.cards(None)).unwrap();
+            let id = ids[2].to_string();
+            cards.into_iter().find(|card| card.card_id == id).unwrap()
+        };
+        let before = card();
+        assert!(
+            no.ends_with(before.details["lacks"].as_str().unwrap()),
+            "{before:?}"
+        );
+        // What is allowed now is for what comes now, and the card that was read still holds.
+        s.allows("both", g, &[s.a, s.b], 9).unwrap();
+        let after = card();
+        assert_eq!(after.version, before.version);
+        assert!(after.details["lacks"].is_null() && !lacks(ids[2]).contains("by itself"));
+        assert_eq!(view_of(&s, ids[2]).plan_status, "draft");
     }
 
     #[test]

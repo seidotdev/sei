@@ -202,6 +202,10 @@ pub enum Tasks {
         /// For a race: whether Sei picks by itself when there is no doubt.
         #[arg(long, value_name = "on|off", value_parser = super::on_off)]
         auto_pick: Option<bool>,
+        /// With `--goal` or `--no-goal`: the code from when you looked at what that would bring.
+        /// Without it nothing is changed.
+        #[arg(long, value_name = "CODE")]
+        seen: Option<String>,
     },
     /// Let a draft become an open Task. Several at once each need the version that you read, as in
     /// `wrk_…@<version>`; one that changed since is left as it is, and the others go on.
@@ -247,7 +251,12 @@ pub enum Tasks {
     Resume { task: String },
     /// Make this Task a Goal, which can have Tasks and Goals of its own. Its ID, its Session, its runs
     /// and what waits for it stay. Only you accept a Goal, so it no longer closes by itself.
-    Promote { task: String },
+    Promote {
+        task: String,
+        /// The code from when you looked at what that would bring. Without it nothing is changed.
+        #[arg(long, value_name = "CODE")]
+        seen: Option<String>,
+    },
     /// Whether the Task's agent goes on by itself with a pull request that it opened from its own
     /// branch: after failed checks, after what you ask for there, and when the branch it is to go
     /// into has moved on and both clash. At most twice in a row; then you are asked. It never merges.
@@ -832,7 +841,14 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             no_budget,
             share_results,
             auto_pick,
+            seen,
         } => {
+            let moves = goal.is_some() || no_goal;
+            if moves {
+                by_a_person().map_err(fail)?;
+            } else if seen.is_some() {
+                return Err((2, "--seen goes with --goal or --no-goal".into()));
+            }
             if let Some(on) = auto_pick {
                 race::auto_pick(home, &id, on).await?;
             }
@@ -845,7 +861,10 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             };
             let params = json!({ "work_item_id": id, "depends_on": depends_on,
                 "not_depends_on": not_depends_on, "uses": uses, "not_uses": not_uses, "goal_id": goal, "no_goal": no_goal, "max_open": max_open,
-                "max_drafts": max_drafts, "budget": budget, "share_results": share_results });
+                "max_drafts": max_drafts, "budget": budget, "share_results": share_results, "seen": seen });
+            if moves && seen.is_none() {
+                return would_bring(home, "work_item.update", params).await;
+            }
             change(home, "work_item.update", params).await
         }
         Tasks::Edit {
@@ -984,9 +1003,13 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             by_a_person().map_err(fail)?;
             change(home, "work_item.resume", json!({ "work_item_id": task })).await
         }
-        Tasks::Promote { task } => {
+        Tasks::Promote { task, seen } => {
             by_a_person().map_err(fail)?;
-            change(home, "work_item.promote", json!({ "work_item_id": task })).await
+            let params = json!({ "work_item_id": task, "seen": seen });
+            match seen {
+                Some(_) => change(home, "work_item.promote", params).await,
+                None => would_bring(home, "work_item.promote", params).await,
+            }
         }
         Tasks::Follow { task, on } => {
             by_a_person().map_err(fail)?;
@@ -1401,6 +1424,88 @@ async fn change(home: &Path, method: &str, params: Value) -> Result<(), (u8, Str
             ),
         )),
     }
+}
+
+/// Show what a change would bring for all that goes along, and how to agree to it.
+async fn would_bring(home: &Path, method: &str, params: Value) -> Result<(), (u8, String)> {
+    let plan = call(home, method, params, Some(new_key())).await;
+    let plan = plan.map_err(fail)?;
+    println!("Nothing is changed yet. That would bring:");
+    for one in plan["work"].as_array().into_iter().flatten() {
+        println!(
+            "  {}  {:<4}  {}  (version {})",
+            text(one, "id"),
+            text(&one["now"], "kind"),
+            line(text(one, "title")),
+            one["revision"]
+        );
+        let ids = |of: &Value| -> Vec<String> {
+            (of.as_array().into_iter().flatten())
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect()
+        };
+        let says = |of: &Value| {
+            let budgets = of["budgets"].as_object().into_iter().flatten();
+            let budgets = budgets.map(|(id, limit)| {
+                let usd = (limit["maxUsdPerTaskEstimated"].as_f64()).map(|usd| format!("${usd}"));
+                let tokens =
+                    (limit["maxTokensPerTask"].as_u64()).map(|tokens| format!("{tokens} tokens"));
+                let limits: Vec<String> = usd.into_iter().chain(tokens).collect();
+                format!("{} of {id}", limits.join(" and "))
+            });
+            let bot = of["bot_id"]
+                .as_str()
+                .map(|id| match plan["bots"][id].as_str() {
+                    Some(name) => format!("@{name}"),
+                    None => id.to_owned(),
+                });
+            let shared = match of["shared"] == true {
+                true => "other work in the project may see them",
+                false => "kept back",
+            };
+            [
+                ("it is a", vec![text(of, "kind").to_owned()]),
+                (
+                    "part of",
+                    of["parent_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .into_iter()
+                        .collect(),
+                ),
+                ("led by", bot.into_iter().collect()),
+                ("limited by", budgets.collect()),
+                ("its results", vec![shared.to_owned()]),
+                (
+                    "begins without asking, by what you said of",
+                    ids(&of["begins"]),
+                ),
+            ]
+        };
+        let mut same = true;
+        for ((what, now), (_, then)) in says(&one["now"]).into_iter().zip(says(&one["then"])) {
+            if now != then {
+                same = false;
+                let all = |of: Vec<String>| match of.is_empty() {
+                    true => "nothing".to_owned(),
+                    false => of.join(", "),
+                };
+                println!("      {what}: {} -> {}", all(now), all(then));
+            }
+        }
+        if same {
+            println!("      nothing else");
+        }
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-@./:=,".contains(c);
+    let again: String = (std::env::args().skip(1))
+        .map(|arg| match !arg.is_empty() && arg.chars().all(plain) {
+            true => format!(" {arg}"),
+            false => format!(" '{}'", arg.replace('\'', r"'\''")),
+        })
+        .collect();
+    println!("sei{again} --seen {}", text(&plan, "seen"));
+    Ok(())
 }
 
 /// What begins in a Goal without asking.

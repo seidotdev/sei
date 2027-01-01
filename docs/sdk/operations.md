@@ -125,10 +125,10 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `work_item.goals` | query | `workspace.read` * |  | The Goals that are open, with how far they are |
 | `work_item.create` | command | `automation.manage` * | `project_id`, `title`, … | Make a Task. See [below](#a-new-task) |
 | `work_item.edit` | command | `automation.manage` * | `work_item_id`, `title?`, `objective?`, `done_when?`, `ongoing?`, `review?`, `verify?`, `repair_attempts?` | Change its text, whether it goes on until you end it, or whether it needs a review. A run that is under way keeps the old one |
-| `work_item.update` | command | `automation.manage` * | `work_item_id`, `depends_on?`, `not_depends_on?`, `goal_id?`, `max_open?`, `max_drafts?`, `budget?`, `share_results?`, `no_goal?` | Change what it waits for, belongs to or may cost. With a check, `goal_id` is the Goal it watches for from now on. `no_goal` lets a Goal without an end leave what it is a part of, and goes with nothing else |
+| `work_item.update` | command | `automation.manage` * | `work_item_id`, `depends_on?`, `not_depends_on?`, `goal_id?`, `max_open?`, `max_drafts?`, `budget?`, `share_results?`, `no_goal?`, `seen?` | Change what it waits for, belongs to or may cost. With `goal_id` or `no_goal` [look first](#look-before-you-move-work). With a check, `goal_id` is the Goal it watches for from now on. `no_goal` lets a Goal without an end leave what it is a part of, and goes with nothing else |
 | `work_item.copy` | command | `automation.manage` * | `work_item_id`, `title?`, `draft?` | New work with the same text |
 | `session.continue` | command | `automation.manage` * | `target`, `content`, `title?`, `goal_id?`, `done_when?`, `verify?`, `repair_attempts?`, `new_session?`, `same_session?`, `dry_run?` | Make a Task that goes on from one that is done. `target` is that Task or its Session. `goes_on` in the answer has the `session_id` it goes on in, or says `because` of what it gets a new one. With `dry_run` nothing is made. Start it with `work_item.run_again`, with `on` set to `goes_on.from` if `goes_on.undelivered` is true |
-| `work_item.promote` | command | `automation.manage` * | `work_item_id` | Make a Task a Goal, with all that it has, also while it runs. It cannot be a Task again |
+| `work_item.promote` | command | `automation.manage` * | `work_item_id`, `seen?` | Make a Task a Goal, with all that it has, also while it runs. [Look first](#look-before-you-move-work). It cannot be a Task again |
 | `work_item.resume` | command | `automation.manage` * | `work_item_id` | Let something go on that Sei held back by itself: a check that became [quieter](../guide/triggers.md#how-a-check-does-over-time), a suggestion that was set aside, or a schedule that stopped |
 | `work_item.follow_pull` | command | `automation.manage` * | `work_item_id`, `on` | Whether its Session goes on by itself with the pull requests that it opened, now and later |
 | `work_item.run_again` | command | `automation.manage` * | `work_item_id`, `harness?`, `model?`, `effort?`, `workspace_id?`, `on?`, `sandbox?`, `pass_env?`, `fresh_context?`, `reviewed?`, `background?` | Start it, for the first time or again. One that was done is open again. `on` names another Task whose files it goes on with. `fresh_context` says why the conversation starts anew |
@@ -175,6 +175,19 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `review`, `no_review` | An independent review is needed; you need not accept it yourself |
 | `from_task_id` | The Task that it came out of |
 | `repositories` | The names of the project's repositories that it works in. Without any, the project's own folder |
+
+### Look before you move work
+
+`work_item.promote`, and `work_item.update` with `goal_id` or `no_goal`, change what holds for the work and for all that goes along. Without `seen` nothing is changed, and the answer is:
+
+| Field | What it is |
+|---|---|
+| `work` | All open work that goes along, each with `id`, `title`, `project_id`, `revision`, and how it stands `now` and `then` |
+| `now`, `then` | `kind`, `parent_id`, `goal_id`, `bot_id`, `shared` (other work in the project may see its results), `budgets` (each limit by the ID of what has it, its own included) and `begins` (the Goals and checks for which you allowed work to begin without asking) |
+| `bots` | The name of each Bot in there, by its ID |
+| `seen` | The code for all of this |
+
+Show that to a person. To do it, send the same arguments again with that `seen`, and a new idempotency key. If anything of it is different by then, the call fails and nothing is changed: look again. An `update` that does both, such as `goal_id` with a `budget`, is looked at as a whole. To look takes `workspace.read` for the Space as well.
 
 ## Sessions and messages
 

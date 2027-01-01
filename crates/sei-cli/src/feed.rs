@@ -284,6 +284,9 @@ fn show(found: &Value) {
                 println!("    asked for by the program {:?}", line(program));
             }
             quote(details["objective"].as_str().unwrap_or_default());
+            if let Some(lacks) = details["lacks"].as_str() {
+                println!("    it did not begin by itself: {lacks}");
+            }
             let before = &details["refused_before"];
             if before.is_object() {
                 let named = |of, key| match text(of, key) {

@@ -344,6 +344,21 @@ pub(super) async fn submitted(shared: &Shared, params: &Value) -> Result<Value, 
     Ok(json!({ "work_item_id": id, "state": state }))
 }
 
+/// What shows all of some work and what it is a part of is for who may read all of it.
+async fn sees_all(shared: &View) -> Result<(), SeiError> {
+    let Caller::Device(device) = shared.caller else {
+        return Ok(());
+    };
+    let all = GrantTarget::Space(shared.shared.store.space_id().await?);
+    match terminal::sees(shared, device, all).await? {
+        true => Ok(()),
+        false => Err(error(
+            ErrorCode::ScopeForbidden,
+            "this device may not see all of the work that this is about",
+        )),
+    }
+}
+
 /// Decide about a Task or a Goal. Whoever waited for that is looked at again at once.
 pub(super) async fn change(
     shared: &View,
@@ -374,16 +389,7 @@ pub(super) async fn change(
             WorkItemChange::Edit(new)
         }
         "work_item.lead" => {
-            // This says what all of the work is, so it is for who may read all of it.
-            if let Caller::Device(device) = shared.caller {
-                let all = GrantTarget::Space(shared.shared.store.space_id().await?);
-                if !terminal::sees(shared, device, all).await? {
-                    return Err(error(
-                        ErrorCode::ScopeForbidden,
-                        "this device may not see all of the work that would go over",
-                    ));
-                }
-            }
+            sees_all(shared).await?;
             let to = bots::one(shared, params["bot"].as_str().unwrap_or_default()).await?;
             let also = items(params, "also")?;
             match params["seen"].as_str() {
@@ -457,6 +463,34 @@ pub(super) async fn change(
             budget: budget(params)?,
             share_results: params["share_results"].as_bool(),
         },
+    };
+    let moves = match &change {
+        WorkItemChange::Promote | WorkItemChange::Alone => true,
+        WorkItemChange::Update { goal_id, .. } => goal_id.is_some(),
+        _ => false,
+    };
+    let change = match (moves, params["seen"].as_str()) {
+        (true, Some(seen)) => WorkItemChange::Confirmed {
+            seen: seen.to_owned(),
+            change: Box::new(change),
+        },
+        // Only to look at. Nothing is changed by that.
+        (true, None) => {
+            sees_all(shared).await?;
+            let plan = shared.store.would_bring(id, change).await?;
+            let mut names = serde_json::Map::new();
+            for one in &plan.work {
+                for bot in [&one.now.bot_id, &one.then.bot_id].into_iter().flatten() {
+                    if !names.contains_key(bot) {
+                        names.insert(bot.clone(), json!(bots::one(shared, bot).await?.slug));
+                    }
+                }
+            }
+            let mut plan = json!(plan);
+            plan["bots"] = Value::Object(names);
+            return Ok(plan);
+        }
+        _ => change,
     };
     let store = &shared.store;
     // A suggestion is only that until somebody approves it, and then it is carried out.
