@@ -38,12 +38,14 @@ pub fn canonical(value: &Value) -> String {
     }
 }
 
-pub struct Key(Ed25519KeyPair);
+/// And how it is kept in a file.
+pub struct Key(Ed25519KeyPair, pub Vec<u8>);
 
 impl Key {
     pub fn new() -> Self {
         let made = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        Self(Ed25519KeyPair::from_pkcs8(made.as_ref()).unwrap())
+        let is = Ed25519KeyPair::from_pkcs8(made.as_ref()).unwrap();
+        Self(is, made.as_ref().into())
     }
 
     pub fn public(&self) -> Value {

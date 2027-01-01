@@ -14,6 +14,9 @@ mod maker;
 #[path = "update/workers.rs"]
 mod workers;
 use maker::*;
+/// With what the makers sign.
+#[path = "../examples/sign-updates.rs"]
+mod sign_updates;
 
 const OWN: &str = env!("CARGO_BIN_EXE_sei");
 /// In the tests nothing waits longer, in milliseconds.
@@ -761,4 +764,85 @@ fn a_change_that_nobody_can_tell_the_state_of_stops_everything_until_a_person_me
         sei_os::fs::full(&here.kept(&here.new)).unwrap()
     );
     assert!(!file.exists());
+}
+
+#[test]
+fn what_the_makers_sign_with_their_own_tool_is_believed_and_no_key_does_more_than_its_part() {
+    let mut here = Here::new();
+    here.metered = true; // so that nothing is brought by itself
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let at = here.maker.dir.path().to_str().unwrap().to_owned();
+    let signs = |args: &[&str]| {
+        let done = runtime.block_on(sign_updates::run(args));
+        done.map_err(|e| e.to_string())
+    };
+    let file = |name: &str, bytes: &[u8]| {
+        fs::write(here.at(name), bytes).unwrap();
+        here.at(name).to_str().unwrap().to_owned()
+    };
+    let maker = &here.maker;
+    let release = file("release.key", &maker.release.1);
+    let machine = file("machine.key", &maker.machine.1);
+    let alarm = file("alarm.key", &maker.alarm.1);
+    let public = maker.alarm.public()["keyval"]["public"].clone();
+    let (one, two) = (b"the eighth".to_vec(), here.new.clone());
+    file("sei-8.0.0", &one);
+    file("sei-9.0.0", &two);
+    let about = |version: &str| {
+        json!({ "platform": platform(), "channel": "stable",
+        "version": version, "launch": 1, "database": 9999 })
+    };
+    let says = |version: &str, tried: Value| {
+        let target = json!({ "file": format!("sei-{version}"), "about": about(version) });
+        let is = json!({ "targets": [target], "tried": tried });
+        file("release.json", is.to_string().as_bytes())
+    };
+
+    let first = says("8.0.0", json!([]));
+    let why = signs(&["release", &at, &first, &release]).unwrap_err();
+    assert!(why.contains("nobody could withdraw it"), "{why}");
+    let public = public.as_str().unwrap();
+    assert!(signs(&["release", &at, &first, &alarm, public]).is_err());
+    signs(&["release", &at, &first, &release, public]).unwrap();
+    let why = signs(&["now", &at, &machine]).unwrap_err();
+    assert!(why.contains("sign withdrawals first"), "{why}");
+    let old = json!({ "build": sha(b"long gone"), "is": "withdrawn", "why": "it lost input" });
+    let old = file("word.json", old.to_string().as_bytes());
+    assert!(signs(&["withdraw", &at, &old, &release]).is_err());
+    signs(&["withdraw", &at, &old, &alarm]).unwrap();
+    assert!(signs(&["now", &at, &release]).is_err());
+    signs(&["now", &at, &machine]).unwrap();
+    here.done(&["daemon", "start"]);
+    here.until("the first", |is| is["found"]["version"] == "8.0.0");
+
+    // The one after says which of the two were run together. That speaks of nothing else.
+    let pair = |space: &str, worker: &str, works: bool| {
+        json!({ "space": space, "worker": worker, "works": works, "does": ["codex"],
+            "protocol": [1, 1] })
+    };
+    let others = pair(&sha(b"a"), &sha(b"b"), true);
+    let tried = json!([pair("sei-9.0.0", "sei-8.0.0", true), others]);
+    signs(&["release", &at, &says("9.0.0", tried), &release]).unwrap();
+    signs(&["now", &at, &machine]).unwrap();
+    here.until("the second", |is| is["found"]["version"] == "9.0.0");
+    let kept: Value =
+        serde_json::from_slice(&fs::read(here.at("space/updates.json")).unwrap()).unwrap();
+    let pairs = kept["pairs"].as_object().unwrap();
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    let known = &pairs[&format!("{}:{}", sha(&two), sha(&one))];
+    assert_eq!(known["works"], true);
+
+    let word = json!({ "build": sha(&two), "is": "withdrawn", "why": "it loses input" });
+    signs(&[
+        "withdraw",
+        &at,
+        &file("word.json", word.to_string().as_bytes()),
+        &alarm,
+    ])
+    .unwrap();
+    signs(&["now", &at, &machine]).unwrap();
+    here.until("the one before", |is| is["found"]["version"] == "8.0.0");
 }
