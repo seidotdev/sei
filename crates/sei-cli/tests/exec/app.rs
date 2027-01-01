@@ -40,7 +40,7 @@ pub(super) fn input(kind: &str, operation: &str, with: &Value) -> Value {
     if kind == "command" {
         sei["operationId"] = json!(sei_client::new_key());
     }
-    json!({ "threadId": "system:deck", "runId": "r", "messages": [],
+    json!({ "threadId": "system:app", "runId": "r", "messages": [],
         "forwardedProps": { "sei": sei } })
 }
 
@@ -67,7 +67,7 @@ fn result((status, said): (u16, String)) -> Result<Value, (u16, String)> {
 
 pub(super) async fn device(link: &str) -> (Client, tempfile::TempDir) {
     let device = tempfile::tempdir().unwrap();
-    let paired = sei_client::pair(device.path(), link, "work", "deck", DeviceKind::Desktop);
+    let paired = sei_client::pair(device.path(), link, "work", "app", DeviceKind::Desktop);
     paired.await.unwrap();
     (Client::new(device.path(), Some("work")), device)
 }
@@ -105,7 +105,7 @@ pub(super) fn runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
-fn a_deck_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
+fn an_app_works_through_a_relay_that_learns_nothing_and_never_in_the_open() {
     let (dir, _repo, project) = space();
     let home = dir.path();
     let runtime = runtime();

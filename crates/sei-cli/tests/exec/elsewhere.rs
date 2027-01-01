@@ -662,11 +662,11 @@ fn what_devices_fill_in_is_one_draft_that_goes_out_as_it_is_shown_and_only_with_
     );
     // A device that may only read is not told what somebody filled in, and fills in nothing.
     let link = remote::invite(home, &["--allow", "workspace.read"]);
-    deck::runtime().block_on(async {
-        let (reader, _reader) = deck::device(&link).await;
-        let mut look = deck::input("query", "panel.open", &json!({ "panel_id": panel }));
+    app::runtime().block_on(async {
+        let (reader, _reader) = app::device(&link).await;
+        let mut look = app::input("query", "panel.open", &json!({ "panel_id": panel }));
         look["forwardedProps"]["sei"]["a2ui"] = json!({ "a2uiRendererCapabilities": can });
-        let (status, said) = deck::ask(&reader, &look).await.unwrap();
+        let (status, said) = app::ask(&reader, &look).await.unwrap();
         assert!(status == 200 && said.contains("Which branch?"), "{said}");
         assert!(!said.contains("\"dev\"") && !said.contains(draft), "{said}");
         let with = json!({ "panel_id": panel, "draft_id": draft, "changes": [] });
@@ -675,7 +675,7 @@ fn what_devices_fill_in_is_one_draft_that_goes_out_as_it_is_shown_and_only_with_
             ("command", "panel.edit"),
             ("command", "panel.clear"),
         ] {
-            let answer = deck::does(&reader, kind, what, with.clone()).await;
+            let answer = app::does(&reader, kind, what, with.clone()).await;
             assert_eq!(answer, Err((403, "SCOPE_FORBIDDEN".to_owned())), "{what}");
         }
     });
@@ -921,14 +921,14 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
     };
     let resume_queue = || done(home, &["session", "queue", "resume", "@scout"]);
 
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     let rights = "workspace.read,workspace.write,gate.approve";
-    let (a, _a) = runtime.block_on(deck::device(&remote::invite(home, &["--allow", rights])));
-    let (b, _b) = runtime.block_on(deck::device(&remote::invite(home, &["--allow", rights])));
+    let (a, _a) = runtime.block_on(app::device(&remote::invite(home, &["--allow", rights])));
+    let (b, _b) = runtime.block_on(app::device(&remote::invite(home, &["--allow", rights])));
     let few = remote::invite(home, &["--allow", "workspace.read,workspace.write"]);
-    let (few, _few) = runtime.block_on(deck::device(&few));
+    let (few, _few) = runtime.block_on(app::device(&few));
     let tell = |client: &sei_client::Client, input: &Value| -> Vec<Value> {
-        let (status, said) = runtime.block_on(deck::ask(client, input)).unwrap();
+        let (status, said) = runtime.block_on(app::ask(client, input)).unwrap();
         assert_eq!(status, 200, "{said}");
         said.split("\n\n")
             .filter_map(|frame| frame.strip_prefix("data: "))
@@ -936,7 +936,7 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
             .collect()
     };
     let does = |client: &sei_client::Client, what: &str, with: Value| {
-        runtime.block_on(deck::does(client, "command", what, with))
+        runtime.block_on(app::does(client, "command", what, with))
     };
     let conflict = |got: Result<Value, (u16, String)>| assert_eq!(got.unwrap_err().0, 409);
 
@@ -1028,7 +1028,7 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
     let slow = json!({ "calls": [["lamp", { "on": true }]], "note": "take a while" });
     let gone = runtime.block_on(async {
         let input = asks_for("m3", &slow);
-        tokio::time::timeout(Duration::from_secs(2), deck::ask(&a, &input)).await
+        tokio::time::timeout(Duration::from_secs(2), app::ask(&a, &input)).await
     });
     assert!(gone.is_err());
     wait_for("the call", || !open().is_empty());
@@ -1049,8 +1049,8 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
     drop(up);
     let up = start();
     let there = || {
-        let look = deck::input("query", "bot.list", &json!({}));
-        runtime.block_on(deck::ask(&b, &look)).is_ok()
+        let look = app::input("query", "bot.list", &json!({}));
+        runtime.block_on(app::ask(&b, &look)).is_ok()
     };
     wait_for("the device to be back", there);
     conflict(does(&b, "tool.take", take(&other)));
@@ -1087,7 +1087,7 @@ fn what_an_agent_somewhere_else_asks_of_the_application_is_done_once_and_answere
     );
     let asked = count();
     let yes = json!([{ "interruptId": q1, "status": "resolved", "payload": { "ok": true } }]);
-    let status = |client, input: &Value| runtime.block_on(deck::ask(client, input)).unwrap().0;
+    let status = |client, input: &Value| runtime.block_on(app::ask(client, input)).unwrap().0;
     assert_eq!(status(&few, &resumes(yes.clone())), 403);
     let unfit = json!([{ "interruptId": q1, "status": "resolved", "payload": {} }]);
     assert_eq!(status(&a, &resumes(unfit)), 400);

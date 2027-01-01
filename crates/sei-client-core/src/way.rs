@@ -8,7 +8,7 @@ use crate::{
     offer::Offer,
     web::{thrown, wrong},
     wire::{
-        self, DECK, DIAL, HEAD_START, LISTEN, PAIR, PATH_BEAT, PATH_IDLE, REFUSED, SILENT,
+        self, CLIENT, DIAL, HEAD_START, LISTEN, PAIR, PATH_BEAT, PATH_IDLE, REFUSED, SILENT,
         STRANGER, STREAM_WINDOW, WINDOW, may_go_elsewhere,
     },
 };
@@ -175,7 +175,7 @@ impl Way {
     /// Connect to the Space that `known` is about. There must be no other way with its key by then:
     /// a relay serves only the newest, and does not tell the others.
     pub async fn dial(known: String) -> Result<Way, String> {
-        reach(&serde_json::from_str(&known).map_err(wrong)?, DECK).await
+        reach(&serde_json::from_str(&known).map_err(wrong)?, CLIENT).await
     }
 
     /// Open a stream. What goes first when not everything fits is decided by `class`: 0 is for

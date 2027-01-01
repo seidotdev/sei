@@ -103,18 +103,18 @@ pub enum Protocol {
     /// Nothing but using an invitation.
     Pair,
     /// An application or a command of a paired device.
-    Deck,
+    Client,
     /// A machine that runs Sessions for the Space.
     Worker,
 }
 
 impl Protocol {
-    pub(crate) const ALL: [Self; 3] = [Self::Pair, Self::Deck, Self::Worker];
+    pub(crate) const ALL: [Self; 3] = [Self::Pair, Self::Client, Self::Worker];
 
     pub(crate) fn name(self) -> &'static [u8] {
         match self {
             Self::Pair => wire::PAIR,
-            Self::Deck => wire::DECK,
+            Self::Client => wire::CLIENT,
             Self::Worker => wire::WORKER,
         }
     }
@@ -1933,11 +1933,11 @@ mod tests {
             while guests.unsure.receiver_count() == 0 {
                 tokio::task::yield_now().await;
             }
-            second.dial(&key, &addresses, Protocol::Deck).await
+            second.dial(&key, &addresses, Protocol::Client).await
         };
         let evicted = async {
             tokio::select! {
-                made = first.dial(&key, &addresses, Protocol::Deck) => assert!(made.is_err()),
+                made = first.dial(&key, &addresses, Protocol::Client) => assert!(made.is_err()),
                 _ = next => panic!("the second dial ended first"),
                 () = serving => panic!("the Space stopped"),
             }
@@ -2060,7 +2060,7 @@ mod tests {
             let over = pending.await.unwrap();
             (probe, over)
         };
-        let dial = route().take(Protocol::Deck);
+        let dial = route().take(Protocol::Client);
         let (made, _held) = timeout(DIAL * 2, async { tokio::join!(dial, serve) })
             .await
             .unwrap();

@@ -136,11 +136,11 @@ impl Phone {
             let is = self.greeting().await?;
             self.learn(&is).await;
         }
-        self.dial(Protocol::Deck).await
+        self.dial(Protocol::Client).await
     }
 
     async fn greeting(&self) -> Result<Value, LinkError> {
-        let over = self.dial(Protocol::Deck).await?;
+        let over = self.dial(Protocol::Client).await?;
         let greeting = call(&over, "", json!({})).await;
         over.close();
         greeting
@@ -340,7 +340,7 @@ async fn an_invitation_lets_one_device_in_and_ends_after_five_wrong_tokens() {
     assert_eq!(said["error"]["code"], "INVALID_PARAMS");
     over.close();
     // Nothing but pairing goes on with a key that nobody knows.
-    let stranger = first.dial(Protocol::Deck).await.unwrap();
+    let stranger = first.dial(Protocol::Client).await.unwrap();
     assert!(
         matches!(ended(&stranger).await, LinkError::Refused(e) if e.code == ErrorCode::Unauthorized)
     );
@@ -428,7 +428,7 @@ async fn a_revoked_device_is_out_within_a_second_and_the_others_stay() {
         code(Err::<(), _>(ended(&one).await)),
         ErrorCode::DeviceRevoked
     );
-    let again = lost.dial(Protocol::Deck).await;
+    let again = lost.dial(Protocol::Client).await;
     let again = match again {
         Ok(over) => ended(&over).await,
         Err(e) => e,
@@ -448,7 +448,7 @@ async fn a_revoked_device_is_out_within_a_second_and_the_others_stay() {
                 .await
                 .unwrap();
         };
-        let (made, ()) = tokio::join!(late.dial(Protocol::Deck), revoke);
+        let (made, ()) = tokio::join!(late.dial(Protocol::Client), revoke);
         if let Ok(made) = made {
             ended(&made).await;
         }
@@ -550,7 +550,7 @@ async fn devices_come_through_the_relay_that_the_space_names_and_follow_it_to_an
     timeout(Duration::from_secs(5), over.closed())
         .await
         .unwrap();
-    assert!(far.dial(Protocol::Deck).await.is_err());
+    assert!(far.dial(Protocol::Client).await.is_err());
     until("the Space to be open again", async || {
         near.come().await.is_ok()
     })
@@ -802,7 +802,7 @@ async fn a_device_from_before_the_upgrade_goes_on_as_itself() {
     let from_afar = call(&over, "device.pair_create", json!({ "replace": id })).await;
     assert_eq!(code(from_afar), ErrorCode::ScopeForbidden);
     assert_eq!(code(replace(json!({})).await), ErrorCode::Conflict);
-    let stranger = old.dial(Protocol::Deck).await.unwrap();
+    let stranger = old.dial(Protocol::Client).await.unwrap();
     assert!(matches!(ended(&stranger).await, LinkError::Refused(_)));
 }
 
@@ -816,7 +816,7 @@ async fn a_worker_is_asked_for_work_and_asks_for_nothing_itself() {
     let (mut machine, offer) = Phone::new(&link, false).await;
     machine.pair(&offer, DeviceKind::Worker).await;
     let (phone, _) = Phone::paired(dir, false).await;
-    for (who, wrong) in [(&machine, Protocol::Deck), (&phone, Protocol::Worker)] {
+    for (who, wrong) in [(&machine, Protocol::Client), (&phone, Protocol::Worker)] {
         let refused = match who.dial(wrong).await {
             Ok(over) => ended(&over).await,
             Err(e) => e,
@@ -934,5 +934,5 @@ async fn devices_follow_a_move_and_a_recovery_lets_none_of_them_in() {
     let (mut new, _) = Phone::paired(to, false).await;
     assert_ne!(keys(to).endpoint, before.endpoint);
     new.come().await.unwrap();
-    assert!(near.dial(Protocol::Deck).await.is_err());
+    assert!(near.dial(Protocol::Client).await.is_err());
 }

@@ -1,6 +1,6 @@
 //! Terminals and files of a paired device over plain HTTP, in small pieces that may come late,
 //! twice or never, and an emergency stop beside them.
-use super::deck::{device, does, input, runtime};
+use super::app::{device, does, input, runtime};
 use super::*;
 use http_body_util::BodyExt;
 use sei_client::{Bytes, Client, Incoming, http};

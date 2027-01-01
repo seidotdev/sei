@@ -650,25 +650,25 @@ mod tests {
             drop(turn);
         };
         let (got_in, ()) = timeout(HEAD_START, async {
-            tokio::join!(split.gets_in(Protocol::Deck), refused)
+            tokio::join!(split.gets_in(Protocol::Client), refused)
         })
         .await
         .expect("the Pair probe did not arrive in time");
         assert!(!got_in);
-        assert_eq!(split.came(Protocol::Deck), 0);
+        assert_eq!(split.came(Protocol::Client), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_connection_at_a_relay_is_not_used_again_once_another_relay_refused() {
         let split = Split::new(&[]).await;
-        let over = split.route().take(Protocol::Deck).await.unwrap();
+        let over = split.route().take(Protocol::Client).await.unwrap();
         split.route().note(&split.relays[1], "bad-grant");
-        assert!(!split.gets_in(Protocol::Deck).await);
-        assert_eq!(split.came(Protocol::Deck), 1);
+        assert!(!split.gets_in(Protocol::Client).await);
+        assert_eq!(split.came(Protocol::Client), 1);
         // The first one refused too, and lets this device in again. The other one has not.
         split.route().note(&split.relays[0], "bad-grant");
-        assert!(!split.gets_in(Protocol::Deck).await);
-        assert_eq!(split.came(Protocol::Deck), 1);
+        assert!(!split.gets_in(Protocol::Client).await);
+        assert_eq!(split.came(Protocol::Client), 1);
         assert!(matches!(over.closed().await, LinkError::TurnedAway(why) if why == "bad-grant"));
     }
 
@@ -676,9 +676,9 @@ mod tests {
     async fn a_refusal_leaves_the_direct_way_open() {
         let split = Split::new(&["127.0.0.1:0".parse().unwrap()]).await;
         split.route().note(&split.relays[1], "bad-grant");
-        let over = split.route().take(Protocol::Deck).await.unwrap();
+        let over = split.route().take(Protocol::Client).await.unwrap();
         assert!(over.selected_path().await.is_some_and(|at| at.is_ip()));
-        let again = split.route().take(Protocol::Deck).await.unwrap();
+        let again = split.route().take(Protocol::Client).await.unwrap();
         assert!(again.is(&over));
     }
 }

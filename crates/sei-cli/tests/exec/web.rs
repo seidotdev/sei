@@ -141,7 +141,7 @@ async fn a_browser_on_the_same_machine_needs_neither_the_internet_nor_a_sign_in(
     let mut by_name = browser.known.clone();
     by_name.paths.relay_url = Some(format!("http://localhost:{port}"));
     browser.keep(by_name).await;
-    let over = browser.dial(Protocol::Deck).await.unwrap();
+    let over = browser.dial(Protocol::Client).await.unwrap();
     call(&over, "session.list", json!({})).await.unwrap();
 
     // A second one at the same place says what is wrong, and the first one goes on.

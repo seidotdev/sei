@@ -311,7 +311,7 @@ async fn a_device_pairs_works_comes_back_and_is_revoked_through_a_relay() {
             .unwrap(),
     );
 
-    let stranger = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let stranger = here.dial(&phone, Protocol::Client).await.unwrap();
     assert_eq!(code(ended(&stranger).await), ErrorCode::Unauthorized);
 
     let pairing = here.dial(&phone, Protocol::Pair).await.unwrap();
@@ -326,7 +326,7 @@ async fn a_device_pairs_works_comes_back_and_is_revoked_through_a_relay() {
     pairing.close();
     assert_eq!(here.space.streams.load(Relaxed), 0);
 
-    let first = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let first = here.dial(&phone, Protocol::Client).await.unwrap();
     assert_eq!(first.way(), Some(Way::Relay));
     let texts: Vec<_> = (0..50u8).map(|n| vec![n; 20_000]).collect();
     futures_util::future::try_join_all(texts.iter().map(|text| echo(&first, text)))
@@ -342,10 +342,10 @@ async fn a_device_pairs_works_comes_back_and_is_revoked_through_a_relay() {
     let tablet = device(NONE, Some(&relay)).await;
     here.space.set(tablet.key(), Some(1));
     let (one, two) = (
-        here.dial(&phone, Protocol::Deck).await.unwrap(),
-        here.dial(&phone, Protocol::Deck).await.unwrap(),
+        here.dial(&phone, Protocol::Client).await.unwrap(),
+        here.dial(&phone, Protocol::Client).await.unwrap(),
     );
-    let other = here.dial(&tablet, Protocol::Deck).await.unwrap();
+    let other = here.dial(&tablet, Protocol::Client).await.unwrap();
     for over in [&one, &two, &other] {
         echo(over, b"hello").await.unwrap();
     }
@@ -355,15 +355,18 @@ async fn a_device_pairs_works_comes_back_and_is_revoked_through_a_relay() {
         assert!(over.open(Class::Control).await.is_err());
     }
     echo(&other, b"still here").await.unwrap();
-    let again = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let again = here.dial(&phone, Protocol::Client).await.unwrap();
     assert_eq!(code(ended(&again).await), ErrorCode::DeviceRevoked);
 
     // What it may do changed: it comes again, and finds out.
     here.space.set(tablet.key(), Some(2));
     assert!(matches!(ended(&other).await, LinkError::Unreachable(_)));
-    echo(&here.dial(&tablet, Protocol::Deck).await.unwrap(), b"again")
-        .await
-        .unwrap();
+    echo(
+        &here.dial(&tablet, Protocol::Client).await.unwrap(),
+        b"again",
+    )
+    .await
+    .unwrap();
 
     phone.close().await;
     tablet.close().await;
@@ -379,7 +382,7 @@ async fn a_device_that_is_revoked_while_it_connects_does_not_stay() {
     here.space.set(phone.key(), Some(1));
     let held = Arc::new(Held::default());
     *here.space.held.lock().unwrap() = Some(held.clone());
-    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let over = here.dial(&phone, Protocol::Client).await.unwrap();
     timeout(SOON, held.found.notified()).await.unwrap();
     here.space.set(phone.key(), None);
     held.go.notify_one();
@@ -396,7 +399,7 @@ async fn a_space_is_not_opened_anew_while_a_device_comes_in() {
     here.space.set(phone.key(), Some(1));
     let held = Arc::new(Held::default());
     *here.space.held.lock().unwrap() = Some(held.clone());
-    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let over = here.dial(&phone, Protocol::Client).await.unwrap();
     timeout(SOON, held.found.notified()).await.unwrap();
     here.peer.renew_if_idle();
     assert!(!here.peer.is_outdated());
@@ -413,7 +416,7 @@ async fn a_space_is_not_opened_anew_while_a_device_comes_in() {
     timeout(LONG, idle).await.expect("it is not opened anew");
     // Whoever comes now is not begun with.
     let asked = here.space.asked.load(Relaxed);
-    if let Ok(late) = here.dial(&phone, Protocol::Deck).await {
+    if let Ok(late) = here.dial(&phone, Protocol::Client).await {
         assert!(matches!(ended(&late).await, LinkError::Unreachable(_)));
     }
     assert_eq!(here.space.asked.load(Relaxed), asked);
@@ -428,8 +431,8 @@ async fn no_revocation_is_missed_when_many_come_at_once() {
     here.space.set(phone.key(), Some(1));
     here.space.set(tablet.key(), Some(1));
     let (over, other) = (
-        here.dial(&phone, Protocol::Deck).await.unwrap(),
-        here.dial(&tablet, Protocol::Deck).await.unwrap(),
+        here.dial(&phone, Protocol::Client).await.unwrap(),
+        here.dial(&tablet, Protocol::Client).await.unwrap(),
     );
     echo(&over, b"hello").await.unwrap();
     echo(&other, b"hello").await.unwrap();
@@ -459,7 +462,7 @@ async fn those_nobody_knows_take_few_places_and_not_for_long() {
         let known = device(None, None).await;
         here.space.set(known.key(), Some(1));
         // One that is known takes none of them.
-        let inside = here.dial(&known, Protocol::Deck).await.unwrap();
+        let inside = here.dial(&known, Protocol::Client).await.unwrap();
         echo(&inside, b"hello").await.unwrap();
 
         let (first, second) = (device(None, None).await, device(None, None).await);
@@ -494,7 +497,7 @@ async fn a_relay_that_says_no_is_told_from_a_slow_one_and_leaves_the_other_ways(
     here.space.set(away.key(), Some(1));
 
     let since = Instant::now();
-    let refused = away.dial(&here.key, &[], Protocol::Deck).await.map(drop);
+    let refused = away.dial(&here.key, &[], Protocol::Client).await.map(drop);
     // Its words come without the colour they were to have.
     assert!(
         matches!(refused, Err(LinkError::TurnedAway(why)) if why.contains("no[31m such grant"))
@@ -516,7 +519,7 @@ async fn a_relay_that_says_no_is_told_from_a_slow_one_and_leaves_the_other_ways(
     let nowhere = [nobody.local_addr().unwrap()];
     let since = Instant::now();
     let refused = near
-        .dial(&here.key, &nowhere, Protocol::Deck)
+        .dial(&here.key, &nowhere, Protocol::Client)
         .await
         .map(drop);
     assert!(matches!(refused, Err(LinkError::TurnedAway(why)) if why.contains("such grant")));
@@ -526,7 +529,7 @@ async fn a_relay_that_says_no_is_told_from_a_slow_one_and_leaves_the_other_ways(
         since.elapsed()
     );
 
-    let over = here.dial(&near, Protocol::Deck).await.unwrap();
+    let over = here.dial(&near, Protocol::Client).await.unwrap();
     assert_eq!(over.way(), Some(Way::Lan));
     echo(&over, b"hello").await.unwrap();
     here.stop().await;
@@ -707,7 +710,7 @@ async fn a_space_is_opened_anew_only_when_nobody_there_answers_any_more() {
             .await)
             .unwrap();
         here.space.set(phone.key(), Some(1));
-        let dial = async move { phone.dial(&to, &at, Protocol::Deck).await.unwrap() };
+        let dial = async move { phone.dial(&to, &at, Protocol::Client).await.unwrap() };
         let over = gone.spawn(dial).await.unwrap();
         echo(&over, b"hello").await.unwrap();
         sleep(SETTLED).await;
@@ -784,7 +787,7 @@ async fn a_lost_direct_way_tells_of_another_network_that_nothing_else_shows() {
                 }
             }
         });
-        let over = running.dial(&device, Protocol::Deck).await.unwrap();
+        let over = running.dial(&device, Protocol::Client).await.unwrap();
         let becomes = async |direct: bool| {
             // For a moment there may be no way at all.
             while over.way().is_none_or(|way| (way != Way::Relay) != direct) {
@@ -941,7 +944,7 @@ async fn a_device_that_comes_right_after_a_change_does_not_keep_the_old_address(
             sleep(Duration::from_millis(20)).await;
         }
         loop {
-            if let Ok(over) = phone.dial(&here.key, &[], Protocol::Deck).await {
+            if let Ok(over) = phone.dial(&here.key, &[], Protocol::Client).await {
                 let _ = echo(&over, b"hello").await;
                 over.closed().await;
             }
@@ -974,7 +977,7 @@ async fn a_server_that_never_tells_an_address_holds_nobody_up() {
     here.space.set(phone.key(), Some(1));
     let served = async || {
         let since = Instant::now();
-        let over = phone.dial(&here.key, &[], Protocol::Deck).await.unwrap();
+        let over = phone.dial(&here.key, &[], Protocol::Client).await.unwrap();
         echo(&over, b"hello").await.unwrap();
         since.elapsed()
     };
@@ -1024,7 +1027,7 @@ async fn those_who_wait_for_a_change_to_be_looked_at_hold_nothing_up() {
         };
         let come = phones
             .iter()
-            .map(|phone| phone.dial(&here.key, &here.at, Protocol::Deck));
+            .map(|phone| phone.dial(&here.key, &here.at, Protocol::Client));
         let come = futures_util::future::join_all(come);
         let _ = timeout(Duration::from_millis(700), async {
             tokio::select! {
@@ -1137,14 +1140,14 @@ async fn a_relay_that_blocks_is_left_alone_and_one_without_the_space_is_not() {
         let before = asked.load(Relaxed);
         let peer = Peer::shared(&key, None, Some(relay)).await.unwrap();
         assert_eq!(peer.relay_answer().await, refused);
-        let none = peer.dial(&here.key, &[], Protocol::Deck).await.map(drop);
+        let none = peer.dial(&here.key, &[], Protocol::Client).await.map(drop);
         let none = none.unwrap_err();
         assert!(none.to_string().contains(why), "{none}");
         // Only a decision is final.
         assert_eq!(matches!(none, LinkError::TurnedAway(_)), rests, "{none}");
         assert_eq!(asked.load(Relaxed) == before, rests, "{why}");
         // The other ways are as they were.
-        let over = here.dial(&peer, Protocol::Deck).await.unwrap();
+        let over = here.dial(&peer, Protocol::Client).await.unwrap();
         echo(&over, b"hello").await.unwrap();
         peer.close().await;
         here.stop().await;
@@ -1186,7 +1189,7 @@ async fn a_relay_that_stops_until_a_day_takes_no_direct_connection_with_it() {
     let phone = device(None, Some(&relay)).await;
     here.space.set(phone.key(), Some(1));
     assert_eq!(phone.relay_answer().await, RelayState::Connected);
-    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let over = here.dial(&phone, Protocol::Client).await.unwrap();
     assert_ne!(over.way(), Some(Way::Relay));
 
     let tomorrow = time::OffsetDateTime::now_utc().date().next_day().unwrap();
@@ -1214,7 +1217,7 @@ async fn a_relay_that_stops_until_a_day_takes_no_direct_connection_with_it() {
     let asked = door.1.load(Relaxed);
     assert!(asked <= most, "{asked} of {most}");
     over.close();
-    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let over = here.dial(&phone, Protocol::Client).await.unwrap();
     echo(&over, b"a new one").await.unwrap();
     phone.close().await;
     here.stop().await;
@@ -1288,14 +1291,14 @@ async fn a_space_starts_to_use_a_relay_while_devices_are_connected() {
     assert_eq!(here.peer.relay(), RelayState::Off);
     let near = device(None, None).await;
     here.space.set(near.key(), Some(1));
-    let over = here.dial(&near, Protocol::Deck).await.unwrap();
+    let over = here.dial(&near, Protocol::Client).await.unwrap();
     echo(&over, b"hello").await.unwrap();
 
     here.peer.add_relay(&relay).await.unwrap();
     assert_eq!(here.peer.relay_answer().await, RelayState::Connected);
     let away = device(NONE, Some(&relay)).await;
     here.space.set(away.key(), Some(1));
-    let far = away.dial(&here.key, &[], Protocol::Deck).await.unwrap();
+    let far = away.dial(&here.key, &[], Protocol::Client).await.unwrap();
     echo(&far, b"hello").await.unwrap();
     echo(&over, b"the same connection").await.unwrap();
     // Else its last word can be lost with the relay, and the Space waits for it.
@@ -1324,7 +1327,7 @@ async fn both_sides_meet_at_a_relay_that_each_knows_by_another_address() {
     let here = run(NONE, Some(&inside), Limits::default()).await;
     let away = device(NONE, Some(&outside)).await;
     here.space.set(away.key(), Some(1));
-    echo(&here.dial(&away, Protocol::Deck).await.unwrap(), b"hello")
+    echo(&here.dial(&away, Protocol::Client).await.unwrap(), b"hello")
         .await
         .unwrap();
     away.close().await;
@@ -1337,7 +1340,7 @@ async fn a_control_stream_answers_while_eight_others_are_full() {
     let here = run(Some(&here()), None, Limits::default()).await;
     let phone = device(None, None).await;
     here.space.set(phone.key(), Some(1));
-    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let over = here.dial(&phone, Protocol::Client).await.unwrap();
     let mut control = over.open(Class::Control).await.unwrap();
     control.write_all(b"e").await.unwrap();
     echoed(&mut control, b"hello").await.unwrap();
@@ -1372,7 +1375,7 @@ async fn a_side_that_does_not_read_loses_the_stream_and_keeps_the_connection() {
     let here = run(Some(&here()), None, Limits::default()).await;
     let phone = device(None, None).await;
     here.space.set(phone.key(), Some(1));
-    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let over = here.dial(&phone, Protocol::Client).await.unwrap();
     let mut stream = over.open(Class::Bulk).await.unwrap();
     stream.write_all(b"f").await.unwrap();
     sleep(Duration::from_secs(7)).await;
@@ -1389,7 +1392,7 @@ async fn a_space_that_closes_first_finishes_what_it_was_asked() {
     let here = run(Some(&here()), None, Limits::default()).await;
     let phone = device(None, None).await;
     here.space.set(phone.key(), Some(1));
-    let over = here.dial(&phone, Protocol::Deck).await.unwrap();
+    let over = here.dial(&phone, Protocol::Client).await.unwrap();
     let mut stream = over.open(Class::Control).await.unwrap();
     stream.write_all(b"l").await.unwrap();
     while here.space.streams.load(Relaxed) == 0 {
@@ -1422,7 +1425,10 @@ async fn another_space_at_a_known_address_is_told_nothing() {
     // It has one address of the Space, and the Space another.
     here.space.set(phone.key(), Some(1));
     let both = [there.at.clone(), here.at.clone()].concat();
-    let over = phone.dial(&here.key, &both, Protocol::Deck).await.unwrap();
+    let over = phone
+        .dial(&here.key, &both, Protocol::Client)
+        .await
+        .unwrap();
     echo(&over, b"hello").await.unwrap();
 
     // The right one is behind the relay only.
@@ -1431,7 +1437,7 @@ async fn another_space_at_a_known_address_is_told_nothing() {
     let phone = device(None, Some(&relay)).await;
     far.space.set(phone.key(), Some(1));
     let over = phone
-        .dial(&far.key, &there.at, Protocol::Deck)
+        .dial(&far.key, &there.at, Protocol::Client)
         .await
         .unwrap();
     echo(&over, b"hello").await.unwrap();
@@ -1460,7 +1466,7 @@ async fn one_process_has_one_peer_for_a_key_and_a_new_grant_replaces_it() {
     assert_eq!(second.relay_answer().await, RelayState::Connected);
     assert!(matches!(
         first
-            .dial(&self::key_of_nobody(), &[], Protocol::Deck)
+            .dial(&self::key_of_nobody(), &[], Protocol::Client)
             .await
             .map(drop),
         Err(LinkError::TurnedAway(_))
@@ -1474,7 +1480,7 @@ async fn all_that_a_process_asks_shares_one_connection_until_that_ends() {
     let device = device(None, None).await;
     here.space.set(device.key(), Some(1));
     let connect = async || {
-        let made = device.connection(&here.key, &here.at, Protocol::Deck);
+        let made = device.connection(&here.key, &here.at, Protocol::Client);
         timeout(LONG, made).await.unwrap().unwrap()
     };
     let (first, second) = tokio::join!(connect(), connect());
@@ -1501,7 +1507,7 @@ async fn whoever_comes_at_a_bad_moment_is_let_in_a_little_later() {
     let comes = async |device: &Arc<Peer>| {
         here.space.set(device.key(), Some(1));
         loop {
-            let made = device.connection(&here.key, &here.at, Protocol::Deck);
+            let made = device.connection(&here.key, &here.at, Protocol::Client);
             let over = made.await.unwrap();
             if echo(&over, b"hello").await.is_ok() {
                 break;
@@ -1526,7 +1532,7 @@ async fn a_space_that_closes_while_somebody_is_let_in_is_soon_gone() {
     here.space.set(phone.key(), Some(1));
     let before = Arc::strong_count(&here.space);
     let (key, dials) = (here.key, phone.clone());
-    tokio::spawn(async move { dials.dial(&key, &[at], Protocol::Deck).await });
+    tokio::spawn(async move { dials.dial(&key, &[at], Protocol::Client).await });
     while Arc::strong_count(&here.space) == before {
         sleep(Duration::from_millis(1)).await;
     }
@@ -1554,7 +1560,7 @@ async fn strangers_on_a_relay_keep_no_device_out() {
     }
     let device = device(NONE, Some(&relay)).await;
     here.space.set(device.key(), Some(1));
-    let over = here.dial(&device, Protocol::Deck).await.unwrap();
+    let over = here.dial(&device, Protocol::Client).await.unwrap();
     echo(&over, b"hello").await.unwrap();
     assert_eq!(waiting.iter().filter(|one| !one.is_closed()).count(), 4);
     here.stop().await;
@@ -1571,7 +1577,7 @@ async fn a_peer_that_is_still_saying_goodbye_leaves_the_relay_to_the_next() {
     let at = [silent.local_addr().unwrap()];
     let old = shared().await.unwrap();
     let to = key_of_nobody();
-    let dial = timeout(SOON / 2, old.dial(&to, &at, Protocol::Deck)).await;
+    let dial = timeout(SOON / 2, old.dial(&to, &at, Protocol::Client)).await;
     assert!(dial.is_err());
     drop(old);
     let next = shared().await.unwrap();
@@ -1775,7 +1781,7 @@ async fn another_process() {
     let peer = Peer::shared(&key, Some(folder.as_ref()), Some(relay))
         .await
         .unwrap();
-    let over = peer.dial(&space, &[], Protocol::Deck).await.unwrap();
+    let over = peer.dial(&space, &[], Protocol::Client).await.unwrap();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await.unwrap() {
         echo(&over, line.as_bytes()).await.unwrap();
@@ -1824,13 +1830,16 @@ async fn a_second_process_with_the_same_key_leaves_the_relay_to_the_first() {
     let second = Peer::shared(&key, Some(folder.path()), Some(relay.clone()))
         .await
         .unwrap();
-    let away = second.dial(&far.key, &[], Protocol::Deck).await.map(drop);
+    let away = second.dial(&far.key, &[], Protocol::Client).await.map(drop);
     assert!(matches!(away, Err(LinkError::Unreachable(why)) if why.contains("Another `sei`")));
     let near = run(Some(&here()), None, Limits::default()).await;
     near.space.set(device, Some(1));
-    echo(&near.dial(&second, Protocol::Deck).await.unwrap(), b"hello")
-        .await
-        .unwrap();
+    echo(
+        &near.dial(&second, Protocol::Client).await.unwrap(),
+        b"hello",
+    )
+    .await
+    .unwrap();
     asked().await;
 
     drop(say);
@@ -1845,7 +1854,7 @@ async fn a_second_process_with_the_same_key_leaves_the_relay_to_the_first() {
     let second = Peer::shared(&key, Some(folder.path()), Some(relay))
         .await
         .unwrap();
-    let over = second.dial(&far.key, &[], Protocol::Deck).await.unwrap();
+    let over = second.dial(&far.key, &[], Protocol::Client).await.unwrap();
     echo(&over, b"hello").await.unwrap();
     assert_eq!(over.way(), Some(Way::Relay));
     second.close().await;
@@ -2127,7 +2136,9 @@ async fn a_silent_relay_holds_nobody_up_and_one_connection_is_made_in_all() {
         sleep(SOON * 3).await;
         let came = |at: usize| {
             let came = split.at[at].came.lock().unwrap();
-            came.iter().filter(|what| **what == Protocol::Deck).count()
+            came.iter()
+                .filter(|what| **what == Protocol::Client)
+                .count()
         };
         assert_eq!([came(0), came(1)], [usize::from(!silent), silent.into()]);
         drop(all);
@@ -2232,7 +2243,7 @@ async fn a_refusal_while_trying_an_address_leaves_only_the_direct_way() {
                 matches!(&said, Err(LinkError::TurnedAway(why)) if why == "blocked"),
                 "{said:?}"
             );
-            assert!(!split.at[0].came.lock().unwrap().contains(&Protocol::Deck));
+            assert!(!split.at[0].came.lock().unwrap().contains(&Protocol::Client));
         }
         if !late {
             assert_eq!(other.asked(), before);
@@ -2499,7 +2510,7 @@ async fn loses_its_direct_way(says: Option<String>) {
         other.cut.send_replace(());
         let (later, back, _) = open(&other, here()).await;
         sleep(SOON * 12).await;
-        assert!(!back.came.lock().unwrap().contains(&Protocol::Deck));
+        assert!(!back.came.lock().unwrap().contains(&Protocol::Client));
         assert_eq!(goes_on(), says != "blocked", "{says}");
         let again = spaces::connect(&*home, "work").await.map(drop);
         match &again {
@@ -2513,7 +2524,7 @@ async fn loses_its_direct_way(says: Option<String>) {
     let (later, back, _) = open(&other, here()).await;
     back.shut.store(true, Relaxed);
     let tried = async {
-        while !back.came.lock().unwrap().contains(&Protocol::Deck) {
+        while !back.came.lock().unwrap().contains(&Protocol::Client) {
             sleep(Duration::from_millis(20)).await;
         }
     };
@@ -2553,11 +2564,11 @@ async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_go
         gone.spawn(async move { waits.recv() });
         let before = other.asked();
         other.silent.send_replace(false);
-        let deck = timeout(LONG, spaces::connect(&**home, "work"));
-        let deck = deck.await.unwrap().map(drop);
+        let client = timeout(LONG, spaces::connect(&**home, "work"));
+        let client = client.await.unwrap().map(drop);
         assert!(
-            matches!(&deck, Err(LinkError::TurnedAway(why)) if why == says),
-            "{deck:?}"
+            matches!(&client, Err(LinkError::TurnedAway(why)) if why == says),
+            "{client:?}"
         );
         assert!(other.asked() > before);
         goes_on.send(()).unwrap();
@@ -2572,8 +2583,8 @@ async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_go
         while since.elapsed() < SOON * 10 {
             let work = timeout(LONG, spaces::work(&**home, "work", &mut None)).await;
             said.push(work.unwrap().map(drop));
-            let deck = timeout(LONG, spaces::connect(&**home, "work")).await;
-            said.push(deck.unwrap().map(drop));
+            let client = timeout(LONG, spaces::connect(&**home, "work")).await;
+            said.push(client.unwrap().map(drop));
             sleep(Duration::from_millis(200)).await;
         }
         let came = there.came.lock().unwrap().clone();
@@ -2814,7 +2825,7 @@ async fn a_refusal_while_a_space_is_greeted_reaches_whoever_greets_it() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|what| **what == Protocol::Deck)
+            .filter(|what| **what == Protocol::Client)
             .count(),
         1
     );
