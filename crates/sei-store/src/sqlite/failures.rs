@@ -25,8 +25,8 @@ fn all(db: &Connection, task: &str) -> Result<Vec<Failure>> {
          FROM work_items w JOIN agents a ON a.id=w.bound_agent_id
          JOIN timeline_events e ON e.agent_id=a.id AND e.seq>max(w.context_reset_seq,a.context_reset_seq)
          WHERE w.id=? AND e.kind='execution.observed' AND e.codec=0 AND {observed}->>'$.scope'='verification'
-           AND EXISTS(SELECT 1 FROM runs r JOIN run_attempts t ON t.run_id=r.id
-             WHERE r.task_id=w.id AND t.physical_session_id=e.physical_session_id)
+           AND e.physical_session_id IN (SELECT t.physical_session_id FROM runs r JOIN run_attempts t ON t.run_id=r.id
+             WHERE r.task_id=w.id)
          ORDER BY e.seq DESC"
     ))?;
     let checks = query

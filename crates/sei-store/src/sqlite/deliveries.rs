@@ -177,6 +177,7 @@ fn ran_in(db: &Connection, task: &str, snapshot: &str) -> Result<Option<Environm
     let kept: Option<Option<String>> = db
         .prepare_cached(&format!(
             "SELECT {observed}->'$.content_blocks[0].environment' FROM work_items w JOIN timeline_events e ON e.agent_id=w.bound_agent_id
+               AND e.physical_session_id IN (SELECT id FROM physical_sessions WHERE agent_id=w.bound_agent_id)
              WHERE w.id=? AND e.kind='execution.observed' AND e.codec=0 AND {observed}->>'$.scope'='verification'
                AND {observed}->>'$.candidate_revision'=? ORDER BY e.seq DESC LIMIT 1"
         ))?

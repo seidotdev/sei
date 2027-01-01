@@ -82,8 +82,8 @@ pub(super) fn controlled(tx: &Transaction<'_>, agent: &str) -> Result<()> {
            THEN NOT EXISTS(SELECT 1 FROM tasks WHERE active_agent_id IS NOT ?1 OR held_by_member_id IS NOT ?2)
            ELSE NOT EXISTS(SELECT 1 FROM work_items WHERE bound_agent_id=?1)
              AND NOT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1)
-             AND coalesce((SELECT actor_kind='user' AND kind IN ('message.user','branch.created') FROM timeline_events
-               WHERE agent_id=?1 ORDER BY seq LIMIT 1),0) END",
+             AND coalesce((SELECT actor_kind='user' AND kind IN ('message.user','branch.created') FROM agent_events
+               WHERE agent_id=?1 AND writer_agent_id=?1 ORDER BY seq LIMIT 1),0) END",
         (agent, LOCAL_OWNER),
         |r| r.get(0),
     )?;

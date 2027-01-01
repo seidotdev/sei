@@ -519,7 +519,7 @@ fn held(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
          FROM work_items w JOIN agents a ON a.id=w.bound_agent_id
          WHERE w.lifecycle='open' AND w.held_by_member_id IS NOT NULL AND a.status<>'running'
            AND julianday(w.held_at)<julianday('now','-{HELD_MINUTES} minutes')
-           AND NOT EXISTS(SELECT 1 FROM timeline_events e WHERE e.agent_id=a.id AND e.seq>w.held_seq
+           AND NOT EXISTS(SELECT 1 FROM agent_events e WHERE e.agent_id=a.id AND e.seq>w.held_seq
              AND julianday(e.occurred_at)>=julianday('now','-{HELD_MINUTES} minutes'))"
     ))?;
     let rows = query.query_map([], |r| {
