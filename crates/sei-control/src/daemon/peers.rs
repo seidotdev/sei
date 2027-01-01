@@ -662,7 +662,7 @@ impl Host for Door {
         let worker = device.device_kind == DeviceKind::Worker;
         let fits = match who.protocol() {
             Protocol::Pair => true,
-            Protocol::Deck => !worker,
+            Protocol::Client => !worker,
             Protocol::Worker => worker,
         };
         if !fits {

@@ -65,7 +65,7 @@ pub struct Service {
 
 impl Service {
     /// The preview address, only when it is plain HTTP(S) on this machine's loopback: a
-    /// repository cannot point the Deck's browser at another host. With it comes its port.
+    /// repository cannot point the app's browser at another host. With it comes its port.
     pub fn preview(&self) -> Option<(&str, u16)> {
         let url = self.preview_url.as_deref()?;
         let rest = url

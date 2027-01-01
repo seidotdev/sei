@@ -6,7 +6,8 @@ use std::time::Duration;
 
 /// What a connection is for. It is agreed on before anything else is said.
 pub const PAIR: &[u8] = b"sei/pair/1";
-pub const DECK: &[u8] = b"sei/deck/1";
+/// Keep the original ALPN bytes so already paired clients can still connect.
+pub const CLIENT: &[u8] = b"sei/deck/1";
 pub const WORKER: &[u8] = b"sei/worker/1";
 /// How long to look for a Space.
 pub const DIAL: Duration = Duration::from_secs(10);

@@ -467,7 +467,7 @@ pub async fn connect_for(
     // More moves than that were not made while a device was away.
     for _ in 0..8 {
         let known = pairing.find(home, name)?;
-        let over = reach(home, &known, Protocol::Deck).await?;
+        let over = reach(home, &known, Protocol::Client).await?;
         let greeted = async { Connection::greet(stream(&over, class).await?, over.clone()).await };
         let connection = match greeted.await {
             Ok(connection) => connection,
@@ -508,7 +508,7 @@ pub async fn retry(
     there.paths.relay_url = official.next();
     there.paths.other_relays = official.collect();
     let found = async {
-        let over = reach(home, &there, Protocol::Deck).await?;
+        let over = reach(home, &there, Protocol::Client).await?;
         Connection::greet(stream(&over, Class::Control).await?, over.clone()).await
     };
     let found = found.await.map_err(|e| match e {
@@ -548,7 +548,7 @@ pub async fn join(
     pairing: &Pairing,
     class: Class,
 ) -> Result<Near, LinkError> {
-    let over = reach(home, &pairing.find(home, name)?, Protocol::Deck).await?;
+    let over = reach(home, &pairing.find(home, name)?, Protocol::Client).await?;
     stream(&over, class).await
 }
 

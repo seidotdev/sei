@@ -4825,8 +4825,8 @@ mod mail;
 #[path = "exec/checks.rs"]
 mod checks;
 
-#[path = "exec/deck.rs"]
-mod deck;
+#[path = "exec/app.rs"]
+mod app;
 
 #[path = "exec/deliveries.rs"]
 mod deliveries;

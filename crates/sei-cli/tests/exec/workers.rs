@@ -472,7 +472,7 @@ fn a_machine_that_a_relay_blocks_asks_no_relay_again_and_still_finds_the_space_d
     assert_ne!(is, with);
     fs::write(&config, with).unwrap();
 
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     let service = relay::Service::start();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let first = listener.local_addr().unwrap().to_string();
@@ -546,7 +546,7 @@ fn a_machine_that_a_relay_refuses_while_it_is_direct_asks_no_relay_afterwards() 
     let is = fs::read_to_string(&config).unwrap();
     fs::write(&config, is.replace("listen = \"127.0.0.1:0\"", &port)).unwrap();
 
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     let service = relay::Service::start();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap().to_string();
@@ -592,7 +592,7 @@ fn another_public_address_of_the_space_ends_no_turn_and_nobody_has_to_do_anythin
     let (dir, project, _log, _service, up) = ready();
     let home = dir.path();
     drop(up);
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     let service = relay::Service::start();
     let (server, at, _door) = runtime.block_on(relay::official(None));
     let (stun, asked, last) = relay::stun();

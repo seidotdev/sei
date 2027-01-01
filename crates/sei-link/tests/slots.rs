@@ -272,7 +272,7 @@ async fn paired_devices_get_in(attack: impl AsyncFnOnce(&Running) -> JoinSet<()>
         here.space.0.lock().unwrap().insert(device.key());
         let comes = async {
             loop {
-                let made = device.connection(&here.key, &far, Protocol::Deck);
+                let made = device.connection(&here.key, &far, Protocol::Client);
                 let over = made.await.unwrap();
                 // Only the Space can answer. One that lost its place comes again.
                 if echo(&over).await.is_ok_and(|back| back == *b"hello") {

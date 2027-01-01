@@ -80,7 +80,7 @@ pub enum HookState {
     Ran {
         hooks: Vec<HookRun>,
         services: Vec<String>,
-        /// Loopback preview addresses of the services that started, for the Deck to open.
+        /// Loopback preview addresses of the services that started, for the app to open.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         previews: Vec<Value>,
     },

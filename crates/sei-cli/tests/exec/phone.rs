@@ -1,6 +1,6 @@
 //! Notices for a phone whose application is asleep: a Space, a real gateway, and Apple and Google
 //! as this machine plays them. Everything that the Space says to the gateway is read along.
-use super::deck::{device, does, runtime, tap};
+use super::app::{device, does, runtime, tap};
 use super::tasks::create;
 use super::*;
 use sei_client::{Client, push};

@@ -644,14 +644,14 @@ async fn devices_find_a_space_again_after_a_move_and_after_the_relay_or_the_comp
     timeout(LONG, over.closed()).await.unwrap();
     server.shutdown().await.unwrap();
     let (server, _, door) = official(Some(at)).await;
-    match phone.dial(Protocol::Deck).await {
+    match phone.dial(Protocol::Client).await {
         Err(LinkError::Unreachable(why)) => assert!(why.contains("space-offline"), "{why}"),
         other => panic!("{:?}", other.is_ok()),
     }
     assert!(door.0.lock().unwrap().here.is_empty());
     let _up = start(to, &service, &relay, &[]);
     until("the phone to be back", async || {
-        phone.dial(Protocol::Deck).await.is_ok()
+        phone.dial(Protocol::Client).await.is_ok()
     })
     .await;
     // Also when only the relay was gone. Whoever was refused there tries again after a pause that
@@ -663,7 +663,7 @@ async fn devices_find_a_space_again_after_a_move_and_after_the_relay_or_the_comp
     })
     .await;
     let back = async {
-        while phone.dial(Protocol::Deck).await.is_err() {
+        while phone.dial(Protocol::Client).await.is_err() {
             sleep(SOON).await;
         }
     };
@@ -714,14 +714,14 @@ async fn a_space_waits_at_both_official_relays_and_an_application_that_loses_one
         assert!(door.0.lock().unwrap().here.contains(&space));
     }
     // This one looks at the first only, as an earlier version does.
-    let over = old.dial(Protocol::Deck).await.unwrap();
+    let over = old.dial(Protocol::Client).await.unwrap();
     call(&over, "device.list", json!({})).await.unwrap();
     let (mut elsewhere, _) = Phone::paired(dir, true).await;
     let mut known = elsewhere.known.clone();
     known.paths.relay_url = Some(other.clone());
     known.paths.other_relays.clear();
     elsewhere.keep(known).await;
-    let there = elsewhere.dial(Protocol::Deck).await.unwrap();
+    let there = elsewhere.dial(Protocol::Client).await.unwrap();
     call(&there, "device.list", json!({})).await.unwrap();
 
     let session = busy(dir, &project, "fake:hold it", &log);

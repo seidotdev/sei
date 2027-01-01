@@ -88,7 +88,7 @@ pub fn history(dir: &Path, session: &str) -> Vec<String> {
 fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
     let (dir, _repo, project) = space();
     allow(dir.path(), &project, &["FAKE_CODEX", "FAKE_TURNS_LOG"]);
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     // Everything goes through a relay, and from the device to there over a wire that fails.
     let (_server, relay, far_end, wire) = runtime.block_on(async {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -218,7 +218,7 @@ fn a_client_goes_on_over_a_network_that_fails_and_nothing_happens_twice() {
 
 #[test]
 fn one_application_uses_five_spaces_at_once_and_a_relay_that_dies_ends_none_of_it() {
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let relay = format!("http://{}", listener.local_addr().unwrap());
     let server = runtime.block_on(page::relay_at(listener, &relay));
@@ -263,7 +263,7 @@ fn one_application_uses_five_spaces_at_once_and_a_relay_that_dies_ends_none_of_i
         wait_for("it to end", || {
             remote::devices(homes[0])[0]["way"].is_null()
         });
-        deck::does(&clients[0], "query", "bot.list", json!({}))
+        app::does(&clients[0], "query", "bot.list", json!({}))
             .await
             .unwrap();
         let known = fs::read_to_string(device.path().join("spaces.json")).unwrap();
@@ -292,7 +292,7 @@ fn what_is_meant_for_one_of_two_spaces_never_gets_to_the_other() {
     let device = tempfile::tempdir().unwrap();
     let kept = device.path().join("space");
     let bots = |name: &str| remote::run(device.path(), &["--host", name, "bot", "list"]).0;
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     runtime.block_on(async {
         for (home, name) in homes.iter().zip(["windows", "linux"]) {
             let link = remote::invite(home, &[]);
@@ -401,7 +401,7 @@ fn what_is_meant_for_one_of_two_spaces_never_gets_to_the_other() {
             linux.follow(&sessions[1], None).next().await.unwrap_err()
         ));
         let input = json!({});
-        assert!(conflict(deck::ask(linux, &input).await.unwrap_err()));
+        assert!(conflict(app::ask(linux, &input).await.unwrap_err()));
         let known = sei_client::spaces(&kept).unwrap();
         let anew = Client::new(&kept, Some("linux"));
         assert!(anew.call("bot.list", json!({}), None).await.is_ok());
@@ -428,7 +428,7 @@ fn a_client_goes_on_with_the_space_it_began_with_or_with_none() {
         std::os::unix::fs::symlink(home.join("space"), &here).unwrap();
     };
     lead_to(homes[0]);
-    deck::runtime().block_on(async {
+    app::runtime().block_on(async {
         let pair = async |home: &Path| {
             let link = remote::invite(home, &[]);
             let pair = sei_client::pair(&kept, &link, "work", "app", DeviceKind::Desktop);
@@ -445,7 +445,7 @@ fn a_client_goes_on_with_the_space_it_began_with_or_with_none() {
         let input = json!({});
         for client in &clients[..2] {
             bots(client).await.unwrap();
-            let _ = deck::ask(client, &input).await.unwrap();
+            let _ = app::ask(client, &input).await.unwrap();
         }
         let last = &clients[2];
         let nothing = last.follow("ses_x", None).next().await.unwrap_err();
@@ -460,7 +460,7 @@ fn a_client_goes_on_with_the_space_it_began_with_or_with_none() {
         };
         let named = &clients[0];
         conflict(bots(named).await.unwrap_err());
-        conflict(deck::ask(named, &input).await.unwrap_err());
+        conflict(app::ask(named, &input).await.unwrap_err());
         let id = "dev_01J00000000000000000000000";
         conflict(named.revoke(id, "phone").await.unwrap_err());
         // A local client must not leave a request in the replacement's folder, even with an
@@ -471,7 +471,7 @@ fn a_client_goes_on_with_the_space_it_began_with_or_with_none() {
         // It asks over what it has open, which leads to the one it began with.
         bots(&clients[1]).await.unwrap();
         conflict(bots(last).await.unwrap_err());
-        conflict(deck::ask(last, &input).await.unwrap_err());
+        conflict(app::ask(last, &input).await.unwrap_err());
         for client in &clients {
             conflict(client.follow("ses_x", None).next().await.unwrap_err());
         }
@@ -492,7 +492,7 @@ fn a_device_is_revoked_only_where_the_space_says_so() {
     let _on = start(homes[0]);
     let off = start(homes[1]);
     let [desk, phone, other] = [0; 3].map(|_| tempfile::tempdir().unwrap());
-    let runtime = deck::runtime();
+    let runtime = app::runtime();
     runtime.block_on(async {
         let ids = |home: &Path| -> Vec<String> {
             let all = remote::devices(home).into_iter();
