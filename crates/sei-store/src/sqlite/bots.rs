@@ -4,7 +4,9 @@ use super::{
     Result, StoreError, StorePool, authorization, budget, diary, duties, estop, graph, handed,
     handoff, inputs, memory, origins, patrols,
     project::{NOW, new_id, root_segment},
-    race, routes, session, upkeep, ways,
+    race, routes,
+    runs::against,
+    session, upkeep, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -448,6 +450,15 @@ pub(super) fn turned_down(tx: &Transaction<'_>, task: &str) -> Result<()> {
         ),
         [task],
     )?;
+    tx.execute(
+        &format!(
+            "UPDATE standing_grants SET revoked_at={NOW},revoked_reason='rejected' WHERE revoked_at IS NULL AND project_id IS NULL
+               AND scope=(SELECT g.scope FROM work_items w JOIN standing_grants g ON g.id=w.granted_by AND g.project_id IS NULL
+                 WHERE w.id=? AND w.lifecycle='open'
+                   AND (SELECT r.outcome FROM runs r WHERE r.task_id=w.id ORDER BY r.rowid DESC LIMIT 1)='completed')"
+        ),
+        [task],
+    )?;
     Ok(())
 }
 
@@ -583,6 +594,7 @@ pub(super) fn change(
             for what in [START, RETRY, handed::SCOPE] {
                 revoke(tx, &id, &project_id.to_string(), what, "withdrawn")?;
             }
+            routes::narrow(tx, Some(&id), &project_id.to_string(), |_| false)?;
         }
         BotChange::Restart { days } => upkeep::permit(tx, device, &before, *days)?,
         BotChange::ReadTask { task_id, allow } => {
@@ -746,7 +758,17 @@ fn propose(
             "a race is ordinary work for its candidates; name one of the two",
         ));
     }
+    if asked.as_goal && !(asked.race.is_empty() && asked.how.is_plain()) {
+        return Err(StoreError::CannotRun(
+            "a Goal groups work and does none itself, so nobody can be named for it",
+        ));
+    }
     if let Some((duty, check)) = patrols::of_turn(tx, &bot, &turn, asked.check)? {
+        if asked.goal_id.is_some() || asked.as_goal {
+            return Err(StoreError::CannotRun(
+                "what a check suggests is a Task in the Goal that it watches",
+            ));
+        }
         if !asked.how.is_plain() {
             return Err(StoreError::CannotRun(
                 "what a check suggests is one piece of ordinary work",
@@ -813,15 +835,37 @@ fn propose(
             "too many proposals of this Bot wait for an answer already",
         ));
     }
+    let goal = asked.goal_id.map(|id| id.to_string());
+    if let Some(goal) = &goal {
+        graph::open_goal(tx, goal)?;
+        let not_its = format!("w.owner_agent_id IS NOT '{bot}'");
+        let refused = [
+            (
+                not_its.as_str(),
+                "you do not lead this Goal; tell the Bot that does",
+            ),
+            (
+                graph::RUNNING.0,
+                "the Goal has a run of its own under way, so it cannot be split up now",
+            ),
+        ];
+        if let Some(why) = against(tx, goal, &refused)? {
+            return Err(StoreError::CannotRun(why));
+        }
+        graph::has_place(tx, goal, true)?;
+    }
     let id: WorkItemId = new_id("wrk_");
     tx.execute(
-        &format!("INSERT INTO work_items(id,kind,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,created_at,updated_at)
-         VALUES(?,'task','owner',?,?,?,?,?,'draft',?,?,{NOW},{NOW})"),
-        (id.to_string(), &bot, &project, title, &objective, &asked.done_when, &turn,
+        &format!("INSERT INTO work_items(id,kind,parent_id,goal_id,lead_named,origin_role,owner_agent_id,project_id,title,objective_md,done_when_md,plan_status,proposed_in,work_fingerprint,created_at,updated_at)
+         VALUES(?1,iif(?2,'goal','task'),?3,?3,?3 IS NULL,'owner',?4,?5,?6,?7,?8,'draft',?9,?10,{NOW},{NOW})"),
+        (id.to_string(), asked.as_goal, &goal, &bot, &project, title, &objective, &asked.done_when, &turn,
          canonical_content_sha256(&json!([project, title.to_lowercase()]))?),
     )?;
     super::results::begin(tx, &id.to_string())?;
     origins::suggested(tx, &bot, &turn, &id.to_string(), &asked.quotes)?;
+    if let Some(goal) = &goal {
+        inputs::inherit(tx, &id.to_string(), goal)?;
+    }
     let by = inputs::By::Bot(turn.parse().map_err(|_| StoreError::Reconcile)?);
     inputs::choose(tx, &id.to_string(), &asked.uses, by)?;
     ways::set(tx, &id.to_string(), &asked.how, &turn, Some(&bot))?;
@@ -932,18 +976,26 @@ fn settle(tx: &Transaction<'_>, turn: PhysicalSessionId, named: &[ProjectId]) ->
     let direct = direct(tx, &turn, named)?;
     let its = |which: &str| -> Result<Vec<WorkItemId>> {
         let mut query = tx.prepare(&format!(
-            "SELECT id FROM work_items w WHERE proposed_in=? AND lifecycle='open' AND {which} ORDER BY id"
+            "SELECT id FROM work_items w WHERE lifecycle='open' AND {which} ORDER BY id"
         ))?;
         let ids = query.query_map([&turn], |r| r.get::<_, String>(0))?;
         ids.map(|id| id?.parse().map_err(|_| StoreError::Reconcile))
             .collect()
     };
-    let mut granted = its(
-        "plan_status='ready' AND goal_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id)",
-    )?;
+    for task in its("proposed_in=? AND plan_status='draft' AND goal_id IS NOT NULL")? {
+        routes::begin_in_goal(tx, &task.to_string())?;
+    }
+    // What waited for other work since an earlier turn may begin now.
+    let mut granted = its(&format!(
+        "(proposed_in=?1 OR (owner_agent_id=(SELECT p.agent_id FROM physical_sessions p WHERE p.id=?1)
+           AND EXISTS(SELECT 1 FROM standing_grants g WHERE g.id=w.granted_by AND g.project_id IS NULL)))
+         AND kind='task' AND plan_status='ready' AND goal_id IS NOT NULL AND next_run_at IS NULL
+         AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id) AND NOT {}",
+        graph::unmet("w.id")
+    ))?;
     let ready = direct.filter(|(_, told)| *told).map(|(task, _)| task);
     granted.extend(direct.filter(|(_, told)| !told).map(|(task, _)| task));
-    let waiting = its("plan_status='draft'")?;
+    let waiting = its("proposed_in=? AND plan_status='draft'")?;
     super::duties::shown(tx, Some(&turn))?;
     Ok(Proposed {
         ready,

@@ -2673,6 +2673,14 @@ pub enum WorkItemChange {
     Allow {
         days: Option<u32>,
     },
+    /// Of a Goal: for so many days its lead may begin what the Goal needs without asking, in these
+    /// of the projects, on these models, and so many at once. What is not said is what the Bot has.
+    AllowIn {
+        days: u32,
+        projects: Vec<crate::id::ProjectId>,
+        on: Vec<Choice>,
+        max_open: Option<u32>,
+    },
     /// Of a Goal: begin nothing new for it. What was approved is still carried out.
     End,
     /// It says something else from its next run on.
@@ -3560,6 +3568,24 @@ pub struct WorkItemView {
     pub waits: Vec<WaitView>,
     /// Those that its Session opened.
     pub pulls: Vec<PullView>,
+    /// Of a Goal: what the user said last about beginning work in it without asking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<GoalScope>,
+}
+
+/// What may begin in a Goal, and in all that is a part of it, without asking anybody.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GoalScope {
+    pub id: String,
+    /// Its lead, which is let do so.
+    pub bot_id: AgentId,
+    /// Each project, with what may run there and where that sends what it is told.
+    pub projects: std::collections::BTreeMap<String, Vec<Route>>,
+    pub max_open: u32,
+    pub expires_at: String,
+    /// Why nothing more begins by it, if so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
 }
 
 /// A pull request that a Session opened from its own branch, as far as the service told of it.
@@ -6095,6 +6121,12 @@ pub struct Proposal {
     pub uses: Vec<String>,
     #[serde(skip_serializing_if = "How::is_plain")]
     pub how: How,
+    /// The Goal it is for, which this Bot leads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<crate::id::WorkItemId>,
+    /// It is a Goal itself, and groups work of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub as_goal: bool,
 }
 
 /// How far an emergency stop reaches. A project that is paused is stopped in the same way.

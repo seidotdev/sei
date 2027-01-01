@@ -363,6 +363,11 @@ pub fn tools(delegates: bool, reads: bool) -> Vec<Tool> {
                         "rules": { "type": "array", "items": { "type": "string" }, "maxItems": 5,
                             "description": "Your files, such as `style.md`, that the agent has to keep to as \
                                 well. It knows nothing of your own rules otherwise. The user sees them" },
+                        "goal": text("The ID of the Goal that it is for, if you lead one that it is for. In those of \
+                            `starts_alone_in` it may start without the user, within what that says"),
+                        "kind": { "type": "string", "enum": ["task", "goal"],
+                            "description": "`goal` only for a part of a Goal that needs several Tasks of its own. Nothing \
+                                is carried out for it itself; suggest its Tasks with its ID as `goal`" },
                         "way": { "type": "string", "enum": ["reads", "tries"],
                             "description": "Only if nothing is to be changed: `reads` looks at the code of one \
                                 commit and runs nothing, `tries` may build and test in a sandbox that is \

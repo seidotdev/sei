@@ -274,7 +274,7 @@ fn text<'a>(from: &'a Value, key: &str) -> &'a str {
 }
 
 /// All that a permission is for, and where each of them sends what it is told.
-fn runs_on(grant: &Value) -> String {
+pub(super) fn runs_on(grant: &Value) -> String {
     let route = |route: &Value| {
         let model = route["model"].as_str().unwrap_or("default");
         let (to, said) = (&route["to"], |key: &str| route["to"][key].as_str());

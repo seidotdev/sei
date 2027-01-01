@@ -3,7 +3,7 @@ use super::{
     Result, StoreError, StorePool, bots, branch, budget, deliveries, dispatch, duties, effects,
     estop, failures, feed, followup, forest, graph, handed, handoff, inputs, origins, patrols,
     project::{NOW, new_id},
-    race, reach, review, schedule, seal, session, steps, ways,
+    race, reach, review, routes, schedule, seal, session, steps, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -415,8 +415,8 @@ pub(super) fn hinders(db: &Connection, id: &str, check: Check) -> Result<Option<
     let all: [(Check, &str, &'static str); 29] = [
         (
             Start,
-            graph::ONGOING,
-            "a Goal without an end groups Tasks and does not run itself",
+            "w.kind='goal'",
+            "a Goal groups work and does not run itself; add a Task to it, and run that",
         ),
         (
             Start,
@@ -1083,6 +1083,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
             delegated: None,
             waits: Vec::new(),
             pulls: Vec::new(),
+            scope: None,
         };
         Ok((view, r.get::<_, bool>(19)?))
     })?;
@@ -1096,6 +1097,7 @@ fn views(db: &rusqlite::Connection, only: Option<WorkItemId>) -> Result<Vec<Work
         }
         let kept = super::race::load(db, &view.id)?;
         (view.ongoing, view.copied_from) = (kept.ongoing, kept.copied_from);
+        view.scope = routes::scope_of(db, &view.id)?.filter(|_| view.kind == "goal");
         view.origins = origins::of(db, &view.id)?;
         view.inputs = inputs::of(db, &view.id)?;
         (view.way, view.worker, view.apart) = ways::of(db, &view.id)?;

@@ -225,10 +225,31 @@ In another Goal, or once you made a Goal of it, the next run gets a new Session,
 
 ### Goals in Goals
 
-- **Whoever has no parts does the work.** A Goal that you did not split up can run by itself, as a Task does: `sei tasks run <goal-id>`. Once it has parts, only the parts run, and the Goal is about all of them together. A Goal without an end never runs by itself.
+- **A Goal does no work itself.** It is about all of its parts together, and the Tasks in it do the work. For a small Goal add one Task and run that. If you make a Goal of a Task, the runs that it had stay in its history.
 - **What holds for a Goal holds for all that is below it:** a stop, a pause, its end and its budget, at any depth.
 - **A Goal never completes by itself.** You accept it, [as before](#complete-a-goal).
 - **A Goal can wait for something, and be waited for,** if it has an end. Sei refuses what could never finish, such as a part that waits for its own Goal.
+
+### Let a Bot begin what a Goal needs
+
+What a Bot suggests waits for you. For one Goal you can say beforehand what may begin without you:
+
+```bash
+sei tasks update <goal-id> --budget-usd 20
+sei tasks allow <goal-id> --days 14 --project <project-id> --max-open 3
+```
+
+The Bot that leads the Goal then splits it up and begins the Tasks, each in a sandbox of its own. It still asks you about everything else, and nobody but you accepts the Goal. A suggestion waits for you all the same if it:
+
+- is for another project, or for a model or a place that you did not allow,
+- does not say how to tell that it is done,
+- is for another Bot, or for several repositories at once,
+- is something that you turned down before,
+- or comes when as many as you allowed are open already.
+
+What you allow for a Goal holds for all of its parts, and is a limit for them: what you say of a part can only be less. Sei looks at all of it once more before each turn of this work sends anything to a model.
+
+It ends when its time is over, when you end it with `--off`, when you hand the Goal to another Bot, change what it says, move it into another Goal, or cancel what came of it. If you hand the Goal to another Bot, that one has to ask, and what you said stays a limit for the parts that the first Bot still leads. An emergency stop of the whole Space suspends it until you let it go on. Publishing, sending and spending still need [their own approval](../cli/commands.md#what-waits-for-you).
 
 ### When a task is waiting for another task
 

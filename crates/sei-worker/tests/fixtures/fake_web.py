@@ -1,10 +1,10 @@
 """Requests that the stand-ins make like the real ones: to the address, and with the permission,
 that they were given. `wanted` is a list of {git}, the arguments of a Git command, {sh}, a shell
-command, or {at, with, method, path, body, model, wait}: `at` and
-`with` name a service or `llm`, and `wait` holds a request back until $FAKE_TURNS_LOG.<wait> is
+command that has $FAKE_PROGRAM as where this stand-in is, or
+{at, with, method, path, body, model, wait}: `at` and `with` name a service or `llm`, and `wait` holds a request back until $FAKE_TURNS_LOG.<wait> is
 there. $FAKE_TURNS_LOG.part has what arrived so far; $FAKE_TURNS_LOG.web has, at the end, the
 answers and everything this process was given."""
-import http.client, json, os, subprocess, time, urllib.parse
+import http.client, json, os, subprocess, sys, time, urllib.parse
 
 # A sandbox gets no variables of the test, and only its own home can be written.
 if "/sandboxes/" in os.environ.get("HOME", ""):
@@ -19,7 +19,8 @@ def given(name, llm):
 def ask(one, llm, log):
     if "git" in one or "sh" in one:
         command = ["git"] + one["git"] if "git" in one else ["sh", "-c", one["sh"]]
-        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env=dict(os.environ, FAKE_PROGRAM=os.path.abspath(sys.argv[0])))
         return {"status": done.returncode, "body": done.stdout.decode(errors="replace")}
     while "wait" in one and not os.path.exists(log + "." + one["wait"]):
         time.sleep(0.02)

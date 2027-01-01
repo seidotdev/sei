@@ -3,7 +3,7 @@ use super::{
     Result, StoreError, StorePool, budget, duties, effects, evidence, feed, handed, inputs,
     patrols,
     project::NOW,
-    queue, race, results, review,
+    queue, race, results, review, routes,
     runs::{self, against},
     session, steps,
 };
@@ -648,6 +648,12 @@ pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()>
     if against(tx, root, &[(&left("p.budget_json IS NOT NULL"), "")])?.is_some() {
         super::pulls::rest(tx, root)?;
     }
+    // What was allowed in it was allowed within what was said of that.
+    let bounded =
+        left("EXISTS(SELECT 1 FROM standing_grants g WHERE g.scope=p.id AND g.project_id IS NULL)");
+    if against(tx, root, &[(&bounded, "")])?.is_some() {
+        routes::forget(tx, root, "it is for another Goal now")?;
+    }
     let closed = left("p.visibility<>'project_shared'");
     if against(tx, root, &[(&closed, "")])?.is_some() {
         results::set_open(tx, root, false)?;
@@ -969,7 +975,7 @@ pub(super) fn change(
         WorkItemChange::Schedule(_) => "work_item.schedule",
         WorkItemChange::Resume => "work_item.resume",
         WorkItemChange::Look => "work_item.look",
-        WorkItemChange::Allow { .. } => "work_item.allow",
+        WorkItemChange::Allow { .. } | WorkItemChange::AllowIn { .. } => "work_item.allow",
         WorkItemChange::End => "work_item.end",
         WorkItemChange::Lead { .. } => "work_item.lead",
         WorkItemChange::Edit(_) => "work_item.edit",
@@ -1041,7 +1047,19 @@ pub(super) fn change(
                 }
             }
             WorkItemChange::Look => patrols::look(tx, &id, "the user asked for it")?,
-            WorkItemChange::Allow { days } => patrols::allow(tx, &id, *days, device, lanes)?,
+            WorkItemChange::Allow { days } => match against(tx, &id, &[("w.kind='goal'", "")])? {
+                Some(_) => routes::allow_in(tx, &id, (*days, None), (&[], &[]), device, lanes)?,
+                None => patrols::allow(tx, &id, *days, device, lanes)?,
+            },
+            WorkItemChange::AllowIn {
+                days,
+                projects,
+                on,
+                max_open,
+            } => {
+                let limits = (Some(*days), *max_open);
+                routes::allow_in(tx, &id, limits, (projects, on), device, lanes)?;
+            }
             WorkItemChange::End => {
                 patrols::end(tx, &id)?;
                 duties::changed(tx, &id, "it has ended, so nothing new is begun for it")?;

@@ -1,13 +1,277 @@
 //! Where work goes that a Bot starts without asking. The user lets it run on named models, each with
 //! the place that this one sends what it is told to. That is known only once a harness runs, so it is
 //! looked at again before anything is said to it.
-use super::{Result, StoreError, StorePool, bots, limits, project::NOW, runs::against, session};
+use super::{
+    Result, StoreError, StorePool, bots, estop, graph, limits, patrols, project::NOW,
+    runs::against, session, ways,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
-    id::{AgentId, PhysicalSessionId, WorkItemId},
-    store::{Choice, Destination, Lane, Limit, Refused, Route, StoreResult},
+    id::{AgentId, DeviceId, PhysicalSessionId, ProjectId, WorkItemId},
+    store::{Choice, Destination, GoalScope, Lane, Limit, Refused, Route, StoreResult},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Another Bot does not get what was allowed to the one before, but it stays bound by it.
+pub(super) const HANDED: &str = "another Bot leads it";
+
+/// What the user said of a Goal.
+struct Said {
+    goal: String,
+    scope: GoalScope,
+    /// Still, as a limit for all that is a part of the Goal.
+    holds: bool,
+}
+
+impl Said {
+    fn on(&self, project: &str) -> &[Route] {
+        match self.holds {
+            true => self.scope.projects.get(project).map_or(&[], Vec::as_slice),
+            false => &[],
+        }
+    }
+
+    fn lets(&self, bot: &str) -> bool {
+        self.scope.revoked_reason.is_none() && self.scope.bot_id.to_string() == bot
+    }
+}
+
+/// What was said of each Goal from `item` up, itself included, the nearest first.
+fn said(db: &Connection, item: &str) -> Result<Vec<Said>> {
+    type Row = (String, String, String, String, String, Option<String>, bool);
+    let rows: Vec<Row> = db
+        .prepare_cached(&format!(
+            "WITH RECURSIVE up(id,n) AS (SELECT ?1,0 UNION ALL SELECT coalesce(x.parent_id,x.goal_id),n+1 FROM work_items x
+               JOIN up ON x.id=up.id WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL)
+             SELECT g.scope,g.id,g.bot_id,g.policy_json,g.expires_at,
+               CASE WHEN g.revoked_at IS NOT NULL THEN coalesce(g.revoked_reason,'withdrawn') WHEN g.expires_at<={NOW} THEN 'expired'
+                 WHEN g.suspended_at IS NOT NULL THEN 'suspended' END,
+               g.expires_at>{NOW} AND g.suspended_at IS NULL AND (g.revoked_at IS NULL OR g.revoked_reason IN ('{HANDED}','model_changed'))
+             FROM up JOIN standing_grants g ON g.scope=up.id AND g.project_id IS NULL AND g.grant_kind='auto_dispatch'
+             WHERE g.rowid=(SELECT max(o.rowid) FROM standing_grants o WHERE o.scope=g.scope AND o.project_id IS NULL AND o.grant_kind='auto_dispatch')
+             ORDER BY up.n"
+        ))?
+        .query_map([item], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.into_iter()
+        .map(
+            |(goal, id, bot, policy, expires_at, revoked_reason, holds)| {
+                let policy: Value = serde_json::from_str(&policy)?;
+                Ok(Said {
+                    goal,
+                    holds,
+                    scope: GoalScope {
+                        id,
+                        bot_id: bot.parse().map_err(|_| StoreError::Reconcile)?,
+                        projects: serde_json::from_value(policy["projects"].clone())?,
+                        max_open: serde_json::from_value(policy["max_open"].clone())?,
+                        expires_at,
+                        revoked_reason,
+                    },
+                })
+            },
+        )
+        .collect()
+}
+
+pub(super) fn scope_of(db: &Connection, goal: &str) -> Result<Option<GoalScope>> {
+    let nearest = said(db, goal)?.into_iter().next();
+    Ok(nearest
+        .filter(|said| said.goal == goal)
+        .map(|said| said.scope))
+}
+
+/// Whether all that the user said of the Goals above `task` leaves room for it on `choice`, or for a
+/// Goal, which runs on nothing.
+pub(super) fn within(
+    db: &Connection,
+    task: &str,
+    project: &str,
+    choice: Option<&Choice>,
+) -> Result<bool> {
+    for above in said(db, task)? {
+        let on = above.on(project);
+        let fits = match choice {
+            Some(choice) => on.iter().any(|route| route.choice == *choice),
+            None => !on.is_empty(),
+        };
+        let begun: u32 = db
+            .prepare_cached(&format!(
+                "WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id)
+                 SELECT count(*) FROM work_items w JOIN down ON down.id=w.id
+                 WHERE w.kind='task' AND w.granted_by IS NOT NULL AND w.id<>?2 AND {}",
+                graph::UNDONE
+            ))?
+            .query_row([&above.goal, task], |r| r.get(0))?;
+        if !fits || (choice.is_some() && begun >= above.scope.max_open) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What lets `bot` begin `task` on `choice` without asking, since that is for a Goal it leads.
+fn for_goal(
+    db: &Connection,
+    task: &str,
+    (bot, project): (&str, &str),
+    choice: Option<&Choice>,
+) -> Result<Option<String>> {
+    let by = (said(db, task)?.into_iter()).find(|said| said.holds && said.lets(bot));
+    let Some(by) = by else { return Ok(None) };
+    let may = bots::allows(db, bot, project)? && within(db, task, project, choice)?;
+    Ok(may.then_some(by.scope.id))
+}
+
+/// Let the draft `task` of this Bot begin, if it is for a Goal and the user allowed that.
+pub(super) fn begin_in_goal(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    let plain = [(
+        "w.plan_status<>'draft' OR w.lifecycle<>'open' OR w.cancel_at IS NOT NULL OR w.parent_id IS NOT w.goal_id OR w.goal_id IS NULL
+           OR w.plan_artifact_json IS NOT NULL OR trim(coalesce(w.done_when_md,''))=''
+           -- There is no sandbox for several.
+           OR json_array_length(coalesce(w.way_json->'$.repositories','[]'))>1
+           OR EXISTS(SELECT 1 FROM agents a WHERE a.id=w.owner_agent_id AND a.paused_at IS NOT NULL)
+           OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND (g.origin_role<>'owner' OR g.plan_status<>'ready'))
+           OR EXISTS(SELECT 1 FROM work_items o WHERE o.work_fingerprint=w.work_fingerprint AND o.plan_status='rejected')",
+        "",
+    )];
+    if against(tx, task, &plain)?.is_some() {
+        return Ok(());
+    }
+    let (bot, project, goal): (String, String, bool) = tx.query_row(
+        "SELECT owner_agent_id,project_id,kind='goal' FROM work_items WHERE id=?",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let (_, worker, _) = ways::of(tx, task)?;
+    // Another Bot is not its to send.
+    if worker.as_ref().is_some_and(|worker| worker.bot.is_some()) {
+        return Ok(());
+    }
+    let runs = match worker {
+        Some(worker) => Some(worker.choice),
+        None => bots::choice(tx, &bot)?,
+    };
+    if runs.is_none() {
+        return Ok(());
+    }
+    let runs = runs.filter(|_| !goal);
+    let Some(grant) = for_goal(tx, task, (&bot, &project), runs.as_ref())? else {
+        return Ok(());
+    };
+    match graph::approve(tx, task) {
+        Ok(()) => by(tx, task, Some(&grant)),
+        // It waits for somebody, as any other suggestion does.
+        Err(StoreError::CannotRun(_) | StoreError::Seals(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The user says what may begin in this Goal without asking, in place of what was said before.
+pub(super) fn allow_in(
+    tx: &Transaction<'_>,
+    goal: &str,
+    (days, max_open): (Option<u32>, Option<u32>),
+    (projects, on): (&[ProjectId], &[Choice]),
+    device: Option<DeviceId>,
+    lanes: &[Lane],
+) -> Result<()> {
+    let Some(days) = days else {
+        return patrols::revoke(tx, goal, "withdrawn");
+    };
+    graph::open_goal(tx, goal)?;
+    estop::refuse_new(tx, None)?;
+    let unlimited = format!(
+        "w.budget_json IS NULL AND NOT {}",
+        graph::over_is("p.budget_json IS NOT NULL")
+    );
+    let reasons = [
+        (
+            unlimited.as_str(),
+            "give the Goal a budget first, with `sei tasks update --budget-usd`; what begins in it without you stays within that",
+        ),
+        (estop::OF_WORK, "an emergency stop is in force"),
+        (
+            "w.origin_role<>'owner'",
+            "somebody outside wrote this Goal, so what begins in it is for you to approve",
+        ),
+    ];
+    if let Some(why) = against(tx, goal, &reasons)? {
+        return Err(StoreError::CannotRun(why));
+    }
+    if days == 0 || days > bots::MOST_DAYS {
+        return Err(StoreError::CannotRun("it holds for 1 to 90 days"));
+    }
+    let (bot, most): (Option<String>, u32) = tx.query_row(
+        "SELECT owner_agent_id,coalesce(?2,max_open,5) FROM work_items WHERE id=?1",
+        (goal, max_open),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let bot = bot.ok_or(StoreError::CannotRun("no Bot leads this Goal"))?;
+    if most == 0 {
+        return Err(StoreError::CannotRun("say how many may be open at once"));
+    }
+    let own = bots::choice(tx, &bot)?.ok_or(StoreError::CannotRun(
+        "choose what the Bot runs on first; the permission holds for that model only",
+    ))?;
+    let all = match projects {
+        [] => bots::scope(tx, &bot)?,
+        these => these.to_vec(),
+    };
+    let on = if on.is_empty() {
+        std::slice::from_ref(&own)
+    } else {
+        on
+    };
+    let mut there = BTreeMap::new();
+    // One in which only the lead of a part works is a limit for that part.
+    for project in all {
+        let project = project.to_string();
+        let known = tx
+            .prepare_cached("SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL")?
+            .exists([&project])?;
+        if !known {
+            return Err(StoreError::CannotRun("there is no such project"));
+        }
+        there.insert(project.clone(), of(tx, lanes, &project, on)?);
+    }
+    let (member, device) = bots::giver(tx, device)?;
+    patrols::revoke(tx, goal, "replaced")?;
+    tx.execute(
+        &format!("INSERT INTO standing_grants(id,bot_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
+         VALUES(?,?,?,?,'auto_dispatch',?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
+        (format!("grt_{}", ulid::Ulid::generate()), &bot, goal, bots::runs_on(&own),
+         policy(&there, most).to_string(), member, device, days),
+    )?;
+    Ok(())
+}
+
+/// `on` is what all of them have, for whoever only asks about that.
+fn policy(projects: &BTreeMap<String, Vec<Route>>, max_open: u32) -> Value {
+    let mut on: Vec<&Route> = Vec::new();
+    for route in projects.values().flatten() {
+        if !on.contains(&route) {
+            on.push(route);
+        }
+    }
+    json!({ "projects": projects, "max_open": max_open, "on": on })
+}
+
+/// Nothing that was allowed for a Goal, or a check, in the tree of `root` holds any longer.
+pub(super) fn forget(tx: &Transaction<'_>, root: &str, why: &str) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?2 WHERE revoked_at IS NULL AND scope IN (
+               WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id OR (c.goal_id=down.id AND c.execution_mode='wake_bot'))
+               SELECT id FROM down)"
+        ),
+        (root, why),
+    )?;
+    Ok(())
+}
 
 /// The permission `g` holds for the harness `?h` and the model `?m`.
 fn covers(choice: &Choice) -> String {
@@ -112,7 +376,8 @@ pub(super) fn not_on(
         ))?
         .query_map([bot, project], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    if held.is_empty() {
+    let in_goals = narrow(tx, Some(bot), project, |route| route.choice != *choice)?;
+    if held.is_empty() && !in_goals {
         return Err(StoreError::CannotRun(
             "nothing was allowed to start by itself on that in this project",
         ));
@@ -121,28 +386,61 @@ pub(super) fn not_on(
         let mut policy: Value = serde_json::from_str(&policy)?;
         let mut on = listed(&policy)?;
         on.retain(|route| route.choice != *choice);
-        let why = if on.is_empty() {
-            "withdrawn"
-        } else {
-            "replaced"
+        policy["on"] = serde_json::to_value(&on)?;
+        replace(tx, &id, (!on.is_empty()).then_some(policy))?;
+    }
+    Ok(())
+}
+
+/// Of what this Bot, or any, may begin in its Goals, only these stay in `project`. Whether that is less.
+pub(super) fn narrow(
+    tx: &Transaction<'_>,
+    bot: Option<&str>,
+    project: &str,
+    stays: impl Fn(&Route) -> bool,
+) -> Result<bool> {
+    let held: Vec<(String, String)> = tx
+        .prepare("SELECT id,policy_json FROM standing_grants WHERE bot_id=coalesce(?,bot_id) AND project_id IS NULL AND revoked_at IS NULL
+           AND grant_kind='auto_dispatch' AND policy_json->'$.projects' IS NOT NULL")?
+        .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut less = false;
+    for (id, kept) in held {
+        let kept: Value = serde_json::from_str(&kept)?;
+        let mut all: BTreeMap<String, Vec<Route>> =
+            serde_json::from_value(kept["projects"].clone())?;
+        let Some(on) = all.get_mut(project) else {
+            continue;
         };
-        tx.execute(
-            &format!("UPDATE standing_grants SET revoked_at={NOW},revoked_reason=? WHERE id=?"),
-            (why, &id),
-        )?;
-        if on.is_empty() {
+        let before = on.len();
+        on.retain(&stays);
+        if on.len() == before {
             continue;
         }
-        policy["on"] = serde_json::to_value(on)?;
-        tx.execute(
-            &format!(
-                "INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,suspended_at,created_at)
-                 SELECT ?2,bot_id,project_id,scope,model,grant_kind,?3,granted_by_member,granted_by_device,expires_at,suspended_at,{NOW}
-                 FROM standing_grants WHERE id=?1"
-            ),
-            (&id, format!("grt_{}", ulid::Ulid::generate()), policy.to_string()),
-        )?;
+        less = true;
+        all.retain(|_, on| !on.is_empty());
+        let most = serde_json::from_value(kept["max_open"].clone())?;
+        replace(tx, &id, (!all.is_empty()).then(|| policy(&all, most)))?;
     }
+    Ok(less)
+}
+
+/// This says something else from now on, for as long as it was to hold, or nothing any more.
+fn replace(tx: &Transaction<'_>, id: &str, policy: Option<Value>) -> Result<()> {
+    let why = policy.as_ref().map_or("withdrawn", |_| "replaced");
+    tx.execute(
+        &format!("UPDATE standing_grants SET revoked_at={NOW},revoked_reason=? WHERE id=?"),
+        (why, id),
+    )?;
+    let Some(policy) = policy else { return Ok(()) };
+    tx.execute(
+        &format!(
+            "INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,suspended_at,created_at)
+             SELECT ?2,bot_id,project_id,scope,model,grant_kind,?3,granted_by_member,granted_by_device,expires_at,suspended_at,{NOW}
+             FROM standing_grants WHERE id=?1"
+        ),
+        (id, format!("grt_{}", ulid::Ulid::generate()), policy.to_string()),
+    )?;
     Ok(())
 }
 
@@ -159,22 +457,36 @@ pub(super) fn by(tx: &Transaction<'_>, task: &str, grant: Option<&str>) -> Resul
 /// what it does. What counts is what the Bot that leads it now has: a permission that was renewed as it
 /// is now, and none that is over or suspended.
 fn bound(db: &Connection, session: &str) -> Result<Option<Vec<Route>>> {
-    let policy: Option<Option<String>> = db
+    type Row = (String, String, Option<String>, bool, Option<String>);
+    let row: Option<Row> = db
         .query_row(
-            &format!("SELECT (SELECT iif(n.revoked_at IS NOT NULL AND n.revoked_reason NOT IN ('model_changed','replaced')
+            &format!("SELECT w.id,w.project_id,w.owner_agent_id,g.project_id IS NULL,(SELECT iif(n.revoked_at IS NOT NULL AND n.revoked_reason NOT IN ('model_changed','replaced')
                    OR n.suspended_at IS NOT NULL OR n.expires_at<={NOW},NULL,n.policy_json)
                  FROM standing_grants n WHERE n.bot_id=w.owner_agent_id AND n.project_id=g.project_id AND n.scope=g.scope ORDER BY n.rowid DESC LIMIT 1)
              FROM runs r JOIN work_items w ON w.id=r.task_id JOIN standing_grants g ON g.id=w.granted_by
              WHERE r.agent_id=? AND r.outcome IS NULL"),
             [session],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some(policy) = policy else {
+    let Some((task, project, lead, for_goal, policy)) = row else {
         return Ok(None);
     };
-    let policy: Value = serde_json::from_str(policy.as_deref().unwrap_or("{}"))?;
-    listed(&policy).map(Some)
+    let above = said(db, &task)?;
+    let mut routes = match (for_goal, lead) {
+        (true, Some(lead)) if bots::allows(db, &lead, &project)? => (above.iter())
+            .find(|said| said.holds && said.lets(&lead))
+            .map_or(Vec::new(), |said| said.on(&project).to_vec()),
+        (true, _) => Vec::new(),
+        (false, _) => {
+            let policy: Value = serde_json::from_str(policy.as_deref().unwrap_or("{}"))?;
+            listed(&policy)?
+        }
+    };
+    for said in above {
+        routes.retain(|route| said.on(&project).contains(route));
+    }
+    Ok(Some(routes))
 }
 
 /// Note where this turn goes, and say why it may not go there.
@@ -211,7 +523,7 @@ fn may_go(
         why: Limit::Elsewhere,
         reason: format!(
             "{reason}, so nothing was sent. If you run it yourself, it goes there; \
-             `sei bot policy set` allows it for later as well"
+             `sei bot policy set`, or `sei tasks allow` for a Goal, allows it for later as well"
         ),
     }))
 }
@@ -259,8 +571,11 @@ fn run_on(
     if let Some(why) = against(tx, &id, &refused)? {
         return Err(StoreError::CannotRun(why));
     }
-    let grant = granted(tx, (&bot, &project), bots::START, choice, "1")?;
-    let (grant, _) = grant.ok_or_else(|| {
+    let grant = match granted(tx, (&bot, &project), bots::START, choice, "1")? {
+        Some((grant, _)) if within(tx, &id, &project, Some(choice))? => Some(grant),
+        _ => for_goal(tx, &id, (&bot, &project), Some(choice))?,
+    };
+    let grant = grant.ok_or_else(|| {
         StoreError::Refused(format!(
             "the user did not let work start by itself on {} in this project; tell them why you \
              would use it, and they can switch the Session themselves",

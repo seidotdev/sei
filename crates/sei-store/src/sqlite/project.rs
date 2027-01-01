@@ -376,6 +376,7 @@ fn leave(tx: &Transaction<'_>, id: &str) -> Result<()> {
         &format!("UPDATE standing_grants SET revoked_at={NOW},revoked_reason='project_closed' WHERE project_id=? AND revoked_at IS NULL"),
         [id],
     )?;
+    super::routes::narrow(tx, None, id, |_| false)?;
     Ok(())
 }
 

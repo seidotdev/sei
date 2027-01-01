@@ -406,9 +406,24 @@ pub(super) async fn change(
                 }
             }
         }
-        "work_item.allow" => WorkItemChange::Allow {
-            days: limit("days")?,
-        },
+        "work_item.allow" => {
+            let (days, max_open) = (limit("days")?, limit("max_open")?);
+            let projects = crate::bots::by_name(&shared.store, &params["projects"]).await?;
+            let on = bots::on(params)?;
+            match (
+                days,
+                projects.is_empty() && on.is_empty() && max_open.is_none(),
+            ) {
+                (_, true) => WorkItemChange::Allow { days },
+                (Some(days), false) => WorkItemChange::AllowIn {
+                    days,
+                    projects,
+                    on,
+                    max_open,
+                },
+                (None, false) => return Err(invalid("say for how many days that is allowed")),
+            }
+        }
         _ if params["no_goal"] == true => {
             let with = [
                 "depends_on",
@@ -509,7 +524,10 @@ pub(super) async fn changed(
     if !running.is_empty() {
         done["unconfirmed"] = json!(running);
     }
-    if suggested {
+    // A Goal only groups work, so nothing of it starts.
+    if suggested
+        && (shared.store.work_items(Some(id)).await?.first()).is_some_and(|one| one.kind == "task")
+    {
         done["run"] = bots::start(shared, id).await;
     }
     Ok(done)

@@ -46,7 +46,7 @@ fn chosen(params: &Value) -> Result<Option<Choice>, SeiError> {
 }
 
 /// All that a permission is for, if it names more or other than what the Bot has.
-fn on(params: &Value) -> Result<Vec<Choice>, SeiError> {
+pub(super) fn on(params: &Value) -> Result<Vec<Choice>, SeiError> {
     let named = params["on"].as_array().into_iter().flatten();
     named
         .map(|one| harness(one.as_str().unwrap_or_default()))

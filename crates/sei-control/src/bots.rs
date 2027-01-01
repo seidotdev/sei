@@ -638,6 +638,23 @@ async fn board(
         let its = store.work_within(within.clone(), all).await?;
         tasks.retain(|task| its.contains(&task.id));
     }
+    let held = |project: &str| {
+        (within.as_ref()).is_none_or(|of| {
+            of.iter()
+                .any(|one| matches!(one, Held::All(id) if id.to_string() == project))
+        })
+    };
+    let scopes = tasks.iter().filter_map(|goal| {
+        let scope = (goal.scope.as_ref())
+            .filter(|scope| scope.revoked_reason.is_none() && goal.lifecycle == "open")?;
+        let on = (scope.projects.iter()).filter(|(project, _)| held(project));
+        let on = on.map(|(project, on)| {
+            json!({ "project": project, "on": on.iter().map(|route| &route.choice).collect::<Vec<_>>() })
+        });
+        Some(json!({ "goal": goal.id, "at_once": scope.max_open, "until": scope.expires_at,
+            "projects": on.collect::<Vec<_>>() }))
+    });
+    let scopes: Vec<_> = scopes.collect();
     let more = tasks.len() > MOST_TASKS;
     let tasks = tasks.into_iter().take(MOST_TASKS).map(|task| {
         let last = task.runs.first();
@@ -732,6 +749,7 @@ async fn board(
             .map(|grant| json!({ "project": grant.project_id,
                 "on": grant.on.iter().map(|route| &route.choice).collect::<Vec<_>>() }))
             .collect::<Vec<_>>(),
+        "starts_alone_in": scopes,
     }))
 }
 
@@ -885,6 +903,15 @@ async fn propose(
         quotes: quotes(asked)?,
         uses: texts(asked, "uses")?,
         how: crate::ways::asked(store, asked, project).await?,
+        goal_id: match asked["goal"].as_str().map(str::trim) {
+            None | Some("") => None,
+            Some(id) => Some(id.parse().map_err(|_| invalid("name the Goal by its ID"))?),
+        },
+        as_goal: match asked["kind"].as_str() {
+            None | Some("task") => false,
+            Some("goal") => true,
+            Some(_) => return Err(invalid("kind is task or goal")),
+        },
     };
     // The same suggestion twice in one turn is one: a harness may ask again after a lost answer.
     let same = serde_json::to_vec(&proposal).map_err(|e| invalid(e.to_string()))?;

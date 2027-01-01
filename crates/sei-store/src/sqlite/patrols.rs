@@ -632,10 +632,12 @@ pub(super) fn approve_new(tx: &Transaction<'_>, check: &str, id: &str) -> Result
         [id],
         |r| r.get(0),
     )?;
-    let Some(grant) = allowed(tx, &of(tx, check)?)?.filter(|_| named) else {
+    let its = of(tx, check)?;
+    let Some(grant) = allowed(tx, &its)?.filter(|_| named) else {
         return Ok(false);
     };
-    if refused_before(tx, id)?.is_some() {
+    let runs = bots::choice(tx, &its.lead)?;
+    if refused_before(tx, id)?.is_some() || !routes::within(tx, id, &its.project, runs.as_ref())? {
         return Ok(false);
     }
     match graph::approve(tx, id) {

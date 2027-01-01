@@ -146,6 +146,7 @@ fn reworded(tx: &Transaction<'_>, id: &str, says: bool, ends: bool) -> Result<()
         duties::changed(tx, id, "what it says")?;
     }
     if ends {
+        patrols::revoke(tx, id, "whether it ever ends was changed")?;
         duties::changed(tx, id, "whether it ever ends")?;
     }
     Ok(())

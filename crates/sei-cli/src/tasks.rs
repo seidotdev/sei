@@ -213,11 +213,27 @@ pub enum Tasks {
         #[arg(long, value_name = "VERSION")]
         seen: Option<String>,
     },
-    /// Let what a check suggests from now on start without asking you, always in a sandbox. What
-    /// waits for you already still does.
+    /// Let what a check suggests, or what a Bot suggests for a Goal that it leads, start from now on
+    /// without asking you, always in a sandbox. What waits for you already still does.
+    ///
+    /// For a Goal this holds for all of its parts too, and replaces what you said of it before. The
+    /// Goal needs a budget. What you say of a Goal inside it can only be less.
     #[command(group = clap::ArgGroup::new("how").required(true).args(["days", "off"]))]
     Allow {
-        check: String,
+        #[arg(value_name = "CHECK|GOAL")]
+        id: String,
+        /// Of a Goal: only in this project. Give it several times for several. Without it, in all
+        /// that its Bot works in.
+        #[arg(long, requires = "days")]
+        project: Vec<String>,
+        /// Of a Goal: what the work may run on, such as `codex` or `claude:opus`. Give it several
+        /// times for several. Without it, on what its Bot runs on.
+        #[arg(long, value_name = "HARNESS[:MODEL]", requires = "days")]
+        on: Vec<String>,
+        /// Of a Goal: how many that nobody was asked about may be open in it at once. Without it, as
+        /// many as the Goal may have.
+        #[arg(long, value_name = "N", requires = "days")]
+        max_open: Option<u32>,
         /// For so many days, 90 at most.
         #[arg(long)]
         days: Option<u32>,
@@ -665,6 +681,7 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
                     println!("    checks came upon it {times} times");
                 }
                 used(&item["budget"], |told| println!("    {told}"));
+                allowed(&item["scope"], |told| println!("    {told}"));
                 for one in item["waits"].as_array().into_iter().flatten() {
                     println!("    {}", later(one));
                 }
@@ -947,13 +964,21 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             }
         }
         Tasks::Allow {
-            check,
+            id,
             days,
             off: _,
+            project,
+            on,
+            max_open,
         } => {
             by_a_person().map_err(fail)?;
-            let params = json!({ "work_item_id": check, "days": days });
-            change(home, "work_item.allow", params).await
+            let params = json!({ "work_item_id": id, "days": days, "projects": project, "on": on,
+                "max_open": max_open });
+            change(home, "work_item.allow", params).await?;
+            if let Some(item) = board(home, Some(&id)).await?.pop() {
+                allowed(&item["scope"], |told| eprintln!("sei: {told}"));
+            }
+            Ok(())
         }
         Tasks::Resume { task } => {
             by_a_person().map_err(fail)?;
@@ -1375,6 +1400,37 @@ async fn change(home: &Path, method: &str, params: Value) -> Result<(), (u8, Str
                 "{running} of its Tasks did not stop in time and stay open; nothing new starts in it. Cancel it again to go on"
             ),
         )),
+    }
+}
+
+/// What begins in a Goal without asking.
+fn allowed(scope: &Value, tell: impl Fn(String)) {
+    let Some(projects) = scope["projects"].as_object() else {
+        return;
+    };
+    if let Some(why) = scope["revoked_reason"].as_str() {
+        let why = match why {
+            "withdrawn" => "you ended that",
+            "expired" => "its time is over",
+            "suspended" => "an emergency stop suspended that",
+            "rejected" => "you turned down what came of it",
+            "device_revoked" => "the device that allowed it has no access any more",
+            "model_changed" => "its Bot runs on something else now",
+            other => other,
+        };
+        return tell(format!(
+            "nothing begins in it without you any more: {}",
+            line(why)
+        ));
+    }
+    tell(format!(
+        "its Bot begins what it needs without you, {} at once, until {}:",
+        scope["max_open"],
+        line(text(scope, "expires_at"))
+    ));
+    for (project, on) in projects {
+        let on = crate::bot::runs_on(&json!({ "on": on }));
+        tell(format!("  {}  on {on}", line(project)));
     }
 }
 

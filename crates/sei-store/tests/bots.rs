@@ -214,6 +214,8 @@ impl Space {
             turn.physical_session_id,
             call,
             &Proposal {
+                goal_id: None,
+                as_goal: false,
                 uses: vec![],
                 project_id: project,
                 title: title.into(),
@@ -975,6 +977,8 @@ fn a_bot_may_only_ask_for_a_race_and_all_of_it_counts_against_one_budget() {
         ..Default::default()
     };
     let asked = |budget| Proposal {
+        goal_id: None,
+        as_goal: false,
         uses: vec![],
         project_id: s.a,
         title: "Make it fast".into(),
@@ -2495,6 +2499,8 @@ fn what_may_start_by_itself_settles_a_duty_only_once_it_runs() {
         s.set(version, check, WorkItemChange::Look).unwrap();
         let (turn, duty) = s.woken_again(bot);
         let new = Proposal {
+            goal_id: None,
+            as_goal: false,
             uses: vec![],
             project_id: s.a,
             title: format!("Fix {version}"),
@@ -4143,6 +4149,8 @@ fn a_bot_woken_for_two_checks_says_which_one_its_suggestion_is_for() {
     let refused = why(s.propose(&turn, "0", s.a, "Fix a link"));
     assert!(refused.contains("which one this is for"), "{refused}");
     let named = Proposal {
+        goal_id: None,
+        as_goal: false,
         uses: vec![],
         project_id: s.a,
         title: "Fix a link".into(),
@@ -10860,6 +10868,8 @@ impl Space {
 
     fn quotes(&self, turn: &DelegatedSession, title: &str, quotes: &[&str]) -> Answer<WorkItemId> {
         let new = Proposal {
+            goal_id: None,
+            as_goal: false,
             uses: vec![],
             project_id: self.a,
             title: title.into(),
@@ -11215,6 +11225,8 @@ fn a_bot_takes_a_newer_version_only_where_it_may_start_work_by_itself() {
     let turn = s.turn(bot, "k", true);
     let suggest = |title: &str, uses: &[&str]| {
         let new = Proposal {
+            goal_id: None,
+            as_goal: false,
             uses: uses.iter().map(ToString::to_string).collect(),
             project_id: s.a,
             title: title.into(),
@@ -11901,6 +11913,8 @@ fn nobody_takes_the_place_of_who_was_named_and_who_only_looks_reaches_nobody() {
     };
     let asks = |title: &str, how: How| {
         let new = Proposal {
+            goal_id: None,
+            as_goal: false,
             uses: vec![],
             project_id: s.a,
             title: title.into(),
@@ -13699,7 +13713,7 @@ mod handed {
         }
     }
 
-    fn at_most(usd: f64) -> Budget {
+    pub(super) fn at_most(usd: f64) -> Budget {
         Budget {
             max_usd_per_task_estimated: Some(usd.try_into().unwrap()),
             ..Budget::default()
@@ -14203,6 +14217,8 @@ mod routes {
         let turn = s.turn(bot, title, false);
         let worker = on.map(|choice| Named { choice, bot: None });
         let asked = Proposal {
+            goal_id: None,
+            as_goal: false,
             project_id: s.a,
             title: title.into(),
             how: How {
@@ -18669,6 +18685,7 @@ mod talk {
 
 /// Work is one forest: what each thing is a part of, who leads it, and what it waits for.
 mod graph {
+    use super::handed::at_most;
     use super::*;
 
     impl Space {
@@ -18718,6 +18735,21 @@ mod graph {
             })
         }
 
+        /// A person says that the Goal is done, though nobody said so of the whole.
+        fn accepts(&self, goal: WorkItemId) {
+            let done = WorkItemChange::Complete;
+            let no = why(self.set("first", goal, done.clone()));
+            let (_, seen) = no.split_once("--seen ").unwrap();
+            let seen = seen.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            let key = format!("accept {goal}");
+            block_on((self.pool).answer_task(None, &key, goal, &done, seen)).unwrap();
+        }
+
+        /// Its lead begins it.
+        fn led_run(&self, id: WorkItemId, key: &str) -> RunStarted {
+            self.start(id, key, self.sandbox(), None, true).unwrap()
+        }
+
         fn needs(&self, key: &str, id: WorkItemId, on: WorkItemId) -> Answer<()> {
             self.set(key, id, update(vec![on], None, None))
         }
@@ -18743,6 +18775,288 @@ mod graph {
             max_drafts: None,
             budget,
         }
+    }
+
+    impl Space {
+        /// The Bot suggests these for the Goal, each with an end that can be told, and nobody is there.
+        fn wants(
+            &self,
+            bot: AgentId,
+            goal: WorkItemId,
+            key: &str,
+            all: &[(ProjectId, &str, bool)],
+        ) -> (Proposed, Vec<WorkItemId>) {
+            let turn = self.turn(bot, key, false);
+            let ids = all.iter().map(|(project, title, as_goal)| {
+                let asked = Proposal {
+                    goal_id: Some(goal),
+                    as_goal: *as_goal,
+                    project_id: *project,
+                    title: (*title).into(),
+                    done_when: (!title.contains("endless")).then(|| "the tests pass".into()),
+                    objective: None,
+                    uses: vec![],
+                    check: None,
+                    subject: None,
+                    race: Vec::new(),
+                    budget: None,
+                    quotes: Vec::new(),
+                    how: Default::default(),
+                };
+                block_on((self.pool).propose(turn.physical_session_id, title, &asked)).unwrap()
+            });
+            let ids: Vec<WorkItemId> = ids.collect();
+            self.end(&turn, Outcome::Succeeded);
+            let mut done = self.settles(&turn);
+            // Also named is what was let go before and begins only now.
+            done.granted.retain(|id| ids.contains(id));
+            (done, ids)
+        }
+
+        fn allows(
+            &self,
+            key: &str,
+            goal: WorkItemId,
+            projects: &[ProjectId],
+            n: u32,
+        ) -> Answer<()> {
+            let to = WorkItemChange::AllowIn {
+                days: 1,
+                projects: projects.to_vec(),
+                on: vec![],
+                max_open: Some(n),
+            };
+            self.set(key, goal, to)
+        }
+
+        /// A Goal of this Bot, with a limit for what it may cost.
+        fn paid(&self, key: &str, bot: AgentId) -> WorkItemId {
+            let goal = self.goal(key);
+            self.hands(goal, bot);
+            let most = update(vec![], None, Some(at_most(50.0)));
+            self.set(&format!("{key} budget"), goal, most).unwrap();
+            goal
+        }
+
+        /// Why the turn may say nothing to the model, if so.
+        fn goes(&self, run: &RunStarted) -> Option<String> {
+            let to = usual();
+            let may = (self.pool).may_go(run.session.physical_session_id, &to);
+            block_on(may).unwrap().map(|refused| refused.reason)
+        }
+    }
+
+    fn in_both(s: &Space, slug: &str) -> AgentId {
+        let id = s.create(&draft(slug, &[s.a, s.b])).unwrap().id;
+        s.change(&format!("has {slug}"), id, BotChange::Choose(codex()))
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn only_what_was_allowed_for_a_goal_begins_in_it_without_the_user() {
+        let s = space();
+        let bot = in_both(&s, "lead");
+        let other = s.bot("other");
+        let unpaid = s.goal("unpaid");
+        s.hands(unpaid, bot);
+        assert!(why(s.allows("free", unpaid, &[s.a], 9)).contains("budget first"));
+        let g = s.paid("G", bot);
+        let (before, old) = s.wants(bot, g, "before", &[(s.a, "before", false)]);
+        assert_eq!((before.granted, before.waiting), (vec![], old.clone()));
+        s.allows("yes", g, &[s.a], 2).unwrap();
+        let said = view_of(&s, g).scope.unwrap();
+        assert_eq!((said.bot_id, said.max_open), (bot, 2));
+        assert_eq!(said.projects.keys().collect::<Vec<_>>(), [&s.a.to_string()]);
+
+        let all = [
+            (s.a, "one", false),
+            (s.b, "elsewhere", false),
+            (s.a, "endless", false),
+            (s.a, "part", true),
+        ];
+        let (done, ids) = s.wants(bot, g, "first", &all);
+        let [one, elsewhere, endless, part] = ids[..] else {
+            unreachable!()
+        };
+        // A Goal groups work, so it is approved and nothing of it starts.
+        assert_eq!(done.granted, [one]);
+        let mut waits = done.waiting;
+        waits.sort();
+        let mut all = vec![elsewhere, endless];
+        all.sort();
+        assert_eq!(waits, all);
+        assert_eq!(view_of(&s, part).plan_status, "ready");
+        // What waited before still does.
+        assert_eq!(view_of(&s, old[0]).plan_status, "draft");
+        assert!(why(s.run_in(part, "itself", s.sandbox())).contains("does not run itself"));
+        assert!(why(s.run_in(g, "whole", s.sandbox())).contains("does not run itself"));
+
+        // All of its parts count together.
+        let inside = [(s.a, "two", false), (s.a, "three", false)];
+        let (done, _) = s.wants(bot, part, "inside", &inside);
+        assert_eq!((done.granted.len(), done.waiting.len()), (1, 1));
+        let refused = block_on(s.pool.propose(
+            s.turn(other, "not its", false).physical_session_id,
+            "x",
+            &Proposal {
+                goal_id: Some(g),
+                as_goal: false,
+                project_id: s.a,
+                title: "x".into(),
+                done_when: Some("x".into()),
+                objective: None,
+                uses: vec![],
+                check: None,
+                subject: None,
+                race: Vec::new(),
+                budget: None,
+                quotes: Vec::new(),
+                how: Default::default(),
+            },
+        ));
+        assert!(why(refused).contains("you do not lead this Goal"));
+
+        // One that waits for other work begins once that is there.
+        let two = done.granted[0];
+        s.approve(old[0]).unwrap();
+        s.needs("two waits", two, old[0]).unwrap();
+        let begins = |key: &str| {
+            let turn = s.turn(bot, key, false);
+            s.end(&turn, Outcome::Succeeded);
+            s.settles(&turn).granted
+        };
+        assert!(!begins("early").contains(&two));
+
+        // It is looked at again before anything is said, and what a person starts is theirs.
+        let (its, theirs) = (
+            s.led_run(one, "its"),
+            s.run_in(old[0], "theirs", s.sandbox()).unwrap(),
+        );
+        assert_eq!((s.goes(&its), s.goes(&theirs)), (None, None));
+        let gone = BotChange::Projects {
+            bind: vec![],
+            unbind: vec![s.a],
+        };
+        let back = BotChange::Projects {
+            bind: vec![s.a],
+            unbind: vec![],
+        };
+        s.change("gone", bot, gone).unwrap();
+        assert!(s.goes(&its).is_some());
+        s.change("again", bot, back).unwrap();
+        assert_eq!(s.goes(&its), None);
+        s.set("no", g, WorkItemChange::Allow { days: None })
+            .unwrap();
+        assert!(s.goes(&its).unwrap().contains("not any more"));
+        assert_eq!(s.goes(&theirs), None);
+        let why = view_of(&s, g).scope.unwrap().revoked_reason;
+        assert_eq!(why.as_deref(), Some("withdrawn"));
+        s.ran(theirs, Outcome::Succeeded);
+        assert_eq!(s.lifecycle(old[0]), "open", "it asks");
+        s.set("good", old[0], WorkItemChange::Complete).unwrap();
+        assert!(begins("late").contains(&two));
+    }
+
+    #[test]
+    fn what_is_said_of_a_part_can_only_be_less() {
+        let s = space();
+        let bot = in_both(&s, "lead");
+        let g = s.paid("G", bot);
+        let part = s.inner(g, "part");
+        s.allows("wide", part, &[s.a, s.b], 9).unwrap();
+        let (done, _) = s.wants(bot, part, "alone", &[(s.b, "b1", false)]);
+        assert_eq!(done.granted.len(), 1);
+        s.allows("narrow", g, &[s.a], 9).unwrap();
+        let (done, ids) = s.wants(bot, part, "both", &[(s.a, "a2", false), (s.b, "b2", false)]);
+        assert_eq!((done.granted, done.waiting), (vec![ids[0]], vec![ids[1]]));
+        let run = s.led_run(ids[0], "a2");
+        assert_eq!(s.goes(&run), None);
+        // Nothing said of the part lets it go on once that above it ended.
+        s.set("end", g, WorkItemChange::Allow { days: None })
+            .unwrap();
+        assert!(s.goes(&run).is_some());
+        let (done, _) = s.wants(bot, part, "after", &[(s.a, "a3", false)]);
+        assert_eq!(done.granted, []);
+        // The place of a part counts for all above it.
+        s.allows("two", g, &[s.a], 1).unwrap();
+        let (done, _) = s.wants(bot, part, "full", &[(s.a, "a4", false)]);
+        assert_eq!(done.granted, [], "a2 is not over");
+    }
+
+    #[test]
+    fn what_was_allowed_for_a_goal_ends_with_what_it_was_said_of() {
+        let s = space();
+        let bot = in_both(&s, "lead");
+        let next = in_both(&s, "next");
+        let begins = |goal, key: &str| s.wants(bot, goal, key, &[(s.a, key, false)]).0.granted;
+        let ended = |goal| view_of(&s, goal).scope.and_then(|said| said.revoked_reason);
+
+        let g = s.paid("handed", bot);
+        let part = s.inner(g, "kept");
+        s.allows("g1", g, &[s.a], 9).unwrap();
+        s.hands(part, bot);
+        s.hands(g, next);
+        assert_eq!(s.wants(next, g, "n", &[(s.a, "n", false)]).0.granted, []);
+        // It still is a limit for the part that the first Bot leads on.
+        s.allows("p1", part, &[s.a, s.b], 9).unwrap();
+        let (done, ids) = s.wants(bot, part, "p", &[(s.a, "pa", false), (s.b, "pb", false)]);
+        assert_eq!((done.granted, done.waiting), (vec![ids[0]], vec![ids[1]]));
+
+        let g = s.paid("reworded", bot);
+        s.allows("g2", g, &[s.a], 9).unwrap();
+        let other = Wording {
+            title: Some("something else".into()),
+            ..Wording::default()
+        };
+        s.set("words", g, WorkItemChange::Edit(other)).unwrap();
+        assert!(ended(g).is_some());
+        assert_eq!(begins(g, "reworded1"), []);
+
+        let g = s.paid("refused", bot);
+        s.allows("g3", g, &[s.a], 9).unwrap();
+        let task = begins(g, "refused1")[0];
+        // So that it waits for the user when it is done.
+        let looked_at = Wording {
+            review: Some(true),
+            ..Wording::default()
+        };
+        s.set("look", task, WorkItemChange::Edit(looked_at))
+            .unwrap();
+        s.ran(s.led_run(task, "r1"), Outcome::Succeeded);
+        s.set("bad", task, WorkItemChange::Cancel).unwrap();
+        assert_eq!(ended(g).as_deref(), Some("rejected"));
+
+        let (from, to) = (s.paid("from", bot), s.paid("to", bot));
+        let moves = s.inner(from, "moves");
+        s.allows("g4", from, &[s.a], 1).unwrap();
+        s.allows("g5", moves, &[s.a], 9).unwrap();
+        let own = update(vec![], None, Some(at_most(9.0)));
+        s.set("own", moves, own).unwrap();
+        s.set("move", moves, update(vec![], Some(to), None))
+            .unwrap();
+        assert!(ended(moves).is_some());
+        assert_eq!(begins(moves, "moved1"), []);
+
+        let g = s.paid("not on", bot);
+        s.allows("g6", g, &[s.a, s.b], 9).unwrap();
+        let not_on = BotChange::NotOn {
+            project_id: s.a,
+            choice: codex(),
+        };
+        s.change("less", bot, not_on).unwrap();
+        let (done, ids) = s.wants(bot, g, "no", &[(s.a, "no a", false), (s.b, "no b", false)]);
+        assert_eq!((done.granted, done.waiting), (vec![ids[1]], vec![ids[0]]));
+
+        // A stop of everything suspends it, and it does not come back by itself.
+        let g = s.paid("stopped", bot);
+        s.allows("g7", g, &[s.a], 9).unwrap();
+        let stop = (s.pool).stop(&StoreCaller::Host, "stop", StopScope::Space);
+        let at = block_on(stop).unwrap().at;
+        assert_eq!(ended(g).as_deref(), Some("suspended"));
+        let free = (s.pool).release(&StoreCaller::Host, "go", StopScope::Space, &at, &[]);
+        block_on(free).unwrap();
+        assert_eq!(begins(g, "stopped1"), []);
     }
 
     #[test]
@@ -18820,53 +19134,24 @@ mod graph {
     }
 
     #[test]
-    fn a_goal_that_nobody_split_up_runs_itself_and_only_a_person_accepts_it() {
+    fn a_goal_never_runs_itself_and_only_a_person_accepts_it() {
         let s = space();
         s.coordinator();
         let top = s.goal("Top");
         let own = s.inner(top, "Own");
-        s.runs(own, "r1", Outcome::Failed);
-        s.runs(own, "r2", Outcome::Succeeded);
-        assert_eq!(s.lifecycle(own), "open", "it asks");
-        let card = s.card(own);
-        assert_eq!(card.kind, "review");
-        let done = |key: &str, id: WorkItemId| {
-            block_on(s.pool.answer_task(
-                None,
-                key,
-                id,
-                &WorkItemChange::Complete,
-                &s.card(id).version,
-            ))
-        };
-        done("own", own).unwrap();
-        assert_eq!(s.lifecycle(own), "completed");
-
-        // Split up, it only says whether all of it is there.
-        let other = s.inner(top, "Other");
-        let run = s.run(other, "o1").unwrap();
-        let early = WorkItemDraft {
-            parent_id: Some(other),
-            ..task(&s, "early")
-        };
-        let early = block_on(s.pool.create_work_item(&StoreCaller::Host, &early));
-        assert!(why(early.map(|_| ())).contains("under way"));
-        s.ran(run, Outcome::Succeeded);
-        let part = s.piece(other, "part");
-        assert!(why(s.run(other, "o2").map(|_| ())).contains("split up"));
-        let no = why(s.set("half", other, WorkItemChange::Complete));
+        for goal in [own, s.endless(None, "Endless")] {
+            let key = goal.to_string();
+            assert!(why(s.run(goal, &key).map(|_| ())).contains("does not run itself"));
+        }
+        let part = s.piece(own, "part");
+        let no = why(s.set("half", own, WorkItemChange::Complete));
         assert!(no.contains("still open"), "{no}");
         s.runs(part, "p1", Outcome::Succeeded);
-        assert_eq!(s.lifecycle(part), "completed");
-        assert_eq!(s.lifecycle(other), "open");
+        assert_eq!([part, own].map(|id| s.lifecycle(id)), ["completed", "open"]);
         // It is in the way of the one above until it is over.
         assert!(why(s.set("top", top, WorkItemChange::Complete)).len() > 1);
-        let endless = s.add(&WorkItemDraft {
-            kind: WorkItemKind::Goal,
-            ongoing: true,
-            ..task(&s, "Endless")
-        });
-        assert!(why(s.run(endless, "e1").map(|_| ())).contains("without an end"));
+        s.accepts(own);
+        assert_eq!(s.lifecycle(own), "completed");
     }
 
     #[test]
@@ -19767,11 +20052,7 @@ mod graph {
             "that was allowed as a part of the other"
         );
         assert_eq!(view_of(&s, check).goal_id, Some(endless.to_string()));
-        // Nobody said about the whole that it is good, so a person looks at that first.
-        let no = why(s.set("over", top, WorkItemChange::Complete));
-        let (_, seen) = no.split_once("--seen ").unwrap();
-        let seen = seen.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        block_on((s.pool).answer_task(None, "over", top, &WorkItemChange::Complete, seen)).unwrap();
+        s.accepts(top);
         assert_eq!(
             [top, endless].map(|id| s.lifecycle(id)),
             ["completed", "open"]
@@ -19833,8 +20114,8 @@ mod graph {
             view_of(&s, new[0].parse().unwrap()).goal_id,
             Some(next.to_string())
         );
-        s.runs(goal, "g1", Outcome::Succeeded);
-        s.set("over", goal, WorkItemChange::Complete).unwrap();
+        s.runs(s.piece(goal, "g1"), "g1", Outcome::Succeeded);
+        s.accepts(goal);
         assert_eq!(
             [goal, check].map(|id| s.lifecycle(id)),
             ["completed", "open"]

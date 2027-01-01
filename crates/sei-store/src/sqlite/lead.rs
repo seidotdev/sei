@@ -1,8 +1,8 @@
 //! Another Bot takes over what one has led. The work, its Sessions and what each Bot knows stay as
 //! they are, and no permission of the one before goes along.
 use super::{
-    StoreError, StorePool, bots, duties, graph, patrols, project::NOW, race, results, scope,
-    session,
+    StoreError, StorePool, bots, duties, graph, patrols, project::NOW, race, results, routes,
+    scope, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -185,7 +185,7 @@ pub(super) fn hand_over(
                lead_named=CASE WHEN id=?3 THEN 1 WHEN id IN (SELECT value FROM json_each(?4)) THEN 0 ELSE lead_named END WHERE id=?2"),
             (&to, &one.id, id, &also),
         )?;
-        patrols::revoke(tx, &one.id, "another Bot leads it")?;
+        patrols::revoke(tx, &one.id, routes::HANDED)?;
     }
     duties::changed(tx, id, "which Bot leads it")
 }
@@ -239,15 +239,7 @@ pub(super) fn alone(tx: &Transaction<'_>, id: &str) -> Result<()> {
         (id, &was),
     )?;
     // What it was allowed was allowed as a part of that.
-    let checks = "WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id)
-        SELECT c.id FROM work_items c JOIN down ON c.goal_id=down.id WHERE c.execution_mode='wake_bot'";
-    let checks: Vec<String> = tx
-        .prepare(checks)?
-        .query_map([id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for check in checks {
-        patrols::revoke(tx, &check, "its Goal stands by itself now")?;
-    }
+    routes::forget(tx, id, "its Goal stands by itself now")?;
     duties::changed(tx, &was, "a Goal in it goes on by itself now")?;
     duties::changed(tx, id, "it is no part of another Goal any more")
 }

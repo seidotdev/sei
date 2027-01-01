@@ -1,6 +1,7 @@
 //! Workspaces that nothing gets out of, held by what this system has for that.
 use super::proxy::{outbound, ready, start};
 use super::remote::{paired, there};
+use super::tasks::create;
 use super::terminal::{Used, open};
 use super::*;
 use serde_json::{Value, json};
@@ -916,6 +917,66 @@ fn what_starts_by_itself_is_not_sent_where_you_did_not_let_it() {
     let shown = said(&[&may[..], &["--not-on", "codex"]].concat());
     assert!(shown.contains("asks first"), "{shown}");
     assert!(asks("five").contains("suggested  five"));
+}
+
+#[test]
+fn a_goal_that_you_allowed_begins_what_it_needs_by_itself() {
+    let (dir, project, _log, _service, _up) = ready();
+    let home = dir.path();
+    let said = |args: &[&str]| {
+        let out = sei(home, "hang", args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout) + &text(&out.stderr)
+    };
+    let new = ["bot", "create", "builder", "--specialty", "Builds things."];
+    said(&[&new[..], &["--projects", &project, "--harness", "codex"]].concat());
+    let of = |title: &str| {
+        let all = done(home, &["tasks", "board", "--json"]);
+        let mut all = all.as_array().unwrap().iter();
+        all.find(|t| t["title"] == title).unwrap().clone()
+    };
+    let id = |title: &str| of(title)["id"].as_str().unwrap().to_owned();
+    let ends = |title: &str| {
+        wait_for("the run to end", || {
+            let runs = of(title)["runs"].clone();
+            runs.as_array().unwrap().len() == 1 && !runs[0]["outcome"].is_null()
+        });
+        assert_eq!(of(title)["runs"][0]["outcome"], "completed");
+    };
+    let goal = create(home, &project, &["Ship it", "--kind", "goal"]);
+    let asks = |title: &str, done_when: Option<&str>| {
+        let task = json!({ "project": "demo", "title": title, "goal": goal,
+            "done_when": done_when, "objective": format!("{title} fake:edit") });
+        let task = task.to_string().replace("fake:", "\\u0066ake:");
+        let text = format!("Go on: fake:diary sei_propose_task {task}");
+        said(&["bot", "send", "builder", &text])
+    };
+    let look = said(&["tasks", "lead", &goal, "@builder"]);
+    let seen = look.trim().rsplit(' ').next().unwrap();
+    said(&["tasks", "lead", &goal, "@builder", "--seen", seen]);
+    // Where the work in a sandbox goes is known once a person ran some of it there.
+    assert!(asks("one", Some("It says one.")).contains("suggested  one"));
+    said(&["bot", "proposals", "approve", "builder", &id("one")]);
+    ends("one");
+
+    let may = ["tasks", "allow", &goal, "--days", "2", "--max-open", "5"];
+    assert!(refused(home, &may).contains("budget"));
+    said(&["tasks", "update", &goal, "--budget-usd", "20"]);
+    let shown = said(&may);
+    assert!(
+        shown.contains("without you, 5 at once") && shown.contains("codex/default at http://127"),
+        "{shown}"
+    );
+    assert!(said(&["tasks", "board"]).contains("without you, 5 at once"));
+    assert!(asks("two", Some("It says two.")).contains("started  two"));
+    ends("two");
+    assert_eq!(of("two")["parent_id"], json!(goal));
+    assert!(asks("three", None).contains("suggested  three"));
+    assert!(refused(home, &["tasks", "run", &goal]).contains("does not run itself"));
+
+    let ended = said(&["tasks", "allow", &goal, "--off"]);
+    assert!(ended.contains("you ended that"), "{ended}");
+    assert!(asks("four", Some("It says four.")).contains("suggested  four"));
 }
 
 #[test]

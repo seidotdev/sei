@@ -135,7 +135,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `run.retry` | command | `automation.manage` * | `run_id`, `pass_env?`, `background?` | Try a run that failed once more, exactly as it was |
 | `work_item.schedule` | command | `automation.manage` * | `work_item_id`, and one of `cron`, `every`, `at`, `on` or `off` | Run it by itself. `zone?` goes with `cron` and `at`; `events` and `matches` go with `on`, a channel. `harness?`, `model?`, `effort?`, `workspace_id?` and `pass_env?` are for its runs |
 | `work_item.approve` | command | `automation.manage` * | `work_item_id`, `version?` | Approve a draft or a suggestion, which then starts. `version` is the start of the card's `version`; what somebody outside can still add to needs it |
-| `work_item.allow` | command | `automation.manage` * | `work_item_id`, `days?` | Let a check suggest work by itself for so many days |
+| `work_item.allow` | command | `automation.manage` * | `work_item_id`, `days?`, `projects?`, `on?`, `max_open?` | Let what a check suggests, or what a Goal needs, start by itself for so many days. The last three are for a Goal only |
 | `work_item.complete` | command | `automation.manage` * | `work_item_id`, `version?` | Accept what it delivered. With the `version` of its card, or the `seen` of `review.get` for a Goal, only if nothing changed since |
 | `work_item.cancel` | command | `automation.manage` * | `work_item_id` | End it without a result |
 | `work_item.unwatch` | command | `automation.manage` * | `duty_id` | End something that a Bot looks at later. A Task has these in `waits` |
