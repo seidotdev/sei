@@ -382,8 +382,20 @@ pub(super) fn with_log(
 const MARK: &str = "BEGIN; PRAGMA auto_vacuum=INCREMENTAL; \
                     PRAGMA application_id=0x53454931; COMMIT;";
 
+/// The database is gone, and a copy from before an upgrade may be all that is left of it.
+pub(super) fn only_a_copy(path: &Path) -> StoreError {
+    StoreError::Refused(format!(
+        "the database {} is gone or empty. Its copy from before an upgrade is kept: {}",
+        path.display(),
+        kept_copy(path).display()
+    ))
+}
+
 pub(super) fn open(path: &Path, reserve: u64) -> Result<Connection> {
     let version = inspect(path)?;
+    if version == 0 && kept_copy(path).exists() {
+        return Err(only_a_copy(path));
+    }
     super::pool::private_file(path)?;
     let mut db = with_log(path, |db| {
         if version == 0 {

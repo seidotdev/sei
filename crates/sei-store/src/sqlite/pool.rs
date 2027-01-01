@@ -293,7 +293,9 @@ impl StorePool {
     /// else one of them could be all that is left.
     pub fn drop_copies(home: &Path) -> Result<()> {
         let path = home.join("sei.db");
-        migrate::chosen(&path)?;
+        if migrate::chosen(&path)?.is_none() {
+            return Err(migrate::only_a_copy(&path));
+        }
         migrate::drop_copies(&path)
     }
 

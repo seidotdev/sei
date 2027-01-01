@@ -757,6 +757,19 @@ fn an_upgrade_that_fails_leaves_the_space_and_a_copy_as_they_were() {
     let whole = fs::read(&path).unwrap();
     fs::write(&path, "no database").unwrap();
     assert!(StorePool::drop_copies(&space).is_err());
+    fs::write(&path, "").unwrap();
+    let aside = scratch.join("aside");
+    for gone in [false, true] {
+        if gone {
+            fs::rename(&path, &aside).unwrap();
+        }
+        assert!(StorePool::drop_copies(&space).is_err());
+        // Nor does an empty one begin in its place.
+        let why = StorePool::open(&space).map(drop).unwrap_err().to_string();
+        assert!(why.contains("before-upgrade"), "{why}");
+        assert_eq!(path.exists(), !gone);
+    }
+    fs::rename(&aside, &path).unwrap();
     assert!(copy.exists() && new.exists());
     fs::write(&path, whole).unwrap();
     StorePool::drop_copies(&space).unwrap();
