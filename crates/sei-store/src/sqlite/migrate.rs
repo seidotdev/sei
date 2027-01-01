@@ -67,14 +67,15 @@ fn legacy_needs_batch_proof(db: &Connection, version: i64) -> Result<bool> {
     }
 }
 
-/// A digest of the persisted DDL only. Statistics, root page numbers and user data can change.
+/// A digest of the persisted DDL only. Statistics, root page numbers and user data can change, and
+/// a program that was built from a checkout with other line endings left those in the DDL.
 fn layout(db: &Connection) -> Result<String> {
     let mut objects = db.prepare(
         "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
     )?;
     let mut hash = Sha256::new();
     for sql in objects.query_map([], |row| row.get::<_, String>(0))? {
-        hash.update(sql?.as_bytes());
+        hash.update(sql?.replace("\r\n", "\n"));
         hash.update([0]);
     }
     Ok(format!("{:x}", hash.finalize()))
@@ -1142,12 +1143,16 @@ mod tests {
         let first: String = (INITIAL.split_inclusive('\n'))
             .filter(|line| !line.contains("batch_request_sha256"))
             .collect();
-        for beginning in [INITIAL.to_owned(), first + BATCH_PROOF] {
+        for (beginning, line) in [
+            (INITIAL.to_owned(), "\n"),
+            (first + BATCH_PROOF, "\n"),
+            (INITIAL.to_owned(), "\r\n"),
+        ] {
             for version in 2..DATABASE_VERSION {
                 let mut db = Connection::open_in_memory().unwrap();
-                db.execute_batch(&beginning).unwrap();
+                db.execute_batch(&beginning.replace('\n', line)).unwrap();
                 for step in &LATER[..steps(version)] {
-                    db.execute_batch(step).unwrap();
+                    db.execute_batch(&step.replace('\n', line)).unwrap();
                 }
                 db.pragma_update(None, "user_version", version).unwrap();
                 install_schema(&mut db, version).unwrap_or_else(|e| panic!("{version}: {e}"));
