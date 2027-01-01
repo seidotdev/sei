@@ -10,6 +10,7 @@ use sei_types::{
 use serde_json::{Value, json};
 
 /// Each open part with how it stands, and all else that somebody decides by.
+// shortcut: each part asks for what is above it by itself, under the writer's lock; gather that once if trees of thousands come up.
 fn stand(db: &Connection, root: &str) -> Result<Vec<(Moved, Value)>> {
     const UP: &str = "WITH RECURSIVE up(id) AS (SELECT w.id UNION SELECT coalesce(x.parent_id,x.goal_id) FROM work_items x
         JOIN up ON x.id=up.id WHERE coalesce(x.parent_id,x.goal_id) IS NOT NULL)";

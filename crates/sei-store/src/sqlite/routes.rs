@@ -159,7 +159,7 @@ pub(super) fn begins(
     (bot, project): (&str, &str),
 ) -> Result<Vec<String>> {
     let above = said(db, item)?;
-    if above.iter().any(|said| said.on(project).is_empty()) {
+    if above.iter().any(|said| said.on(project).is_empty()) || !bots::allows(db, bot, project)? {
         return Ok(Vec::new());
     }
     if check {

@@ -212,7 +212,7 @@ A Mac that only wakes for a moment, for example to fetch mail, wakes no Bot. The
 There are three ways, and in each of them the Task keeps its ID, its parts, its Sessions and its run history:
 
 - **Make the Task itself a Goal:** `sei tasks promote <task-id>`, also while it runs. Use it when a Task turns out to be more than one piece of work.
-- **Add a Goal above it:** `sei tasks create --kind goal --from-task <task-id>`. The Goal has its own ID. This is only for a Task that stands alone, and the Goal stands alone too.
+- **Add a Goal above it:** `sei tasks create --kind goal --from-task <task-id>`. The Goal has its own ID. This is only for a Task that stands alone, and the Goal stands alone too. If you had allowed work in it to begin without asking, that ends. If the project keeps results back, this Goal does too, and with it those of the Task, until you share them for the Goal. An agent that runs this is refused.
 - **Put it into a Goal that is there already:** `sei tasks update <task-id> --goal <goal-id>`. It can go on to another Goal later. A Goal goes into another one in the same way.
 
 Sei checks the whole tree, including access, budget, available slots and Session context. If any part does not fit, nothing changes.

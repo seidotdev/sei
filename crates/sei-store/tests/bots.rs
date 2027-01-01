@@ -19638,6 +19638,21 @@ mod graph {
         s.set("less", to, update(vec![], None, Some(at_most(20.0))))
             .unwrap();
         differs("budget");
+        // Nor does anything begin where its Bot does not work.
+        let works = |key: &str, bind: &[ProjectId], unbind: &[ProjectId]| {
+            let (bind, unbind) = (bind.to_vec(), unbind.to_vec());
+            s.change(key, a, BotChange::Projects { bind, unbind })
+                .unwrap();
+            look(whole, moves())
+                .unwrap()
+                .work
+                .remove(0)
+                .then
+                .begins
+                .len()
+        };
+        assert_eq!(works("gone", &[], &[s.a]), 0);
+        assert_eq!(works("back", &[s.a], &[]), 1);
         s.allows("elsewhere only", to, &[s.b], 3).unwrap();
         differs("another project");
         let plan = look(whole, moves()).unwrap();
