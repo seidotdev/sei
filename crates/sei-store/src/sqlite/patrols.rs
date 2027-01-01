@@ -16,7 +16,7 @@ use sei_types::{
     sanitize::canonical_content_sha256,
     store::{
         CheckCounts, CheckRecord, CheckStore, CheckView, FeedCard, Finding, Lane, LastRound,
-        Noticed, Round, RoundEnd, StoreResult, Subject, Timing,
+        Noticed, Round, RoundEnd, Schedule, StoreResult, Subject,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,8 @@ const STALE: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now','-14 days')";
 const BEFORE: usize = 10;
 pub(super) const QUIET: &str = "the user turned down what this check suggested several times in a row, so it suggests nothing for now. Say \
     in your answer what you found; if harm is done before the user reads that, ask them with sei_report_conflict";
+pub(super) const ELSEWHERE: &str = "the Bot that leads this Goal does not work in the project of the check, so nobody would look; \
+     `sei bot bind` lets it, or `sei tasks lead` gives the Goal to another Bot";
 const OPEN: &str =
     "duty_kind='patrol' AND status IN ('watching_batch','awaiting_fulfillment','escalated')";
 
@@ -386,8 +388,24 @@ fn set_aside(tx: &Transaction<'_>, check: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whoever leads the Goal now is the one who looks. What another Bot was allowed stays with that one.
+fn follow(tx: &Transaction<'_>, check: &str) -> Result<()> {
+    let other = tx.execute(
+        &format!(
+            "UPDATE work_items AS w SET owner_agent_id=g.owner_agent_id,updated_at={NOW} FROM work_items g
+             WHERE w.id=? AND w.execution_mode='wake_bot' AND g.id=w.goal_id AND w.owner_agent_id IS NOT g.owner_agent_id"
+        ),
+        [check],
+    )?;
+    match other {
+        0 => Ok(()),
+        _ => revoke(tx, check, routes::HANDED),
+    }
+}
+
 /// Somebody looks now. While they still do, they look once more after that.
 pub(super) fn look(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
+    follow(tx, check)?;
     if let Some(why) = hinders(tx, check)? {
         return Err(StoreError::CannotRun(why));
     }
@@ -669,6 +687,7 @@ pub(super) fn allow(
     if let Some(why) = refused {
         return Err(StoreError::CannotRun(why));
     }
+    follow(tx, id)?;
     revoke(tx, id, "replaced")?;
     // Whoever answered this once is not asked again.
     let mut kept = sources(tx, id)?;
@@ -705,33 +724,17 @@ pub(super) fn revoke(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()>
     Ok(())
 }
 
-/// Whether a crontab only moved to another time of the same days, as often as before.
-fn only_moved(from: &Timing, to: &Timing) -> bool {
-    let (Timing::Cron { expr: a, zone: x }, Timing::Cron { expr: b, zone: y }) = (from, to) else {
-        return from == to;
-    };
-    let (a, b): (Vec<_>, Vec<_>) = (
-        a.split_whitespace().collect(),
-        b.split_whitespace().collect(),
-    );
-    let once = |field: &str| field.bytes().all(|c| c.is_ascii_digit());
-    x == y
-        && a.len() == 5
-        && b.len() == 5
-        && a[2..] == b[2..]
-        && (0..2).all(|i| a[i] == b[i] || (once(a[i]) && once(b[i])))
-}
-
-/// The times of a check were changed. What it may do by itself was allowed for how it was.
+/// The check is to run otherwise than until now. What it may do by itself was allowed for how it was,
+/// another time of the same day included.
 pub(super) fn rescheduled(
     tx: &Transaction<'_>,
     check: &str,
-    from: Option<&Timing>,
-    to: Option<&Timing>,
+    from: Option<&Schedule>,
+    to: Option<&Schedule>,
 ) -> Result<()> {
-    match (from, to) {
-        (Some(from), Some(to)) if only_moved(from, to) => Ok(()),
-        _ => revoke(tx, check, "the check was changed"),
+    match from == to {
+        true => Ok(()),
+        false => revoke(tx, check, "the check was changed"),
     }
 }
 
@@ -771,11 +774,14 @@ pub(super) fn moved(tx: &Transaction<'_>, id: &str, goal: &str) -> Result<bool> 
         return Err(StoreError::CannotRun(why));
     }
     graph::open_goal(tx, goal)?;
-    let lead: Option<String> = tx.query_row(
-        "SELECT iif(o.owner_agent_id IS ?3,n.owner_agent_id,?3) FROM work_items o,work_items n WHERE o.id=?1 AND n.id=?2 AND n.plan_status='ready'",
-        (&check.goal, goal, &check.lead),
-        |r| r.get(0),
-    ).optional()?.flatten();
+    let lead: Option<String> = tx
+        .query_row(
+            "SELECT owner_agent_id FROM work_items WHERE id=? AND plan_status='ready'",
+            [goal],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
     let lead = lead.ok_or(StoreError::CannotRun(
         "that Goal is not approved yet or has no Bot, so nobody would look",
     ))?;
@@ -1163,33 +1169,5 @@ impl CheckStore for StorePool {
         let duty = duty.to_owned();
         self.queued(move |tx| round_over(tx, &duty, seen, &end))
             .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_another_time_of_the_same_days_leaves_a_permission_in_force() {
-        let cron = |expr: &str, zone: &str| Timing::Cron {
-            expr: expr.into(),
-            zone: zone.into(),
-        };
-        let daily = cron("0 9 * * 1-5", "Europe/Paris");
-        for (to, kept) in [
-            (cron("30 10 * * 1-5", "Europe/Paris"), true),
-            (cron("0 9 * * 1-5", "Asia/Tokyo"), false),
-            (cron("0 9 * * *", "Europe/Paris"), false),
-            (cron("0 9,17 * * 1-5", "Europe/Paris"), false),
-            (cron("* 9 * * 1-5", "Europe/Paris"), false),
-            (Timing::Every { seconds: 86400 }, false),
-        ] {
-            assert_eq!(only_moved(&daily, &to), kept, "{to:?}");
-        }
-        assert!(!only_moved(
-            &Timing::Every { seconds: 3600 },
-            &Timing::Every { seconds: 7200 }
-        ));
     }
 }

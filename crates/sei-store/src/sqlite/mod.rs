@@ -1,5 +1,6 @@
 mod attention;
 mod authorization;
+mod automations;
 mod backup;
 mod blob_fs;
 mod bots;

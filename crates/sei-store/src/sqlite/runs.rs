@@ -194,8 +194,9 @@ pub(super) fn create(
             graph::has_place(tx, goal, true)?;
         }
     }
-    // It is led by whoever leads what it is a part of, as long as they work in its project.
-    let above: Option<String> = match &whole {
+    // It is led by whoever leads what it is a part of, as long as they work in its project. A check
+    // is no part of its Goal, and still that one's Bot looks.
+    let above: Option<String> = match whole.as_ref().or(goal_id.as_ref()) {
         Some(whole) => tx.query_row(
             "SELECT owner_agent_id FROM work_items WHERE id=?",
             [whole],
@@ -207,6 +208,9 @@ pub(super) fn create(
         Some(lead) => bots::allows(tx, lead, &project)?,
         None => false,
     };
+    if new.check.is_some() && goal_id.is_some() && !follows {
+        return Err(StoreError::CannotRun(patrols::ELSEWHERE));
+    }
     // What somebody outside wrote stays that in a copy, and waits for a person again.
     let role: Option<String> = match new.copied_from {
         Some(from) => Some(
@@ -246,7 +250,7 @@ pub(super) fn create(
             goal_id,
             role,
             above.filter(|_| follows).unwrap_or(coordinator),
-            !follows,
+            !follows || whole.is_none(),
             project,
             new.title.trim(),
             new.objective,

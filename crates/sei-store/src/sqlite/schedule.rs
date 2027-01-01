@@ -119,6 +119,33 @@ fn cron(expr: &str) -> Result<Cron> {
     })
 }
 
+pub(super) fn zone(name: &str) -> Result<()> {
+    Timestamp::now().in_tz(name).map_err(|_| NO_ZONE)?;
+    Ok(())
+}
+
+/// Whether these times make sense, also if none of them comes any more.
+pub(super) fn valid(when: &Timing) -> Result<()> {
+    match when {
+        Timing::Cron { expr, zone: of } => {
+            cron(expr)?;
+            zone(of)
+        }
+        Timing::Every { seconds } if !(SHORTEST..=LONGEST).contains(seconds) => {
+            Err(StoreError::CannotRun(
+                "the time between two runs is one minute at least, and a year at most",
+            ))
+        }
+        Timing::Once { at } => match at.parse::<Timestamp>() {
+            Ok(_) => Ok(()),
+            Err(_) => Err(StoreError::CannotRun(
+                "that is no time, such as 2027-01-31T09:00:00Z",
+            )),
+        },
+        Timing::Every { .. } | Timing::Event { .. } => Ok(()),
+    }
+}
+
 impl Kept {
     /// The first time after `now`, if there is one.
     fn after(&self, now: Timestamp) -> Result<Option<Timestamp>> {
@@ -250,11 +277,7 @@ pub(super) fn set(
     )?;
     if check {
         let before: Option<Kept> = before.map(|kept| serde_json::from_str(&kept)).transpose()?;
-        let (before, to) = (
-            before.as_ref().map(|k| &k.schedule.when),
-            to.map(|to| &to.when),
-        );
-        patrols::rescheduled(tx, task, before, to)?;
+        patrols::rescheduled(tx, task, before.as_ref().map(|k| &k.schedule), to)?;
     }
     tx.execute(
         "UPDATE work_items SET event_match_key=NULL WHERE id=? AND event_match_key LIKE 'con_%'",
@@ -283,12 +306,8 @@ pub(super) fn set(
             ));
         }
         (Timing::Cron { .. }, _) => ("cron", true),
-        (Timing::Every { seconds }, _) => {
-            if !(SHORTEST..=LONGEST).contains(seconds) {
-                return Err(StoreError::CannotRun(
-                    "the time between two runs is one minute at least, and a year at most",
-                ));
-            }
+        (Timing::Every { .. }, _) => {
+            valid(&schedule.when)?;
             ("interval", true)
         }
         (Timing::Once { .. }, _) => ("once", false),

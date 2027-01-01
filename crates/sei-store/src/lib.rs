@@ -1,5 +1,6 @@
 //! SQLite persistence for a local Sei space.
 pub mod sqlite;
+pub use sei_types::automation::AutomationStore;
 pub use sei_types::store::{
     AttachmentStore, AttentionStore, BlobStore, BotStore, BranchStore, BriefStore, CallStore,
     ChannelStore, CheckStore, CheckpointStore, CommandStore, ControlStore, CorpusStore,

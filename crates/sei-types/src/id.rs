@@ -145,6 +145,7 @@ define_entity_id!(GateId, "gat_");
 define_entity_id!(ConnectorId, "con_");
 define_entity_id!(PluginId, "plg_");
 define_entity_id!(RuleId, "rul_");
+define_entity_id!(TriggerId, "trg_");
 define_entity_id!(FlowId, "flw_");
 define_entity_id!(ButtonId, "btn_");
 define_entity_id!(PanelId, "pnl_");

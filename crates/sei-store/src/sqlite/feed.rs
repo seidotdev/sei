@@ -1,8 +1,8 @@
 //! What waits for a person. A card is read from what is there and never stored, so it can neither
 //! outlive what it stands for nor miss it.
 use super::{
-    Result, StoreError, StorePool, authorization, bots, budget, channels, deliveries, dispatch,
-    duties, estop, evidence, gates, graph, limits,
+    Result, StoreError, StorePool, authorization, automations, bots, budget, channels, deliveries,
+    dispatch, duties, estop, evidence, gates, graph, limits,
     project::{NOW, new_id},
     race, results, review,
     session::{self, OBSERVED},
@@ -119,6 +119,13 @@ fn questions(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         } else if asked["plan"].is_object() {
             let options = vec![option("approve", "Do it", None), option("deny", "No", None)];
             (options, json!({ "plan": asked["plan"] }), 0)
+        } else if asked["automation"].is_object() {
+            let options = vec![
+                option("approve", "Approve this version", None),
+                option("deny", "No", None),
+            ];
+            let rule = automations::card(db, &asked["automation"])?;
+            (options, json!({ "automation": rule }), 0)
         } else if asked["look"].is_object() {
             let options = vec![option("deny", "Put it away", None)];
             (options, json!({ "look": asked["look"] }), 0)

@@ -1,12 +1,12 @@
 //! Bots: where they may work, what they may start without asking, and what a pause stops.
 use futures_lite::future::block_on;
 use sei_store::{
-    AttentionStore, BotStore, BranchStore, CallStore, ChannelStore, CheckStore, DeliveryStore,
-    DeviceStore, DutyStore, EffectStore, FailureStore, FeedStore, FileStore, FlowStore, HostStore,
-    LimitStore, LinkStore, MemoryStore, NoteStore, PanelStore, PluginStore, ProjectStore,
-    PurgeStore, PushStore, QueueStore, RaceStore, RequestStore, ResultStore, ReviewStore,
-    ScopeStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TalkStore, TaskStore,
-    TimelineStore, ToolStore, WorkspaceStore,
+    AttentionStore, AutomationStore, BotStore, BranchStore, CallStore, ChannelStore, CheckStore,
+    DeliveryStore, DeviceStore, DutyStore, EffectStore, FailureStore, FeedStore, FileStore,
+    FlowStore, HostStore, LimitStore, LinkStore, MemoryStore, NoteStore, PanelStore, PluginStore,
+    ProjectStore, PurgeStore, PushStore, QueueStore, RaceStore, RequestStore, ResultStore,
+    ReviewStore, ScopeStore, SearchIndex, SessionStore, StopStore, TakeoverStore, TalkStore,
+    TaskStore, TimelineStore, ToolStore, WorkspaceStore,
     sqlite::{SearchDb, StorePool},
 };
 use sei_types::{
@@ -4257,11 +4257,11 @@ fn a_check_suggests_the_same_work_once_and_no_permission_reaches_back() {
     assert!(!starts());
     s.set("yes2", check, WorkItemChange::Allow { days: Some(30) })
         .unwrap();
-    daily("c2", "30 10 * * 1-5");
-    assert!(starts());
-    daily("c3", "0 9 * * *");
-    assert!(!starts());
-    daily("c4", "30 10 * * 1-5");
+    daily("c2", "0 9 * * 1-5");
+    assert!(starts(), "nothing was changed");
+    daily("c3", "0 10 * * 1-5");
+    assert!(!starts(), "another time of the same days is another check");
+    daily("c4", "0 9 * * 1-5");
     assert!(!starts(), "to put it back does not allow it again");
 
     // The Goal is full, so the rest is left where it was, and is looked at again later.
@@ -18689,21 +18689,21 @@ mod graph {
     use super::*;
 
     impl Space {
-        fn led_by(&self, id: WorkItemId) -> String {
+        pub(super) fn led_by(&self, id: WorkItemId) -> String {
             let sql = "SELECT owner_agent_id FROM work_items WHERE id=?";
             self.db()
                 .query_row(sql, [id.to_string()], |r| r.get(0))
                 .unwrap()
         }
 
-        fn bot(&self, slug: &str) -> AgentId {
+        pub(super) fn bot(&self, slug: &str) -> AgentId {
             let id = self.create(&draft(slug, &[self.a])).unwrap().id;
             self.change(&format!("harness {slug}"), id, BotChange::Choose(codex()))
                 .unwrap();
             id
         }
 
-        fn hands(&self, id: WorkItemId, to: AgentId) -> sei_types::store::HandOver {
+        pub(super) fn hands(&self, id: WorkItemId, to: AgentId) -> sei_types::store::HandOver {
             let plan = block_on(self.pool.led_by(id, to, vec![])).unwrap();
             let (key, seen) = (ulid::Ulid::generate().to_string(), plan.seen.clone());
             self.set(
@@ -18727,7 +18727,7 @@ mod graph {
             })
         }
 
-        fn inner(&self, of: WorkItemId, key: &str) -> WorkItemId {
+        pub(super) fn inner(&self, of: WorkItemId, key: &str) -> WorkItemId {
             self.add(&WorkItemDraft {
                 kind: WorkItemKind::Goal,
                 parent_id: Some(of),
@@ -20817,5 +20817,710 @@ mod graph {
         assert_eq!(go.grant_ref, "project");
         block_on(s.pool.intend(&go)).unwrap();
         assert_eq!([&second, &third].map(|of| status(of)), ["expired"; 2]);
+    }
+}
+
+/// Rules that do something by themselves, and which version of one a person approved.
+mod automations {
+    use super::handed::at_most;
+    use super::*;
+    use sei_types::{
+        automation::{
+            Action, AutomationChange, AutomationChanged, AutomationView, Deed, Each, Rule as Says,
+            Scope, Source, When as Cond,
+        },
+        id::{GateId, TriggerId},
+        schema::RevocationReason,
+    };
+
+    fn at(hour: u32) -> Cond {
+        Cond::At(Timing::Cron {
+            expr: format!("0 {hour} * * *"),
+            zone: "Europe/Paris".into(),
+        })
+    }
+
+    /// It looks for work in the first project, and no more.
+    fn says(s: &Space, bot: AgentId, goal: Option<WorkItemId>) -> Says {
+        Says {
+            name: "Guides".into(),
+            goal_id: goal,
+            bot_id: bot,
+            when: at(9),
+            action: Action::Discover {
+                question: "Are the guides up to date?".into(),
+            },
+            calendar: None,
+            each: None,
+            scope: Scope {
+                reads: [Source::Project(s.a)].into(),
+                creates: [s.a].into(),
+                ..Scope::default()
+            },
+            budget: None,
+            precheck: None,
+        }
+    }
+
+    impl Space {
+        fn ruled(&self, key: &str, to: AutomationChange) -> Answer<AutomationChanged> {
+            self.ruled_as(&StoreCaller::Host, key, to)
+        }
+
+        fn ruled_as(
+            &self,
+            by: &StoreCaller,
+            key: &str,
+            to: AutomationChange,
+        ) -> Answer<AutomationChanged> {
+            block_on(self.pool.change_automation(by, key, &to, &[]))
+        }
+
+        fn drafts(&self, id: Option<TriggerId>, seen: u32, rule: &Says) -> AutomationChanged {
+            let rule = Box::new(rule.clone());
+            let key = ulid::Ulid::generate().to_string();
+            self.ruled(&key, AutomationChange::Write { id, seen, rule })
+                .unwrap()
+        }
+
+        fn says_as(&self, by: &StoreCaller, key: &str, gate: GateId, yes: bool) -> Answer<()> {
+            let answer = GateAnswer {
+                idempotency_key: key.into(),
+                gate_id: gate,
+                approve: yes,
+                note: None,
+                choice: None,
+            };
+            block_on(self.pool.resolve_gate(by, &answer)).map(|_| ())
+        }
+
+        fn approves(&self, card: &AutomationChanged) {
+            let gate = card.gate_id.unwrap();
+            self.says_as(&StoreCaller::Host, &gate.to_string(), gate, true)
+                .unwrap();
+        }
+
+        /// Why version `version` may not do it, or nothing.
+        fn no(&self, id: TriggerId, version: u32, deed: Deed) -> String {
+            let found = block_on(self.pool.automation_lacks(id, version, deed, None));
+            found.unwrap().unwrap_or_default()
+        }
+
+        fn rule(&self, id: TriggerId) -> AutomationView {
+            let all = block_on(self.pool.automations()).unwrap();
+            all.into_iter().find(|one| one.id == id).unwrap()
+        }
+
+        fn lets_begin(&self, key: &str, id: TriggerId, version: u32, days: Option<u32>) {
+            self.ruled(key, AutomationChange::Let { id, version, days })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rule_counts_only_as_it_was_approved_as_a_whole() {
+        let s = space();
+        let bot = s.bot("scout");
+        let goal = s.goal("goal");
+        s.hands(goal, bot);
+        let (make, begin) = (Deed::Create(s.a), Deed::Begin(s.a));
+        let v1 = says(&s, bot, Some(goal));
+        let card = s.drafts(None, 0, &v1);
+        let id = card.id;
+        assert!(s.no(id, 1, make).contains("nobody approved"));
+        assert!(s.rule(id).lacks.unwrap().contains("nobody approved"));
+        let shown = s
+            .cards()
+            .into_iter()
+            .find(|c| c.card_id == card.gate_id.unwrap().to_string());
+        assert_eq!(
+            shown.unwrap().details["automation"]["rule"]["name"],
+            "Guides"
+        );
+        s.approves(&card);
+        assert_eq!(s.no(id, 1, make), "");
+        // To approve it all does not let what it finds begin.
+        assert!(s.no(id, 1, begin).contains("without asking"));
+        s.lets_begin("let 1", id, 1, Some(30));
+        assert_eq!(s.no(id, 1, begin), "");
+        assert_eq!(s.rule(id).begins.len(), 1);
+
+        // Another name, and then another hour of the same days, is another version each time.
+        let named = Says {
+            name: "All guides".into(),
+            ..v1.clone()
+        };
+        let later = Says {
+            when: at(10),
+            ..named.clone()
+        };
+        for (n, next) in [(2, &named), (3, &later)] {
+            let card = s.drafts(Some(id), n - 1, next);
+            assert_eq!(card.version, n);
+            assert_eq!(
+                s.no(id, n - 1, begin),
+                "",
+                "the one before counts until then"
+            );
+            assert!(s.no(id, n, make).contains("another version"));
+            s.approves(&card);
+            assert!(s.no(id, n - 1, make).contains("another version"));
+            assert_eq!(s.no(id, n, make), "");
+            assert!(s.no(id, n, begin).contains("without asking"));
+            assert_eq!(s.rule(id).begins, []);
+            // Also if what was said of the one before were still there.
+            let stray = "INSERT INTO standing_grants SELECT 'grt_'||?2,bot_id,project_id,scope,model,grant_kind,policy_json,
+                granted_by_member,granted_by_device,expires_at,NULL,NULL,NULL,created_at FROM standing_grants
+                WHERE scope=?1 ORDER BY rowid DESC LIMIT 1";
+            (s.db().execute(stray, (id.to_string(), n))).unwrap();
+            assert!(s.no(id, n, begin).contains("without asking"));
+            s.lets_begin(&format!("let {n}"), id, n, Some(30));
+            assert_eq!(s.no(id, n, begin), "");
+        }
+
+        // The same again is no other version, and whoever saw an older one changes nothing.
+        let same = s.drafts(Some(id), 3, &later);
+        assert_eq!((same.version, same.gate_id), (3, None));
+        let rule = Box::new(v1.clone());
+        let stale = AutomationChange::Write {
+            id: Some(id),
+            seen: 2,
+            rule,
+        };
+        assert!(why(s.ruled("stale", stale)).contains("changed since"));
+        // What was taken back stays so, whatever waits for an answer.
+        let waits = s.drafts(Some(id), 3, &v1);
+        s.ruled("off", AutomationChange::Revoke { id, version: 3 })
+            .unwrap();
+        for version in 1..=4 {
+            assert!(s.no(id, version, make).contains("nobody approved"));
+            assert!(s.no(id, version, begin).contains("nobody approved"));
+        }
+        assert_eq!(s.rule(id).draft.unwrap().version, 4);
+        s.approves(&waits);
+        assert!(
+            s.no(id, 4, begin).contains("without asking"),
+            "that was said of another one"
+        );
+        let all = block_on(s.pool.automation_versions(id)).unwrap();
+        let said: Vec<_> = (all.iter().rev())
+            .map(|v| {
+                (
+                    v.version,
+                    v.rule == v1,
+                    v.approvals[0].revoked_reason.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (1, true, Some("replaced")),
+                (2, false, Some("replaced")),
+                (3, false, Some("withdrawn")),
+                (4, true, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_approves_the_version_that_it_shows_or_nothing() {
+        let s = space();
+        let bot = s.bot("scout");
+        let v1 = says(&s, bot, None);
+        let old = s.drafts(None, 0, &v1);
+        let id = old.id;
+        let new = s.drafts(
+            Some(id),
+            1,
+            &Says {
+                when: at(10),
+                ..v1.clone()
+            },
+        );
+        let (old, new) = (old.gate_id.unwrap(), new.gate_id.unwrap());
+        let host = StoreCaller::Host;
+        assert!(s.says_as(&host, "old", old, true).is_err());
+        assert!(s.rule(id).approved.is_none());
+        s.says_as(&host, "no", new, false).unwrap();
+        assert!(s.rule(id).draft.is_none());
+        assert!(
+            s.says_as(&host, "no", new, true).is_err(),
+            "the same key says one thing"
+        );
+        assert!(
+            s.says_as(&host, "yes", new, true).is_err(),
+            "it was answered"
+        );
+        assert!(s.rule(id).approved.is_none());
+        // Who says it all again is asked again, of the same version.
+        let again = s.drafts(Some(id), 2, &Says { when: at(10), ..v1 });
+        assert_eq!(again.version, 2);
+        let gate = again.gate_id.unwrap();
+        s.says_as(&host, "yes2", gate, true).unwrap();
+        s.says_as(&host, "yes2", gate, true).unwrap();
+        assert_eq!(s.rule(id).approved.unwrap().approvals.len(), 1);
+        // A change that is sent twice is made once.
+        let off = || s.ruled("off", AutomationChange::Revoke { id, version: 2 });
+        assert_eq!(off().unwrap(), off().unwrap());
+        let other = AutomationChange::Pause { id };
+        assert!(s.ruled("off", other).is_err());
+        assert!(s.rule(id).paused_at.is_none());
+    }
+
+    #[test]
+    fn to_read_to_make_to_run_and_to_send_are_allowed_each_by_itself() {
+        let s = space();
+        let bot = s.bot("scout");
+        let channel: ConnectorId = "con_01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
+        s.db()
+            .execute(
+                "INSERT INTO connectors(id,kind,auth_ref,created_at) VALUES(?,'slack','x','now')",
+                [channel.to_string()],
+            )
+            .unwrap();
+        let goal = s.goal("goal");
+        let deeds = [
+            Deed::Read(Source::Project(s.a)),
+            Deed::Create(s.a),
+            Deed::Run(s.a),
+            Deed::Send(channel),
+        ];
+        let scopes = [
+            Scope {
+                reads: [Source::Project(s.a)].into(),
+                ..Scope::default()
+            },
+            Scope {
+                creates: [s.a].into(),
+                ..Scope::default()
+            },
+            Scope {
+                runs: [s.a].into(),
+                ..Scope::default()
+            },
+            Scope {
+                sends: [channel].into(),
+                ..Scope::default()
+            },
+        ];
+        let watches = Says {
+            action: Action::Observe {},
+            ..says(&s, bot, Some(goal))
+        };
+        let mut all = Vec::new();
+        for (i, scope) in scopes.into_iter().enumerate() {
+            let card = s.drafts(
+                None,
+                0,
+                &Says {
+                    scope,
+                    ..watches.clone()
+                },
+            );
+            s.approves(&card);
+            for (j, deed) in deeds.iter().enumerate() {
+                assert_eq!(s.no(card.id, 1, *deed).is_empty(), i == j, "{i} {deed:?}");
+            }
+            assert!(!s.no(card.id, 1, Deed::Run(s.b)).is_empty());
+            all.push(card.id);
+        }
+        // What the Goal leaves is less than what was approved of the rule.
+        let budget = Some(at_most(5.0));
+        let limit = WorkItemChange::Update {
+            budget,
+            uses: vec![],
+            not_uses: vec![],
+            share_results: None,
+            depends_on: vec![],
+            not_depends_on: vec![],
+            goal_id: None,
+            max_open: None,
+            max_drafts: None,
+        };
+        s.set("budget", goal, limit).unwrap();
+        let only = |on: Vec<ProjectId>| WorkItemChange::AllowIn {
+            days: 9,
+            projects: on,
+            on: vec![],
+            max_open: None,
+        };
+        s.coordinator();
+        s.set("b", goal, only(vec![s.b])).unwrap();
+        assert!(
+            s.no(all[1], 1, deeds[1])
+                .contains("does not hold for this project")
+        );
+        assert!(
+            s.no(all[2], 1, deeds[2])
+                .contains("does not hold for this project")
+        );
+        assert_eq!(s.no(all[0], 1, deeds[0]), "", "it still reads");
+        s.set("a", goal, only(vec![s.a])).unwrap();
+        assert_eq!(s.no(all[2], 1, deeds[2]), "");
+        // So does what its Bot may do, and the end of the Goal.
+        s.change(
+            "out",
+            bot,
+            BotChange::Projects {
+                bind: vec![],
+                unbind: vec![s.a],
+            },
+        )
+        .unwrap();
+        for i in 0..3 {
+            assert!(
+                s.no(all[i], 1, deeds[i])
+                    .contains("does not work in this project")
+            );
+        }
+        s.change(
+            "in",
+            bot,
+            BotChange::Projects {
+                bind: vec![s.a],
+                unbind: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(s.no(all[2], 1, deeds[2]), "");
+        s.change("rest", bot, BotChange::Pause).unwrap();
+        assert!(s.no(all[2], 1, deeds[2]).contains("paused"));
+        s.change("go", bot, BotChange::Resume).unwrap();
+        let stop = block_on(s.pool.stop(&StoreCaller::Host, "stop", StopScope::Space)).unwrap();
+        assert!(s.no(all[2], 1, deeds[2]).contains("emergency stop"));
+        block_on((s.pool).release(&StoreCaller::Host, "on", StopScope::Space, &stop.at, &[]))
+            .unwrap();
+        s.set("end", goal, WorkItemChange::End).unwrap();
+        for (id, deed) in all.iter().zip(deeds) {
+            assert!(s.no(*id, 1, deed).contains("no such open Goal"));
+        }
+    }
+
+    #[test]
+    fn a_fixed_list_of_objects_grows_by_nothing_but_another_version() {
+        let s = space();
+        let bot = s.bot("scout");
+        let rule = Says {
+            action: Action::Run {
+                project_id: s.a,
+                objective: "Review it".into(),
+                done_when: None,
+            },
+            each: Some(Each {
+                object: "pull_request".into(),
+                most: 3,
+                hours: Some(24),
+            }),
+            scope: Scope {
+                reads: [Source::Project(s.a)].into(),
+                runs: [s.a].into(),
+                objects: Some(["pr/1".to_owned(), "pr/2".to_owned()].into()),
+                ..Scope::default()
+            },
+            ..says(&s, bot, None)
+        };
+        let card = s.drafts(None, 0, &rule);
+        s.approves(&card);
+        let no =
+            |deed, object| block_on(s.pool.automation_lacks(card.id, 1, deed, object)).unwrap();
+        let run = Deed::Run(s.a);
+        assert_eq!(no(run, Some("pr/1")), None);
+        for other in [Some("pr/3"), None] {
+            assert!(no(run, other).unwrap().contains("other objects"));
+        }
+        let read = Deed::Read(Source::Project(s.a));
+        assert_eq!(no(read, None), None, "it has to look first");
+        assert!(no(read, Some("pr/3")).is_some());
+        // A rule that says too little, or that asks what it does not say it reads, is none.
+        let bad = |what: &dyn Fn(&mut Says), says: &str| {
+            let mut rule = rule.clone();
+            what(&mut rule);
+            let key = ulid::Ulid::generate().to_string();
+            let new = AutomationChange::Write {
+                id: None,
+                seen: 0,
+                rule: Box::new(rule),
+            };
+            let told = why(s.ruled(&key, new));
+            assert!(told.contains(says), "{told}");
+        };
+        let event = Cond::At(Timing::Event {
+            channel: "con_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            kinds: vec![],
+            matches: Default::default(),
+        });
+        bad(&|r| r.name = " ".into(), "a name");
+        bad(&|r| r.when = Cond::All(vec![]), "empty");
+        bad(
+            &|r| r.when = Cond::Not(Box::new(event.clone())),
+            "asks a channel",
+        );
+        bad(&|r| r.when = Cond::Any(vec![at(9), at(24)]), "cron");
+        bad(&|r| r.when = Cond::Any(vec![at(9); 64]), "too many");
+        bad(&|r| r.each.as_mut().unwrap().hours = None, "one of the two");
+        bad(&|r| r.scope.runs.clear(), "runs in");
+        assert_eq!(block_on(s.pool.automations()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn whoever_leads_the_goal_looks_and_nobody_else_by_what_was_approved_before() {
+        let s = space();
+        s.coordinator();
+        let (bot, next) = (s.bot("scout"), s.bot("other"));
+        let goal = s.goal("goal");
+        let wrong = Box::new(says(&s, bot, Some(goal)));
+        let new = AutomationChange::Write {
+            id: None,
+            seen: 0,
+            rule: wrong,
+        };
+        assert!(why(s.ruled("wrong", new)).contains("another Bot leads"));
+        s.hands(goal, bot);
+        let card = s.drafts(None, 0, &says(&s, bot, Some(goal)));
+        let id = card.id;
+        // What somebody looks at before handing it over says so if this is approved meanwhile.
+        let before = block_on(s.pool.led_by(goal, next, vec![])).unwrap().seen;
+        s.approves(&card);
+        s.lets_begin("let", id, 1, Some(30));
+        let after = block_on(s.pool.led_by(goal, next, vec![])).unwrap().seen;
+        assert_ne!(before, after);
+        s.hands(goal, next);
+        let make = Deed::Create(s.a);
+        assert!(s.no(id, 1, make).contains("nobody approved"));
+        // The version and its card stay as they were, and it does not come back with the Bot.
+        let kept = &block_on(s.pool.automation_versions(id)).unwrap()[0];
+        assert_eq!(
+            (kept.rule.bot_id, kept.approvals[0].gate_id),
+            (bot, card.gate_id.unwrap())
+        );
+        assert_eq!(
+            kept.approvals[0].revoked_reason.as_deref(),
+            Some("another Bot leads it")
+        );
+        s.hands(goal, bot);
+        assert!(s.no(id, 1, make).contains("nobody approved"));
+        assert!(s.no(id, 1, Deed::Begin(s.a)).contains("nobody approved"));
+        s.hands(goal, next);
+        let card = s.drafts(Some(id), 1, &says(&s, next, Some(goal)));
+        s.approves(&card);
+        assert_eq!(s.no(id, 2, make), "");
+    }
+
+    #[test]
+    fn what_was_let_begin_within_a_goal_does_not_go_on_outside_of_it() {
+        let s = space();
+        let bot = s.coordinator();
+        let (above, other) = (s.goal("above"), s.goal("other"));
+        let goal = s.inner(above, "goal");
+        let to = |goal_id, usd: Option<f64>| WorkItemChange::Update {
+            goal_id,
+            budget: usd.map(at_most),
+            uses: vec![],
+            not_uses: vec![],
+            share_results: None,
+            depends_on: vec![],
+            not_depends_on: vec![],
+            max_open: None,
+            max_drafts: None,
+        };
+        s.set("whole", above, to(None, Some(9.0))).unwrap();
+        s.set("part", goal, to(None, Some(5.0))).unwrap();
+        let only = WorkItemChange::AllowIn {
+            days: 9,
+            projects: vec![],
+            on: vec![],
+            max_open: None,
+        };
+        s.set("only", above, only).unwrap();
+        let card = s.drafts(None, 0, &says(&s, bot, Some(goal)));
+        s.approves(&card);
+        s.lets_begin("let", card.id, 1, Some(30));
+        assert_eq!(s.no(card.id, 1, Deed::Begin(s.a)), "");
+        s.set("there", goal, to(Some(other), None)).unwrap();
+        assert_eq!(s.no(card.id, 1, Deed::Create(s.a)), "");
+        let told = s.no(card.id, 1, Deed::Begin(s.a));
+        assert!(told.contains("without asking"), "{told}");
+    }
+
+    #[test]
+    fn a_copy_is_another_rule_that_nobody_approved_and_an_archived_one_stays_to_be_read() {
+        let s = space();
+        let bot = s.bot("scout");
+        let card = s.drafts(None, 0, &says(&s, bot, None));
+        let (id, make) = (card.id, Deed::Create(s.a));
+        s.approves(&card);
+        s.ruled("rest", AutomationChange::Pause { id }).unwrap();
+        assert!(s.no(id, 1, make).contains("paused"));
+        // A version that is approved meanwhile does not let it go on.
+        let other = Says {
+            when: at(10),
+            ..says(&s, bot, None)
+        };
+        s.approves(&s.drafts(Some(id), 1, &other));
+        assert!(s.no(id, 2, make).contains("paused"));
+        s.ruled("go", AutomationChange::Resume { id }).unwrap();
+        assert_eq!(s.no(id, 2, make), "");
+        let copy = s
+            .ruled("copy", AutomationChange::Copy { id, version: 1 })
+            .unwrap();
+        assert_eq!(
+            copy,
+            s.ruled("copy", AutomationChange::Copy { id, version: 1 })
+                .unwrap()
+        );
+        assert!(copy.id != id && copy.gate_id.is_none());
+        let seen = s.rule(copy.id);
+        assert_eq!(seen.copied_from, Some((id, 1)));
+        assert!(seen.approved.is_none() && seen.draft.unwrap().rule == says(&s, bot, None));
+        assert!(s.no(copy.id, 1, make).contains("nobody approved"));
+        let ask = AutomationChange::Ask {
+            id: copy.id,
+            version: 1,
+        };
+        s.approves(&s.ruled("ask", ask).unwrap());
+        assert_eq!(s.no(copy.id, 1, make), "");
+        s.drafts(Some(id), 2, &says(&s, bot, None));
+        s.ruled("end", AutomationChange::Archive { id }).unwrap();
+        assert!(s.cards().is_empty(), "nobody is asked about it any more");
+        for (key, to) in [
+            ("g", AutomationChange::Resume { id }),
+            ("h", AutomationChange::Ask { id, version: 3 }),
+        ] {
+            assert!(why(s.ruled(key, to)).contains("archived"));
+        }
+        let db = s.db();
+        for sql in [
+            "UPDATE automation_versions SET rule_json='{}'",
+            "DELETE FROM automation_versions",
+            "DELETE FROM automation_approvals",
+            "UPDATE automation_approvals SET revoked_at=NULL,revoked_reason=NULL",
+        ] {
+            assert!(db.execute(sql, []).is_err(), "{sql}");
+        }
+        drop(db);
+        // It is all there when the Space is opened again, and nothing of it ever began anything.
+        let before = block_on(s.pool.automations()).unwrap();
+        let (dir, pool) = (s._dir, s.pool);
+        drop(pool);
+        let pool = StorePool::open(&dir.path().join("space")).unwrap();
+        assert_eq!(block_on(pool.automations()).unwrap(), before);
+        assert_eq!(block_on(pool.automation_versions(id)).unwrap().len(), 3);
+        assert!(block_on(pool.rounds()).unwrap().is_empty());
+        let db = rusqlite::Connection::open(dir.path().join("space/sei.db")).unwrap();
+        let begun = "SELECT (SELECT count(*) FROM runs)+(SELECT count(*) FROM work_items)+(SELECT count(*) FROM coordination_duties)";
+        assert_eq!(db.query_row(begun, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_device_approves_what_it_may_and_that_ends_with_its_access() {
+        let s = space();
+        let bot = s.bot("scout");
+        let whole = block_on(s.pool.space_id()).unwrap();
+        let device = |n: char, may: &[&str]| {
+            let id: DeviceId = format!("dev_01ARZ3NDEKTSV4RRFFQ69G5FA{n}").parse().unwrap();
+            let scopes: Vec<_> = (may.iter())
+                .map(|p| json!({ "permission": p, "target": { "space": whole } }))
+                .collect();
+            let of = serde_json::from_value(json!({ "id": id,
+                "host_id": block_on(s.pool.init_space()).unwrap().host_id, "member_id": "owner",
+                "label": "d", "device_kind": "cli", "endpoint_id": n, "role": "owner",
+                "scopes_json": scopes, "paired_via": "cli_token", "created_at": "now" }));
+            block_on(s.pool.pair_device(of.unwrap())).unwrap();
+            let member_id = "owner".into();
+            (id, StoreCaller::Device { id, member_id })
+        };
+        let run = ["gate.approve", "workspace.write"];
+        let (_, only_runs) = device('V', &run);
+        let (phone, may) = device(
+            'W',
+            &["gate.approve", "workspace.write", "automation.manage"],
+        );
+        let rule = Box::new(says(&s, bot, None));
+        let new = || AutomationChange::Write {
+            id: None,
+            seen: 0,
+            rule: rule.clone(),
+        };
+        assert!(s.ruled_as(&only_runs, "w", new()).is_err());
+        let card = s.ruled_as(&may, "w", new()).unwrap();
+        let gate = card.gate_id.unwrap();
+        assert!(s.says_as(&only_runs, "y", gate, true).is_err());
+        assert!(
+            s.rule(card.id).approved.is_none(),
+            "nothing of that was kept"
+        );
+        s.says_as(&may, "y", gate, true).unwrap();
+        let (id, version) = (card.id, 1);
+        let days = Some(9);
+        let begins = AutomationChange::Let { id, version, days };
+        s.ruled_as(&may, "l", begins).unwrap();
+        assert_eq!(s.no(id, 1, Deed::Begin(s.a)), "");
+        let by = s.rule(id).approved.unwrap();
+        assert_eq!(by.written_by, phone.to_string());
+        assert_eq!(by.approvals[0].device, Some(phone.to_string()));
+        // One card more waits when it loses its access, and that one it cannot answer.
+        let more = s.drafts(None, 0, &says(&s, bot, None)).gate_id.unwrap();
+        block_on(s.pool.revoke_device(phone, RevocationReason::LostDevice)).unwrap();
+        assert!(s.says_as(&may, "m", more, true).is_err());
+        assert!(s.no(id, 1, Deed::Create(s.a)).contains("nobody approved"));
+        let told = s.rule(id);
+        assert!(told.approved.is_none() && told.begins.is_empty());
+    }
+
+    #[test]
+    fn a_check_is_led_by_whoever_leads_its_goal_when_it_is_made_and_when_it_looks() {
+        let s = space();
+        let coordinator = s.coordinator();
+        let (bot, next) = (s.bot("scout"), s.bot("other"));
+        let goal = s.goal("goal");
+        let early = s.check(goal, "early", &["svc:repo:/a"]);
+        assert_eq!(s.led_by(early), coordinator.to_string());
+        s.hands(goal, bot);
+        let late = s.check(goal, "late", &["svc:repo:/b"]);
+        for check in [early, late] {
+            assert_eq!(s.led_by(check), bot.to_string());
+        }
+        // One that an older version of Sei gave to another Bot goes over when it looks next, and
+        // what that one was allowed does not.
+        s.set("yes", late, WorkItemChange::Allow { days: Some(9) })
+            .unwrap();
+        let stray = "UPDATE work_items SET owner_agent_id=?1 WHERE id=?2";
+        (s.db()
+            .execute(stray, [coordinator.to_string(), late.to_string()]))
+        .unwrap();
+        s.set("look", late, WorkItemChange::Look).unwrap();
+        let round = block_on(s.pool.rounds()).unwrap().remove(0);
+        assert_eq!((round.check_id, round.lead), (late, bot));
+        assert!(view_of(&s, late).check.unwrap().starts_until.is_none());
+        // It is looked at once more after that, by whoever leads it then.
+        s.set("again", late, WorkItemChange::Look).unwrap();
+        s.hands(goal, next);
+        let end = RoundEnd::Found(vec![]);
+        block_on(s.pool.round_over(&round.duty_id, [].into(), end)).unwrap();
+        let round = block_on(s.pool.rounds()).unwrap().remove(0);
+        assert_eq!((round.check_id, round.lead), (late, next));
+        // Where that one does not work, nobody looks instead of it.
+        let elsewhere = WorkItemDraft {
+            project_id: s.b,
+            goal_id: Some(goal),
+            objective: Some("Is it up to date?".into()),
+            check: Some(vec![]),
+            ..task(&s, "elsewhere")
+        };
+        let new = block_on(s.pool.create_work_item(&StoreCaller::Host, &elsewhere));
+        assert!(why(new.map(|_| ())).contains("nobody would look"));
+        let last = s.check(goal, "last", &[]);
+        s.change(
+            "out",
+            next,
+            BotChange::Projects {
+                bind: vec![],
+                unbind: vec![s.a],
+            },
+        )
+        .unwrap();
+        assert!(why(s.set("no", last, WorkItemChange::Look)).contains("no longer works"));
+        assert_eq!(s.led_by(last), next.to_string());
     }
 }

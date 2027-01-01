@@ -1,7 +1,7 @@
 //! What a run waits for a person to answer. The question, the run's rest and the answer are each
 //! one transaction, so neither a restart nor a second answer can lose or repeat anything.
 use super::{
-    Result, StoreError, StorePool, authorization, branch, channels, duties, graph,
+    Result, StoreError, StorePool, authorization, automations, branch, channels, duties, graph,
     project::{NOW, new_id},
     repos::governance,
     runs, session, steps, upkeep,
@@ -220,16 +220,18 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         Option<String>,
         bool,
         bool,
+        Option<String>,
     );
-    let (status, run, duty, agent, task, action, conflict, question, stuck, plan, look, adds): Row = tx
+    let (status, run, duty, agent, task, action, conflict, question, stuck, plan, look, adds, rule): Row = tx
         .query_row(
             "SELECT status,payload_json->>'$.run_id',payload_json->>'$.duty_id',agent_id,work_item_id,
                payload_json->>'$.request_sha256' IS NOT NULL,payload_json->'$.conflict',
                COALESCE(payload_json->>'$.requests[0].tool'='question',0),payload_json->>'$.stuck.previous_seq',
                payload_json->'$.plan',payload_json->'$.look' IS NOT NULL,
-               COALESCE(payload_json->>'$.requests[0].tool'='sei_add_repository',0) FROM gates WHERE id=?",
+               COALESCE(payload_json->>'$.requests[0].tool'='sei_add_repository',0),
+               payload_json->'$.automation' FROM gates WHERE id=?",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
         )
         .optional()?
         .ok_or(StoreError::CannotRun("there is no such gate"))?;
@@ -269,6 +271,7 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         stuck.is_some(),
         plan.is_some(),
         look,
+        rule.is_some(),
     ];
     if waiting.into_iter().filter(|w| *w).count() != 1
         || (task.is_none() && (run.is_some() || duty.is_some()))
@@ -312,7 +315,7 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
         let auth = authorization::device_authority(tx, *id, member_id)?;
         auth.require(Permission::WorkspaceManage, GrantTarget::Space(auth.space))?;
     }
-    if said.approve && (stuck.is_some() || plan.is_some()) {
+    if said.approve && (stuck.is_some() || plan.is_some() || rule.is_some()) {
         // It takes what the same takes by name.
         if let StoreCaller::Device { id, member_id } = caller {
             let auth = authorization::device_authority(tx, *id, member_id)?;
@@ -321,6 +324,17 @@ fn answer(tx: &Transaction<'_>, caller: &StoreCaller, said: &GateAnswer) -> Resu
     }
     if let Some(plan) = plan.filter(|_| said.approve) {
         upkeep::carry_out(tx, &id, serde_json::from_str(&plan)?)?;
+    }
+    if let Some(rule) = rule {
+        let rule = serde_json::from_str(&rule)?;
+        let by = match caller {
+            StoreCaller::Device { id, .. } => Some(*id),
+            _ => None,
+        };
+        match said.approve {
+            true => automations::approve(tx, said.gate_id, &rule, by)?,
+            false => automations::deny(tx, &rule)?,
+        }
     }
     if let Some(previous_seq) = stuck.filter(|_| said.approve) {
         let request = ContextReset {

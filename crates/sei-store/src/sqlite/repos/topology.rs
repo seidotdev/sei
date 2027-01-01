@@ -1,5 +1,5 @@
 use crate::sqlite::{
-    Result, StoreError,
+    Result, StoreError, automations,
     project::NOW,
     schedule::{self, STOPPED},
 };
@@ -114,6 +114,7 @@ pub(in crate::sqlite) fn revoke(
 /// channels are looked at when they are about to go out.
 pub(in crate::sqlite) fn take_back(tx: &Transaction<'_>, device: &str) -> Result<()> {
     schedule::stop(tx, schedule::OF_DEVICE, &[device])?;
+    automations::take_back(tx, device)?;
     for sql in [
         // Nor does a check look once more because of what came up before.
         &format!(

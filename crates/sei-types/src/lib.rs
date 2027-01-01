@@ -1,5 +1,6 @@
 //! Shared data contracts for Sei.
 
+pub mod automation;
 pub mod config;
 pub mod envelope;
 pub mod error;

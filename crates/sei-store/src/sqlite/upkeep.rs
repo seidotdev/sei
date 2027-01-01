@@ -354,7 +354,7 @@ pub(super) fn look_into(
     ask(tx, &about, "@sei had something looked into for you", look)
 }
 
-fn ask(
+pub(super) fn ask(
     tx: &Transaction<'_>,
     agent: &str,
     title: &str,

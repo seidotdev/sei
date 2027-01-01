@@ -105,8 +105,27 @@ fn beyond(
     let goal: Option<String> = db
         .prepare_cached("SELECT goal_id FROM work_items WHERE id=?")?
         .query_row([task], |r| r.get(0))?;
-    let goal = goal.unwrap_or_default();
-    for above in said(db, task)? {
+    past_all(db, task, &goal.unwrap_or_default(), project, choice)
+}
+
+/// The same of what begins for `goal` and is no Task yet.
+pub(super) fn past(
+    db: &Connection,
+    goal: &str,
+    project: &str,
+    choice: Option<&Choice>,
+) -> Result<Option<String>> {
+    past_all(db, goal, goal, project, choice)
+}
+
+fn past_all(
+    db: &Connection,
+    item: &str,
+    goal: &str,
+    project: &str,
+    choice: Option<&Choice>,
+) -> Result<Option<String>> {
+    for above in said(db, item)? {
         let on = above.on(project);
         let fits = match choice {
             Some(choice) => on.iter().any(|route| route.choice == *choice),
@@ -119,7 +138,7 @@ fn beyond(
                  WHERE w.kind='task' AND w.granted_by IS NOT NULL AND w.id<>?2 AND {}",
                 graph::UNDONE
             ))?
-            .query_row([&above.goal, task], |r| r.get(0))?;
+            .query_row([&above.goal, item], |r| r.get(0))?;
         // Not which one: whoever reads this may not see that.
         let of = match above.goal == goal {
             true => "its Goal",
@@ -369,7 +388,7 @@ fn revoke(tx: &Transaction<'_>, root: &str, why: &str, which: &str) -> Result<()
         &format!(
             "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?2 WHERE revoked_at IS NULL AND {which} AND scope IN (
                WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id OR (c.goal_id=down.id AND c.execution_mode='wake_bot'))
-               SELECT id FROM down)"
+               SELECT id FROM down UNION SELECT v.automation_id FROM automation_versions v JOIN down ON v.looks_for=down.id)"
         ),
         (root, why),
     )?;

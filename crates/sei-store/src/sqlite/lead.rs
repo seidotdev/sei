@@ -1,8 +1,8 @@
 //! Another Bot takes over what one has led. The work, its Sessions and what each Bot knows stay as
 //! they are, and no permission of the one before goes along.
 use super::{
-    StoreError, StorePool, bots, duties, graph, patrols, project::NOW, race, results, routes,
-    scope, session,
+    StoreError, StorePool, automations, bots, duties, graph, patrols, project::NOW, race, results,
+    routes, scope, session,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
@@ -68,6 +68,8 @@ fn plan(db: &Connection, id: &str, to: AgentId, also: &[WorkItemId]) -> Result<H
                AND EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.agent_id=g.agent_id AND r.outcome IS NULL))),
            json_array(w.owner_agent_id,w.parent_id,w.project_id,w.lead_named,w.lifecycle,w.trigger_kind,
              (SELECT json_group_array(g.id) FROM (SELECT id FROM standing_grants WHERE scope=w.id AND revoked_at IS NULL ORDER BY id) g),
+             (SELECT json_group_array(p.gate_id) FROM (SELECT p.gate_id FROM automation_versions v JOIN automation_approvals p
+                ON p.automation_id=v.automation_id AND p.version=v.version WHERE v.looks_for=w.id AND p.revoked_at IS NULL ORDER BY p.gate_id) p),
              (SELECT json_group_array(r.id||'/'||r.attempt_no) FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL),
              (SELECT json_array(count(*),sum(r.attempt_no)) FROM runs r WHERE r.task_id=w.id),
              (SELECT json_group_array(g.id||g.status) FROM (SELECT id,status FROM gates WHERE work_item_id=w.id AND status IN ('pending','approved') ORDER BY id) g),
@@ -186,6 +188,7 @@ pub(super) fn hand_over(
             (&to, &one.id, id, &also),
         )?;
         patrols::revoke(tx, &one.id, routes::HANDED)?;
+        automations::handed(tx, &one.id)?;
     }
     duties::changed(tx, id, "which Bot leads it")
 }
