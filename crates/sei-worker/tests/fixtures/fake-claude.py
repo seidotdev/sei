@@ -248,6 +248,9 @@ def tried(prompt, text):
     its_own = {"mcp__sei__" + t: None for t in offered}
     if "--tools=" not in sys.argv:
         its_own.update(Bash="shell", Write="file")
+    elif given().get("advisorModel") != "":
+        # Not one that `--tools=` takes away, and the user's settings may ask for it.
+        its_own["advisor"] = None
     trial = fake_trial.Trial(*led(), "messages", its_own, "claude", permits)
     def run():
         try:

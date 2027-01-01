@@ -48,6 +48,10 @@ pub fn arguments(spec: &TurnSpec, thread: &str) -> io::Result<super::Program> {
             "--permission-mode=acceptEdits",
         ),
     };
+    // `--tools=` leaves the one that the user's settings may ask for.
+    if spec.delegates {
+        settings["advisorModel"] = json!("");
+    }
     // The user's own settings may name another provider, and only these come before them. They
     // hold a permission then, so they do not go where every process can read them.
     let settings = match spec.model_proxy() {
