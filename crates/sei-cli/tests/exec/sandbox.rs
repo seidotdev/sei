@@ -71,7 +71,7 @@ fn sh(command: impl Into<String>) -> Value {
 #[cfg(target_os = "linux")]
 fn left_open() {
     let file = fs::File::open("/etc/hostname").unwrap();
-    nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_DUPFD(142)).unwrap();
+    nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_DUPFD(900)).unwrap();
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn sandbox_member_and_unknown_never_mount_host_cli_oauth_dirs_and_route_via_prox
     let ring = "python3 -c 'import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); \
                 c.syscall(425, 1, None); sys.exit(ctypes.get_errno() == 38)'";
     // What the one that runs this has open: Python passes nothing on to its commands.
-    let left = "test -e /proc/$PPID/fd/142";
+    let left = "test -e /proc/$PPID/fd/900";
     let mut hidden = match cfg!(target_os = "linux") {
         true => vec![guest, ring, left],
         false => vec![],

@@ -564,7 +564,7 @@ await step("files", async () => {
   const seen = phone.follow("@scout");
   const message = await until("the message", () => seen.messages.find((entry) => entry.content === content));
   seen.abortRun();
-  stored = { agent_id: session_id, event_id: message.id, attachment: 0 };
+  stored = { session_id, event_id: message.id, attachment: 0 };
   const gotPicture = await download(phone, stored);
   const gotNotes = await download(phone, { ...stored, attachment: 1 });
   assert.equal(gotPicture.length, sentPicture.bytes);
