@@ -395,8 +395,9 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `update.approve` | command | `system.control` * | `version?`, `agree?`, `from?` | Let the one that is `ready` take over within 10 minutes. The answer names its `program`; run `daemon upgrade` with that |
 | `update.set` | command | `system.control` * | `policy?`, `days?`, `channel?` | Choose what this Space does by itself |
 | `update.told` | command | `system.control` * |  | The `notice` of `update.status` was shown to the Owner. It does not look before |
-| `worker.list` | query | `system.control` * |  | The machines that run Sessions |
+| `worker.list` | query | `system.control` * |  | The machines that run Sessions. `update` says how far a change of its version of Sei is |
 | `worker.drain` | command | `system.control` * | `worker`, `undo?` | Give one no more turns |
+| `worker.update` | command | `system.control` * | `worker?` | Have it, or all that allow it, take the version of Sei that this Space has. It goes on after the answer |
 | `worker.remove` | command | `system.control` * | `worker`, `force?` | Let it go |
 | `provider.list` | query | `daemon.read` * |  | The coding CLIs and whether they are installed |
 | `provider.check_updates` | query | `daemon.manage` * |  | Whether there are newer ones |

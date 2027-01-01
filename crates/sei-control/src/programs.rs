@@ -572,6 +572,22 @@ fn lock(all: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Have `home` use this program, if what it uses is older or cannot be told.
+pub(crate) fn no_older(home: &Path) -> Result<(), SeiError> {
+    let version = |record: Record| crate::update::Version::read(&record.now.version);
+    match read(home).ok().flatten().and_then(version) >= Some(crate::update::Version::own()) {
+        true => Ok(()),
+        false => choose(home),
+    }
+}
+
+/// The one that is used now, and its build.
+pub(crate) fn now(home: &Path) -> Result<(Chosen, String), SeiError> {
+    let record = read(home)?.ok_or_else(|| no("it is not written down which version is used"))?;
+    let build = build(&record.now)?;
+    Ok((record.now, build))
+}
+
 /// Keep a copy of the program `from` in `all`, for the Space of the mark `id`.
 pub fn add(all: &Path, from: &Path, version: &str, launch: u32, id: &str) -> io::Result<Chosen> {
     let _all = lock(all)?;

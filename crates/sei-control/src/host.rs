@@ -2,7 +2,9 @@
 //! as a device that may do nothing else, and does what [`Ask`] lists. All it has is in one
 //! directory: its key, sandboxes with copies of checkouts, and the Workers that work in them.
 //! Models and services are reached through the Space, which keeps every credential.
+use crate::update::Side;
 use crate::{
+    daemon::there::{Here, Met},
     provider::Providers,
     remote::{Ask, Captured, Copied, Held, Make, Said, Shown, blocking, digest},
     worker::{Post, STOP_GRACE, command},
@@ -126,6 +128,17 @@ struct Machine {
     hooks: sei_worker::hooks::Running,
     /// The connection there is now.
     space: Mutex<Option<Opener>>,
+    here: Here,
+    /// Another version is to go on.
+    leaves: watch::Sender<bool>,
+}
+
+/// How it ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    Stopped,
+    /// Another version was chosen, which goes on once this is started again.
+    Changed,
 }
 
 fn no(why: impl Into<String>) -> io::Error {
@@ -137,12 +150,14 @@ fn private(dir: &Path) -> io::Result<()> {
 }
 
 /// Serve the Space that this machine is paired with, for as long as `stop` does not resolve.
+/// `launched`: by [`crate::daemon::there::launch`].
 pub async fn run(
     state: &Path,
     turns: Option<u32>,
     share: Share,
+    launched: bool,
     stop: impl Future<Output = ()>,
-) -> io::Result<()> {
+) -> io::Result<End> {
     if cfg!(windows) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -177,19 +192,38 @@ pub async fn run(
         changing: Default::default(),
         hooks: Default::default(),
         space: Mutex::default(),
+        here: Here::new(&state, launched)?,
+        leaves: watch::channel(false).0,
         state,
     });
     let _ = fs::remove_file(machine.state.join(PROXY));
     let requests = UnixListener::bind(machine.state.join(PROXY))?;
-    let serving = tokio::spawn(forward(machine.clone(), requests));
-    tokio::select! {
-        () = stop => {}
-        why = connect(&machine) => return Err(why),
-        () = brake(&machine) => {}
+    // What a new version has to be able to do before it is one that works here.
+    if machine.here.tries()
+        && let Some(why) = machine.look().await?.refused
+    {
+        return Err(no(why));
     }
+    let wanted = std::env::var(crate::daemon::CRASH).ok();
+    if crate::daemon::meant(wanted.as_deref(), "works") {
+        std::process::exit(99);
+    }
+    machine.here.good()?;
+    if crate::daemon::meant(wanted.as_deref(), "alone") {
+        stop.await;
+        return Ok(End::Stopped);
+    }
+    let serving = tokio::spawn(forward(machine.clone(), requests));
+    let mut leaves = machine.leaves.subscribe();
+    let end = tokio::select! {
+        () = stop => End::Stopped,
+        why = connect(&machine) => return Err(why),
+        () = brake(&machine) => End::Stopped,
+        _ = leaves.wait_for(|leaves| *leaves) => End::Changed,
+    };
     serving.abort();
     machine.hooks.stop_all().await;
-    Ok(())
+    Ok(end)
 }
 
 /// Stay connected. Returns why it does not make sense any more.
@@ -325,6 +359,13 @@ async fn serve(machine: Arc<Machine>, known: Arc<Known>, mut stream: Stream) {
     }
     match after {
         None => {}
+        Some(After::Leave) => {
+            let _ = stream.shutdown().await;
+            // The answer goes first. If it does not get there, the Space asks what is here now.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            machine.leaves.send_replace(true);
+            return;
+        }
         Some(After::Send(mut file)) => drop(tokio::io::copy(&mut file, &mut stream).await),
         Some(After::Pipe(worker, (mut from, mut to))) => {
             let (mut read, mut write) = tokio::io::split(stream);
@@ -350,6 +391,8 @@ async fn serve(machine: Arc<Machine>, known: Arc<Known>, mut stream: Stream) {
 
 /// What follows an answer.
 enum After {
+    /// End, for another version.
+    Leave,
     Send(tokio::fs::File),
     Pipe(Arc<Worker>, Stdio),
     Join(Arc<Worker>, UnixStream),
@@ -371,13 +414,42 @@ impl Machine {
     ) -> io::Result<Value> {
         let done = json!({});
         Ok(match ask {
-            Ask::Look { space } => {
+            Ask::Look { space, side } => {
                 // It moved, or has another address now.
                 spaces::learn(&self.state, known, &space)?;
-                json!(self.look().await?)
+                let mut facts = self.look().await?;
+                facts.updates = self.here.says(known).await;
+                match self.here.meets(known, &side).await? {
+                    Met::Well => {}
+                    Met::Not(why) => facts.refused = facts.refused.or(Some(why)),
+                    Met::Back(why) => {
+                        facts.refused = Some(why);
+                        *after = Some(After::Leave);
+                    }
+                }
+                json!(facts)
             }
-            Ask::Room => json!({ "free_bytes": self.free()? }),
-            Ask::List => json!(self.held()?),
+            Ask::Prepare { build } => json!(self.here.prepare(known, &build).await),
+            Ask::Change { build } => {
+                self.here.may_change(known, &build).await?;
+                let _one = self.changing.lock().await;
+                for id in self.held()?.workers {
+                    if !self.stop(&id, Vec::new()).await {
+                        return Err(no("a Worker there does not end"));
+                    }
+                }
+                self.here.change(known, &build)?;
+                *after = Some(After::Leave);
+                done
+            }
+            Ask::Room => {
+                json!({ "free_bytes": self.free()?, "updates": self.here.says(known).await })
+            }
+            Ask::List => {
+                // The Space understood what this said, and goes on with it.
+                self.here.confirmed()?;
+                json!(self.held()?)
+            }
             Ask::Print { program } => {
                 let space = self.state.clone();
                 json!(
@@ -507,7 +579,9 @@ impl Machine {
                 "opencode" => providers.opencode(told.as_ref()),
                 _ => providers.ready(name, told.as_ref()).await,
             };
-            if let Ok(path) = found {
+            if let Ok(path) = found
+                && !self.here.barred(name)
+            {
                 harnesses.insert(name.to_owned(), path.to_string_lossy().into_owned());
             }
         }
@@ -521,8 +595,16 @@ impl Machine {
         let memory = memory.unwrap_or(0) * 1024;
         let cpus =
             std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
+        let Side {
+            version,
+            build,
+            protocol,
+        } = Side::own();
         Ok(HostFacts {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version,
+            build,
+            protocol,
+            updates: Default::default(),
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
             cpus: self.share.cpus.map_or(cpus, |most| most.min(cpus)),
@@ -885,6 +967,8 @@ async fn a_file_goes_on_from_where_it_was_and_counts_only_when_it_is_right() {
         changing: Default::default(),
         hooks: Default::default(),
         space: Mutex::default(),
+        here: Here::new(dir.path(), false).unwrap(),
+        leaves: watch::channel(false).0,
         state: dir.path().to_owned(),
     });
     let known: Known = serde_json::from_value(json!({ "name": "", "device_key": "" })).unwrap();

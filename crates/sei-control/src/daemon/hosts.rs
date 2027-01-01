@@ -1,8 +1,9 @@
 //! The machines that run Sessions for this Space. Each connects by itself, as a device that can
 //! do nothing else. What it is asked for, and how files get there, is in [`crate::remote`].
-use super::*;
+use super::{updates::fleet, *};
 use crate::interaction::invalid;
 use crate::remote::{Ask, Copy, Held as There, Remote, Wins, ask_over, parsed};
+use crate::update::Side;
 use sei_link::streams::{self, Stream};
 use sei_store::{HostStore, WorkspaceStore};
 use sei_types::{
@@ -13,26 +14,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// How often what a machine has is compared with what it still needs.
 const TIDY: Duration = Duration::from_secs(600);
-/// How often it is asked for the room it has.
-const ROOM: Duration = Duration::from_secs(60);
 
 /// Work with the machine that connected as `device` until it leaves.
 pub(super) async fn serve(shared: Arc<Shared>, opener: streams::Opener, device: DeviceId) {
     match meet(&shared, &opener, device).await {
         Err(e) => crate::log!("sei: a Worker that connected cannot be used: {e}"),
-        Ok((host, name)) => {
+        Ok((host, name, mut seen)) => {
             let mut moved = shared.hosts.moved.subscribe();
             let mut tidied = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     () = opener.closed() => break,
                     _ = moved.changed() => {}
-                    () = tokio::time::sleep(ROOM) => {
-                        if let Ok((said, _)) = ask_over(&opener, &Ask::Room).await
-                            && let Some(free) = said["free_bytes"].as_u64()
-                            && matches!(shared.store.host_room(host, free).await, Ok(true))
-                        {
-                            look_again(&shared).await;
+                    () = tokio::time::sleep(shared.updates.every()) => {
+                        if let Err(e) = again(&shared, &opener, (device, host), &mut seen).await {
+                            crate::log!("sei: what {name} can do now was not learned: {e}");
                         }
                         if tidied.elapsed() < TIDY {
                             continue;
@@ -81,26 +77,74 @@ pub(super) async fn forward(space: &Path, mut stream: Stream) {
     }
 }
 
+/// What a machine said of itself last, and what that came to, which is noted.
+struct Seen {
+    said: HostFacts,
+    noted: HostFacts,
+}
+
+fn failed(e: SeiError) -> io::Error {
+    io::Error::other(e.message)
+}
+
+async fn look(
+    shared: &Arc<Shared>,
+    opener: &streams::Opener,
+    device: DeviceId,
+) -> io::Result<HostFacts> {
+    let space = network::greeting(shared, device).await.map_err(failed)?;
+    let side = Side::own();
+    let (said, _) = ask_over(opener, &Ask::Look { space, side }).await?;
+    let mut said: HostFacts = parsed(said)?;
+    said.window_secs = u32::try_from(shared.away().as_secs()).unwrap_or(u32::MAX);
+    if said.os != "linux" && !cfg!(debug_assertions) {
+        said.refused = Some("only Linux machines can run Sessions for another one now".into());
+    }
+    Ok(said)
+}
+
+/// What it has may have changed, and what is known about its version.
+async fn again(
+    shared: &Arc<Shared>,
+    opener: &streams::Opener,
+    (device, host): (DeviceId, HostId),
+    seen: &mut Seen,
+) -> io::Result<()> {
+    if fleet::leaves(&shared.updates, host) {
+        return Ok(());
+    }
+    if seen.noted.refused.is_some() {
+        seen.said = look(shared, opener, device).await?;
+    } else {
+        let (room, _) = ask_over(opener, &Ask::Room).await?;
+        if let Some(free) = room["free_bytes"].as_u64() {
+            seen.said.free_bytes = free;
+            if (shared.store.host_room(host, free).await).map_err(failed)? {
+                look_again(shared).await;
+            }
+        }
+        seen.said.updates = serde_json::from_value(room["updates"].clone()).unwrap_or_default();
+    }
+    let facts = fleet::judge(&shared.updates, &seen.said);
+    // The room alone is noted above, when it makes a difference.
+    seen.noted.free_bytes = facts.free_bytes;
+    if facts == seen.noted || !opener.is_open() || fleet::leaves(&shared.updates, host) {
+        return Ok(());
+    }
+    shared.hosts.does(host, facts.harnesses.clone());
+    shared.store.host_up(device, &facts).await.map_err(failed)?;
+    seen.noted = facts;
+    look_again(shared).await;
+    Ok(())
+}
+
 async fn meet(
     shared: &Arc<Shared>,
     opener: &streams::Opener,
     device: DeviceId,
-) -> io::Result<(HostId, String)> {
-    let failed = |e: SeiError| io::Error::other(e.message);
-    let space = network::greeting(shared, device).await.map_err(failed)?;
-    let (facts, _) = ask_over(opener, &Ask::Look { space }).await?;
-    let mut facts: HostFacts = parsed(facts)?;
-    facts.window_secs = u32::try_from(shared.away().as_secs()).unwrap_or(u32::MAX);
-    let own = env!("CARGO_PKG_VERSION");
-    if facts.os != "linux" && !cfg!(debug_assertions) {
-        facts.refused = Some("only Linux machines can run Sessions for another one now".into());
-    }
-    if facts.version != own {
-        facts.refused = Some(format!(
-            "it has Sei {}, and this Space has {own}; install the same there",
-            facts.version
-        ));
-    }
+) -> io::Result<(HostId, String, Seen)> {
+    let said = look(shared, opener, device).await?;
+    let mut facts = fleet::judge(&shared.updates, &said);
     // It gets nothing new until what it still had is settled.
     let refused = facts.refused.clone();
     facts.refused = Some(refused.clone().unwrap_or_else(|| "just connected".into()));
@@ -118,11 +162,12 @@ async fn meet(
     }
     shared.store.host_up(device, &facts).await.map_err(failed)?;
     look_again(shared).await;
-    Ok((host, name))
+    let noted = facts;
+    Ok((host, name, Seen { said, noted }))
 }
 
 /// Have what waits for a machine tried again.
-async fn look_again(shared: &Arc<Shared>) {
+pub(super) async fn look_again(shared: &Arc<Shared>) {
     shared.update(|life| life.resting = true);
     shared.alarm.notify_one();
     queue::pump_all(shared).await;
@@ -296,7 +341,7 @@ impl Shared {
         self.window * 5
     }
 
-    fn remote(&self, host: HostId) -> Remote {
+    pub(super) fn remote(&self, host: HostId) -> Remote {
         Remote {
             hosts: self.hosts.clone(),
             host,
@@ -382,7 +427,29 @@ pub(super) async fn chosen(view: &Shared, params: &Value) -> Result<Option<HostI
 }
 
 pub(super) async fn list(view: &View) -> Result<Value, SeiError> {
-    Ok(json!({ "workers": view.store.hosts().await? }))
+    let mut steps = fleet::steps(&view.updates);
+    let all = view.store.hosts().await?.into_iter().map(|host| {
+        let step = (host.host_id).and_then(|id| steps.remove(&id.to_string()));
+        let mut host = json!(host);
+        host["update"] = json!(step);
+        host
+    });
+    Ok(json!({ "workers": all.collect::<Vec<_>>() }))
+}
+
+/// Have a machine, or all that can, take the version of this Space. That goes on after the answer.
+pub(super) async fn update(view: &View, params: &Value) -> Result<Value, SeiError> {
+    let only = match params["worker"].is_null() {
+        true => None,
+        false => Some(named(view, params).await?),
+    };
+    if only.as_ref().is_some_and(|host| host.here) {
+        return Err(invalid(
+            "this is the Space's own machine; `sei update apply` changes its version",
+        ));
+    }
+    fleet::wanted(view, only).await?;
+    list(view).await
 }
 
 async fn named(view: &Shared, params: &Value) -> Result<HostView, SeiError> {
@@ -398,6 +465,7 @@ pub(super) async fn drain(view: &View, params: &Value) -> Result<Value, SeiError
     let on = params["undo"] != true;
     let id = host.host_id.expect("just named");
     view.store.drain(id, on).await?;
+    fleet::drained(&view.updates, id)?;
     look_again(view).await;
     Ok(json!({ "worker": named(view, &json!({ "worker": id })).await? }))
 }

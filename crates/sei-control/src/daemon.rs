@@ -95,6 +95,7 @@ pub(crate) use hosts::Elsewhere;
 pub(crate) use panels::Taker;
 pub(crate) use peers::{CERTIFICATE, will_answer};
 pub(crate) use tools::Desk;
+pub use updates::there;
 
 /// How long a cold-started daemon waits for its launcher's first connection.
 // The launcher connects within milliseconds of a measured cold start; this covers slow disks.
@@ -542,7 +543,8 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
         | "tools.remove"
         | "worker.drain"
         | "worker.list"
-        | "worker.remove" => (SystemControl, About::Space),
+        | "worker.remove"
+        | "worker.update" => (SystemControl, About::Space),
         "agent.purge" | "bot.erase_file" | "diary.erase_event" | "project.erase_file" => {
             (HistoryPurge, About::Space)
         }
@@ -906,15 +908,19 @@ pub use updates::{mend, mend_every};
 
 /// End here as a program does that fails, if a test wants that of this very build.
 fn crash(ambient: &std::collections::HashMap<String, String>, at: &str) {
-    if let Some(wanted) = ambient
-        .get("SEI_TEST_CRASH")
-        .filter(|_| cfg!(debug_assertions))
-        && let Some((point, build)) = wanted.split_once(' ')
-        && point == at
-        && crate::programs::own_build() == Some(build)
-    {
+    if meant(ambient.get(CRASH).map(String::as_str), at) {
         std::process::exit(99);
     }
+}
+
+pub(crate) const CRASH: &str = "SEI_TEST_CRASH";
+
+/// Whether a test wants something of this very build at this point.
+pub(crate) fn meant(wanted: Option<&str>, at: &str) -> bool {
+    let wanted = wanted.filter(|_| cfg!(debug_assertions));
+    wanted.and_then(|wanted| wanted.split_once(' '))
+        == crate::programs::own_build().map(|build| (at, build))
+        && wanted.is_some()
 }
 
 /// Open the store. A successor waits for the daemon before it to let go of the writer lock;
@@ -3468,6 +3474,7 @@ async fn handle(
         "device.list" => network::list(shared).await,
         "worker.list" => hosts::list(shared).await,
         "worker.drain" => hosts::drain(shared, params).await,
+        "worker.update" => hosts::update(shared, params).await,
         "worker.remove" => hosts::remove(shared, params).await,
         "session.move" => hosts::move_session(shared, params).await,
         "surface.open" => terminal::open(shared, params).await,

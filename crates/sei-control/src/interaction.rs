@@ -548,6 +548,7 @@ const COMMANDS: &[&str] = &[
     "work_item.update",
     "worker.drain",
     "worker.remove",
+    "worker.update",
     "workspace.approve_hooks",
     "workspace.archive",
     "workspace.create",

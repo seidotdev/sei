@@ -81,6 +81,63 @@ struct About {
     /// What it asks for that the one before did not have, each in words. A person has to agree.
     #[serde(default)]
     needs: Vec<String>,
+    /// Which Spaces and Workers were tried together, as [`Pairs`].
+    #[serde(default)]
+    works_with: Value,
+}
+
+/// How pairs are written down. Of any other format nothing is taken.
+const PAIRS: u32 = 1;
+
+#[derive(Deserialize)]
+struct Pairs {
+    format: u32,
+    pairs: Vec<Pair>,
+}
+
+/// A build that has a Space and one that runs its Sessions on another machine, and what came of
+/// trying exactly that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Pair {
+    pub space: String,
+    pub worker: String,
+    pub works: bool,
+    /// The harnesses that it was tried with.
+    #[serde(default)]
+    pub does: Vec<String>,
+    /// From which to which version of what the two say to each other.
+    pub protocol: (u32, u32),
+}
+
+/// One of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Side {
+    pub version: String,
+    #[serde(default)]
+    pub build: Option<String>,
+    #[serde(default)]
+    pub protocol: u32,
+}
+
+/// What a Space and a machine that runs Sessions for it say to each other. It counts up when one of
+/// before cannot do that with one of after.
+pub(crate) const PROTOCOL: u32 = 1;
+
+impl Side {
+    pub fn own() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").into(),
+            build: crate::programs::own_build().map(str::to_owned),
+            protocol: PROTOCOL,
+        }
+    }
+}
+
+/// Which harnesses a machine may run for the Space.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Does {
+    All,
+    Only(Vec<String>),
 }
 
 fn everybody() -> u8 {
@@ -143,11 +200,38 @@ pub(crate) struct Word {
     pub why: String,
 }
 
+/// The build of each version for each platform.
+pub(crate) type Builds = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Why it is not known what is signed now.
+#[derive(Debug)]
+pub(crate) struct Unsigned {
+    pub why: String,
+    /// What came was signed by somebody else, or changed since.
+    pub false_one: bool,
+}
+
+impl From<String> for Unsigned {
+    fn from(why: String) -> Self {
+        let false_one = false;
+        Self { why, false_one }
+    }
+}
+
+impl From<&str> for Unsigned {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Signed {
     /// For this product and platform.
     pub releases: Vec<Release>,
     pub words: BTreeMap<String, Word>,
+    /// For every platform: what a version is there, and what works together.
+    pub builds: Builds,
+    pub pairs: BTreeMap<String, Pair>,
     pub least: Option<String>,
     /// From then on, in milliseconds since 1970, it may say something else.
     pub until_ms: i64,
@@ -183,7 +267,7 @@ type Custom = std::collections::HashMap<String, Value>;
 
 fn word(custom: &Custom) -> Option<(String, Word)> {
     let is = |name: &str| custom.get(name).and_then(Value::as_str);
-    if is("product")? != PRODUCT || is("platform")? != platform() {
+    if is("product")? != PRODUCT {
         return None;
     }
     let build = is("build").filter(|build| digest(build))?;
@@ -228,14 +312,17 @@ pub(crate) async fn look(
     transport: impl Transport + 'static,
     at: &Url,
     known: &Path,
-) -> Result<Signed, String> {
-    let in_it = |folder: &str| at.join(folder).map_err(|e| e.to_string());
+) -> Result<Signed, Unsigned> {
+    let in_it = |folder: &str| at.join(folder).map_err(|e| Unsigned::from(e.to_string()));
     let loaded = RepositoryLoader::new(&root, in_it("metadata/")?, in_it("targets/")?)
         .transport(transport)
         .datastore(known)
         .load()
         .await;
-    let repo = loaded.map_err(|e| told(&e))?;
+    let repo = loaded.map_err(|e| Unsigned {
+        why: told(&e),
+        false_one: matches!(e, tough::error::Error::VerifyMetadata { .. }),
+    })?;
     let alarm = repo.delegated_role(ALARM);
     let alarm = alarm.and_then(|role| role.targets.as_ref());
     let alarm = alarm.ok_or("it does not say what was withdrawn")?;
@@ -249,6 +336,8 @@ pub(crate) async fn look(
     let mut signed = Signed {
         releases: Vec::new(),
         words: BTreeMap::new(),
+        builds: BTreeMap::new(),
+        pairs: BTreeMap::new(),
         least: None,
         until_ms: (until.iter().min()).map_or(0, |at| at.as_millisecond()),
     };
@@ -258,15 +347,29 @@ pub(crate) async fn look(
         let Ok(about) = serde_json::from_value::<About>(custom) else {
             continue;
         };
-        let ours = about.product == PRODUCT && about.platform == platform();
-        let sound = plain(name.raw()) && target.length <= LARGEST;
-        if !ours || !sound || Version::read(&about.version).is_none() {
+        let sound = plain(name.raw()) && target.length <= LARGEST && plain(&about.platform);
+        if about.product != PRODUCT || !sound || Version::read(&about.version).is_none() {
+            continue;
+        }
+        let build = HEXLOWER.encode(&target.hashes.sha256);
+        for pair in pairs(about.works_with) {
+            // Each release speaks of itself. Only a no counts from whoever says it.
+            let of_it = pair.space == build || pair.worker == build;
+            let key = key(&pair.space, &pair.worker);
+            let refused = signed.pairs.get(&key).is_some_and(|known| !known.works);
+            if of_it && !refused {
+                signed.pairs.insert(key, pair);
+            }
+        }
+        let known = signed.builds.entry(about.version.clone()).or_default();
+        known.insert(about.platform.clone(), build.clone());
+        if about.platform != platform() {
             continue;
         }
         let least = about.least.filter(|least| Version::read(least).is_some());
         signed.least = higher(signed.least, least);
         signed.releases.push(Release {
-            build: HEXLOWER.encode(&target.hashes.sha256),
+            build,
             name: name.raw().into(),
             size: target.length,
             version: about.version,
@@ -286,7 +389,19 @@ pub(crate) async fn look(
     Ok(signed)
 }
 
-fn higher(one: Option<String>, other: Option<String>) -> Option<String> {
+fn key(space: &str, worker: &str) -> String {
+    format!("{space}:{worker}")
+}
+
+fn pairs(said: Value) -> Vec<Pair> {
+    let known = serde_json::from_value::<Pairs>(said).ok();
+    let known = known.filter(|said| said.format == PAIRS);
+    let mut pairs = known.map_or_else(Vec::new, |said| said.pairs);
+    pairs.retain(|pair| digest(&pair.space) && digest(&pair.worker));
+    pairs
+}
+
+pub(crate) fn higher(one: Option<String>, other: Option<String>) -> Option<String> {
     let of = |text: &Option<String>| text.as_deref().and_then(Version::read);
     if of(&other) > of(&one) { other } else { one }
 }
@@ -379,6 +494,51 @@ pub(crate) struct State {
     pub waits: Option<Waits>,
     pub words: BTreeMap<String, Word>,
     pub least: Option<String>,
+    pub builds: Builds,
+    pub pairs: BTreeMap<String, Pair>,
+    /// What came last was not signed by whom it should be. Then that two have the same version is not
+    /// enough.
+    pub false_one: bool,
+    /// On a machine that runs Sessions for a Space: with which pairing somebody there agreed that it
+    /// takes the versions which that Space names.
+    pub pairing: Option<String>,
+    /// How far each machine is that runs Sessions for this Space.
+    pub fleet: BTreeMap<String, Step>,
+}
+
+/// How far one machine is on its way to another version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Step {
+    /// What the machine is called.
+    pub name: String,
+    pub build: String,
+    pub version: String,
+    pub stage: Stage,
+    pub since_ms: i64,
+    #[serde(default)]
+    pub why: Option<String>,
+    /// It gets no turns for this, and not because a person said so.
+    #[serde(default)]
+    pub drained: bool,
+    /// A person wants it, whatever the policy says.
+    #[serde(default)]
+    pub asked: bool,
+    /// It was told to change long ago, and did not connect since.
+    #[serde(default)]
+    pub late: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stage {
+    Wanted,
+    Prepared,
+    /// Work that only this machine can do is in the way.
+    Waits,
+    /// It was told to. Until it connects again nobody knows what came of that.
+    Changing,
+    /// It did not come, or went back.
+    Failed,
 }
 
 impl State {
@@ -399,6 +559,57 @@ impl State {
             hear(&mut self.words, build.clone(), word.clone());
         }
         self.least = higher(self.least.take(), signed.least.clone());
+        self.builds.clone_from(&signed.builds);
+        // A no stays, also when the release that said it is not published any more.
+        self.pairs.retain(|_, pair| !pair.works);
+        for (key, pair) in &signed.pairs {
+            self.pairs.entry(key.clone()).or_insert(pair.clone());
+        }
+        self.false_one = false;
+    }
+
+    /// The version that was signed for `side`, or else what it says of itself.
+    pub fn named<'a>(&'a self, side: &'a Side) -> &'a str {
+        let build = side.build.as_ref();
+        let is =
+            |of: &&BTreeMap<String, String>| build.is_some_and(|b| of.values().any(|v| v == b));
+        let known = self.builds.iter().find(|(_, of)| is(of));
+        known.map_or(&side.version, |(version, _)| version)
+    }
+
+    /// Whether `worker` may run Sessions for `space`, and which. Else why not.
+    pub fn works(&self, space: &Side, worker: &Side) -> Result<Does, String> {
+        let tried = (space.build.as_ref().zip(worker.build.as_ref()))
+            .and_then(|(space, worker)| self.pairs.get(&key(space, worker)));
+        let (here, there) = (self.named(space), self.named(worker));
+        if let Some(pair) = tried {
+            // Without one it is not known, as of a version that does not run yet.
+            let speaks = |side: &Side| {
+                side.protocol == 0 || (pair.protocol.0..=pair.protocol.1).contains(&side.protocol)
+            };
+            return match pair.works && speaks(space) && speaks(worker) {
+                true => Ok(Does::Only(pair.does.clone())),
+                false => Err(format!(
+                    "it has Sei {there}, which does not work with the {here} of this Space"
+                )),
+            };
+        }
+        let same =
+            [space.protocol, worker.protocol].contains(&0) || worker.protocol == space.protocol;
+        if here != there || !same {
+            return Err(format!(
+                "it has Sei {there}, and this Space has {here}, and nothing signed says that those work \
+                 together; install the same there"
+            ));
+        }
+        match self.false_one {
+            true => Err(
+                "what came last about the versions of Sei was not signed by its makers, so it is not \
+                 certain that this machine has the right one; `sei update check` looks again"
+                    .into(),
+            ),
+            false => Ok(Does::All),
+        }
     }
 
     /// What it does now. `kept`: Sei keeps the program itself, so that nobody else renews it.
@@ -448,7 +659,9 @@ impl State {
         if self.withdrawn(&release.build) {
             return Some("it was withdrawn");
         }
-        if version <= Some(own.version) {
+        // Whatever it calls itself: it would be brought again and again.
+        let same = crate::programs::own_build().is_some_and(|build| build == release.build);
+        if same || version <= Some(own.version) {
             return Some("it is not newer than the one in use");
         }
         if version < least {
@@ -510,5 +723,80 @@ where
             Ok(None) => Err(TransportError::new(FileNotFound, url)),
             Err(why) => Err(TransportError::new_with_cause(Other, url, why)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn side(version: &str, build: char, protocol: u32) -> Side {
+        let build = Some(build.to_string().repeat(64));
+        let version = version.into();
+        Side {
+            version,
+            build,
+            protocol,
+        }
+    }
+
+    fn said(pairs: Value) -> Signed {
+        Signed {
+            releases: Vec::new(),
+            words: BTreeMap::new(),
+            builds: BTreeMap::new(),
+            pairs: (super::pairs(pairs).into_iter())
+                .map(|pair| (key(&pair.space, &pair.worker), pair))
+                .collect(),
+            least: None,
+            until_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_machine_works_for_a_space_of_another_version_only_as_it_was_tried() {
+        let [space, same, newer] = [
+            side("1.0.0", 'a', 1),
+            side("1.0.0", 'b', 1),
+            side("1.1.0", 'c', 1),
+        ];
+        let tried = |format: u32, worker: &Side, works: bool| {
+            said(
+                serde_json::json!({ "format": format, "pairs": [{ "space": space.build,
+                "worker": worker.build, "works": works, "does": ["codex"], "protocol": [1, 2] }] }),
+            )
+        };
+        let mut state = State::default();
+        assert_eq!(state.works(&space, &same), Ok(Does::All));
+        assert!(state.works(&space, &side("1.0.0", 'b', 2)).is_err());
+        assert!(state.works(&space, &newer).is_err());
+
+        // Of a format that is not known nothing holds.
+        state.hears(&tried(2, &newer, true));
+        assert!(state.works(&space, &newer).is_err());
+        state.hears(&tried(1, &newer, true));
+        assert_eq!(
+            state.works(&space, &newer),
+            Ok(Does::Only(vec!["codex".into()]))
+        );
+        assert!(state.works(&space, &side("1.1.0", 'c', 3)).is_err());
+        // Not the other way round.
+        assert!(state.works(&newer, &space).is_err());
+        // It holds only for as long as it is said.
+        state.hears(&said(Value::Null));
+        assert!(state.works(&space, &newer).is_err());
+
+        // A no holds also between two of the same version, and after nobody says it any more.
+        state.hears(&tried(1, &same, false));
+        state.hears(&said(Value::Null));
+        state.hears(&tried(1, &same, true));
+        assert!(state.works(&space, &same).is_err());
+
+        // What was not signed by the right ones leaves no room for what is only likely.
+        let alike = side("1.0.0", 'd', 1);
+        state.false_one = true;
+        assert!(state.works(&space, &alike).is_err());
+        state.hears(&said(Value::Null));
+        assert_eq!(state.works(&space, &alike), Ok(Does::All));
     }
 }

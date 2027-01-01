@@ -26,7 +26,7 @@ Sei scales cleanly without adding external database infrastructure:
 
 ## Adding Remote Workers
 
-A Worker is a Linux machine with the same version of Sei, `bubblewrap`, `git` and the coding CLIs you want to use there. The Space can be on macOS or Linux. Give the Space a [credential for a model](../cli/commands.md#credentials-that-sei-keeps) first, because the CLIs on a Worker never use a login of their own.
+A Worker is a Linux machine with the same version of Sei (or [one that was tried together with it](#keeping-the-version-of-sei-the-same)), `bubblewrap`, `git` and the coding CLIs you want to use there. The Space can be on macOS or Linux. Give the Space a [credential for a model](../cli/commands.md#credentials-that-sei-keeps) first, because the CLIs on a Worker never use a login of their own.
 
 If you can reach the machine over SSH, one command does all of it from the Space's machine:
 
@@ -90,6 +90,25 @@ To keep the Space's machine free of Sessions, start it with `sei daemon start --
 A machine with less than 5 GiB free gets no new turns until it has more room. If it drops below 512 MB, what runs there stands still until 1 GB is free.
 
 A machine that has no copy it needs any more removes it by itself. It never touches anything outside its own directory.
+
+### Keeping the version of Sei the same
+
+A Worker gets work only if its version of Sei is that of the Space, or if both were tried together. What was tried, and with which coding CLIs, is signed with each release. `sei worker list` shows each machine's version, and why it gets no work.
+
+You can let a machine follow [the version of its Space](../cli/commands.md#newer-versions). Say so on that machine, because pairing alone does not allow it:
+
+```bash
+sei worker allow-updates --state-dir ~/.sei-worker/state                  # and start `sei worker run` again
+sei worker allow-updates --state-dir ~/.sei-worker/state --least 0.4.0    # none below this
+sei worker allow-updates --state-dir ~/.sei-worker/state --off            # no more
+```
+
+- **The Space only names a version.** The machine gets that itself, from where Sei is released, and takes it only if the makers of Sei signed it and it is newer. No program or command comes from the Space. `--preview` allows previews too. What you allowed holds for this one Space.
+- **Something has to start it again.** That is a systemd service with `Restart=`, enabled as above. A machine where you only typed `sei worker run` does not change by itself.
+- **One machine after the other.** A machine that works gets no new turns, ends what runs, and then changes. That is so only if another one can do its work meanwhile. If none can, it waits until it is free. `sei worker update <name>` does not wait for another one, and also works if the Space is not set to `auto`.
+- **Whoever has to go first does.** If a machine would stop working for the Space after a change, it changes before the Space does. If that cannot be, the Space does not change by itself, and a card names those machines. `sei update apply` changes the Space all the same.
+- **If a new version does not start there** three times, the one before goes on, and a card says so. No other machine gets it by itself then. `sei worker update <name>` tries it on one that you choose. If it works there, the others get it too.
+- **If a machine is not heard of after a change,** Sei does not take that for a failure, because it may be the network. The machine keeps the new version, and a card tells you after half an hour. No other machine changes meanwhile.
 
 ---
 

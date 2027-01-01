@@ -164,6 +164,13 @@ async fn apply(
     get(link, params.clone()).await?;
     let to = ask(link, "update.approve", params).await?;
     let program = to["program"].as_str().unwrap_or_default();
+    let without = to["workers_without"].as_array().into_iter().flatten();
+    for name in without.filter_map(Value::as_str) {
+        eprintln!(
+            "{} will do no work for this Space until it has a version that fits.",
+            crate::line(name)
+        );
+    }
     let ambient = crate::launch_env(false).map_err(|e| (1, e.to_string()))?;
     // The new one takes over, as with any other program, and says so.
     let done = crate::renew::change(home, program.as_ref(), wait, false, ambient).await;

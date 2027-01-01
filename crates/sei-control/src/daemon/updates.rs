@@ -1,10 +1,14 @@
 //! How this Space comes to a newer version of Sei: it looks, says what it found, and keeps a copy that
 //! was checked. Then it can have that one take over, which a process of its own sees through.
+pub(super) mod fleet;
+pub mod there;
+
 use super::*;
 use crate::interaction::invalid;
 use crate::programs;
 use crate::update::{
-    self, Approved, Files, Limit, Own, Policy, Release, Signed, State, Waits, now_ms,
+    self, Approved, Files, Limit, Own, Policy, Release, Signed, Stage, State, Step, Unsigned,
+    Waits, now_ms,
 };
 use http_body_util::BodyExt;
 use hyper::{Request, header};
@@ -68,7 +72,8 @@ pub(super) struct Updates {
     from: Option<(Url, Vec<u8>)>,
     egress: Egress,
     offline: Arc<std::sync::atomic::AtomicBool>,
-    /// None: neither version may open the Space, and this only looks for one that mends it.
+    /// None: neither version may open the Space, and this only looks for one that mends it. Or this is
+    /// a machine that runs Sessions for another one. Then more than one program writes the state.
     store: Option<StorePool>,
     /// This is a copy of a Space.
     copy: bool,
@@ -131,10 +136,7 @@ impl Updates {
         };
         if let Ok(state) = new.state.lock().unwrap().as_mut() {
             // Once it runs, nobody is told that it is there.
-            let runs = |state: &State, r: &Release| {
-                state.against(r, &own()).is_some()
-                    || programs::own_build().is_some_and(|b| b == r.build)
-            };
+            let runs = |state: &State, r: &Release| state.against(r, &own()).is_some();
             if state.found.as_ref().is_some_and(|r| runs(state, r)) {
                 state.found = None;
             }
@@ -154,6 +156,7 @@ impl Updates {
     }
 
     fn state(&self) -> Result<State, SeiError> {
+        self.fresh();
         self.state.lock().unwrap().clone().map_err(|e| {
             let why = format!(
                 "what was chosen about new versions of Sei cannot be read: {e}. `sei update set` \
@@ -163,11 +166,23 @@ impl Updates {
         })
     }
 
+    /// What another program wrote meanwhile counts.
+    fn fresh(&self) {
+        if self.store.is_none() {
+            *self.state.lock().unwrap() = State::read(&self.home).map_err(|e| e.to_string());
+        }
+    }
+
     fn offline(&self) -> bool {
         self.offline.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> Result<T, SeiError> {
+        let _one = match self.store {
+            None => Some(alone_in(&self.home).map_err(|e| kept_wrong(&e))?),
+            Some(_) => None,
+        };
+        self.fresh();
         let mut held = self.state.lock().unwrap();
         let mut new = held.clone().map_err(|e| kept_wrong(&e))?;
         if new.seed.is_empty() {
@@ -299,6 +314,12 @@ impl Updates {
         self.pace.map_or(usual, |ms| usual.min(ms as i64))
     }
 
+    /// How often something is looked through.
+    pub(super) fn every(&self) -> Duration {
+        self.pace
+            .map_or(EVERY, |ms| Duration::from_millis(ms).min(EVERY))
+    }
+
     /// Whether it is time to look by itself.
     fn due(&self, state: &State) -> bool {
         let (now, first) = (now_ms(), self.paced(FIRST));
@@ -307,6 +328,14 @@ impl Updates {
         let wait = if state.why.is_some() { HOUR } else { DAY };
         since(state.told_ms, first) && since(state.tried_ms, self.paced(wait))
     }
+}
+
+fn alone_in(home: &Path) -> io::Result<std::fs::File> {
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create(true).truncate(false);
+    let lock = sei_os::fs::private(&mut how).open(home.join("updates.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn own_limits(state: &State) -> Vec<Limit> {
@@ -369,6 +398,24 @@ fn cards(state: &State, policy: Policy) -> Vec<Problem> {
             "update_failed",
             format!("{}. It is not tried again by itself.", dead.why),
         ));
+    }
+    let machines = state.fleet.values().filter_map(|step| {
+        let Step { name, version, .. } = step;
+        match (step.stage, &step.why) {
+            (Stage::Failed, Some(why)) => Some(format!(
+                "{name} did not stay with version {version} of Sei: {why}. It is not asked to by itself \
+                 again; `sei worker update` does."
+            )),
+            (Stage::Changing, _) if step.late => Some(format!(
+                "{name} was told to change to version {version} of Sei, and has not connected since. \
+                 Whether it has that version now is not known; look at `sei worker run` there."
+            )),
+            _ => None,
+        }
+    });
+    let machines: Vec<_> = machines.collect();
+    if !machines.is_empty() {
+        cards.push(Problem::new("worker_update", machines.join(" ")));
     }
     let Some(found) = state.ready.as_ref().or(state.found.as_ref()) else {
         return cards;
@@ -477,7 +524,7 @@ async fn small(updates: &Arc<Updates>, url: &Url) -> Result<Option<bytes::Bytes>
 }
 
 /// What is signed now: at the place that this version knows, or in the folder `from`.
-async fn signed(updates: &Arc<Updates>, from: Option<&Path>) -> Result<Signed, String> {
+async fn signed(updates: &Arc<Updates>, from: Option<&Path>) -> Result<Signed, Unsigned> {
     let (at, root) = (updates.from.as_ref())
         .ok_or("this version of Sei does not know whom to believe about new versions")?;
     let known = known(&updates.home).map_err(|e| e.to_string())?;
@@ -530,8 +577,9 @@ async fn look(updates: &Arc<Updates>, from: Option<&Path>) -> Result<Signed, Sei
         let now = now_ms();
         if from.is_none() {
             state.tried_ms = Some(now);
-            state.why = said.as_ref().err().cloned();
+            state.why = said.as_ref().err().map(|e| e.why.clone());
         }
+        state.false_one |= said.as_ref().is_err_and(|e| e.false_one);
         let Ok(said) = &said else { return };
         if from.is_none() {
             state.looked_ms = Some(now);
@@ -548,7 +596,7 @@ async fn look(updates: &Arc<Updates>, from: Option<&Path>) -> Result<Signed, Sei
     if updates.state()?.ready.is_none() {
         programs::discard(&updates.home)?;
     }
-    let said = said.map_err(|why| {
+    let said = said.map_err(|Unsigned { why, .. }| {
         let why = format!(
             "what is known about new versions of Sei is not to be believed or had now: {why}"
         );
@@ -858,11 +906,8 @@ pub(super) async fn run(shared: Arc<Shared>) {
     if updates.from.is_none() {
         return;
     }
-    let every = updates
-        .pace
-        .map_or(EVERY, |ms| Duration::from_millis(ms).min(EVERY));
     loop {
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(updates.every()).await;
         let Ok(state) = updates.state() else { continue };
         // A pause that is over changes what a person is told.
         let over = |s: &State| s.until_ms.is_some_and(|until| until <= now_ms());
@@ -873,6 +918,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
             });
             kept(chosen);
         }
+        kept(fleet::drive(&shared).await);
         if !updates.stops(&state).is_empty() {
             continue;
         }
@@ -943,11 +989,25 @@ async fn change_over(shared: &Arc<Shared>) -> Result<(), SeiError> {
     if waits || gave_up || !serves || !may {
         return Ok(());
     }
+    let order = fleet::order(shared, &ready).await?;
+    if matches!(order, fleet::Order::Machines) {
+        return Ok(());
+    }
     let Ok(_busy) = updates.busy.try_lock() else {
         return Ok(());
     };
     let open = |e: SeiError| (e, false);
     let gone = async {
+        if let fleet::Order::Stuck(names) = order {
+            return Err((
+                no(format!(
+                    "{} would do no work for it until it has that version too, and cannot have it before. \
+                     `sei update apply` changes to it all the same",
+                    names.join(", ")
+                )),
+                true,
+            ));
+        }
         let own = std::env::current_exe().map_err(|e| open(kept_wrong(&e)))?;
         if !programs::own_build().is_some_and(|build| programs::is_build(&own, build)) {
             let why = "the file of the version in use was replaced or removed, so nothing could go back \
@@ -1235,7 +1295,11 @@ pub(super) async fn approve(shared: &View, params: &Value) -> Result<Value, SeiE
             until_ms: said.until_ms.min(now + APPROVED),
         });
     })?;
-    Ok(json!({ "version": ready.version, "program": at }))
+    let without = match fleet::order(shared, &ready).await? {
+        fleet::Order::Stuck(names) => names,
+        _ => Vec::new(),
+    };
+    Ok(json!({ "version": ready.version, "program": at, "workers_without": without }))
 }
 
 pub(super) fn set(shared: &View, params: &Value) -> Result<Value, SeiError> {

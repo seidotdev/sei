@@ -582,7 +582,7 @@ fn a_change_of_version_that_nobody_asked_for_waits_for_what_is_on_its_way_out() 
     };
     let was = daemon_status(home);
     let before = turns(&log).len();
-    let changing = change("3");
+    let changing = change("4");
     wait_for("the change to begin", || {
         daemon_status(home)["draining"] == true
     });
@@ -596,6 +596,9 @@ fn a_change_of_version_that_nobody_asked_for_waits_for_what_is_on_its_way_out() 
         text(&said.body)
     );
     let item = queued(home, &idle, "fake:edit later");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(daemon_status(home)["draining"], true);
+    assert_eq!(turns(&log).len(), before, "it waits");
     let ended = changing.wait_with_output().unwrap();
     let said = text(&ended.stderr);
     assert!(

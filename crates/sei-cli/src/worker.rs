@@ -1,5 +1,6 @@
 //! Machines that run Sessions for a Space: from the Space's side, and on such a machine.
 use clap::Subcommand;
+use sei_control::daemon::there;
 use sei_link::{local::LinkError, notice, offer::Offer, spaces};
 use sei_types::schema::DeviceKind;
 use serde_json::{Value, json};
@@ -47,6 +48,28 @@ pub enum Worker {
         /// NVIDIA cards that its work may use, such as `0,1`; none by default.
         #[arg(long, value_name = "N", value_delimiter = ',')]
         gpus: Vec<u32>,
+        /// By another one that sees changes of the version through.
+        #[arg(long, hide = true)]
+        launched: bool,
+    },
+    /// Let this machine take the versions of Sei that its Space names. Run it on the machine itself.
+    ///
+    /// They have to be signed by the makers of Sei, and a service manager has to run `sei worker run`.
+    AllowUpdates {
+        #[command(flatten)]
+        at: At,
+        /// Previews as well.
+        #[arg(long)]
+        preview: bool,
+        /// Never one below this.
+        #[arg(long, value_name = "VERSION")]
+        least: Option<String>,
+        /// It is fine that this version asks for more than the one before.
+        #[arg(long, value_name = "VERSION")]
+        agree: Option<String>,
+        /// None any more.
+        #[arg(long, conflicts_with_all = ["preview", "least", "agree"])]
+        off: bool,
     },
     /// Install this version of Sei on a machine over SSH, and have it join and run.
     ///
@@ -78,6 +101,12 @@ pub enum Worker {
         #[arg(long)]
         undo: bool,
     },
+    /// Have a machine take the version of Sei that this Space has. That must be allowed there, with
+    /// `sei worker allow-updates`.
+    Update {
+        /// Only this one. Without it, all that are connected and allow it, one after the other.
+        worker: Option<String>,
+    },
     /// Let a machine go. It cannot connect any more.
     Remove {
         worker: String,
@@ -98,6 +127,17 @@ impl At {
     fn dir(self, home: &Path) -> PathBuf {
         self.state_dir.unwrap_or_else(|| home.join("worker"))
     }
+}
+
+/// Resolves once whoever started this ended: its input is a pipe from there.
+fn launcher_gone() -> tokio::sync::oneshot::Receiver<()> {
+    let (gone, hear) = tokio::sync::oneshot::channel();
+    // Not a task: a runtime that ends waits for a read that has begun.
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        let _ = gone.send(());
+    });
+    hear
 }
 
 pub(super) fn invalid(why: impl Into<String>) -> LinkError {
@@ -145,21 +185,64 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
             max_cpus,
             max_ram,
             gpus,
+            launched,
         } => {
             let mut terminate = sei_os::signal::Terminate::new()?;
+            let gone = launched.then(launcher_gone);
             let stop = async move {
                 tokio::select! {
                     () = terminate.recv() => {}
                     _ = tokio::signal::ctrl_c() => {}
+                    () = async { gone.unwrap().await.unwrap_or_default() }, if launched => {}
                 }
             };
+            let dir = at.dir(home);
+            if !launched && there::launches(&dir) {
+                match there::launch(&dir, stop).await? {
+                    0 => return Ok(()),
+                    // The one that it started said why.
+                    code => std::process::exit(code.into()),
+                }
+            }
             let turns = turns.map(std::num::NonZeroU32::get);
             let share = sei_control::host::Share {
                 cpus: max_cpus.map(std::num::NonZeroU32::get),
                 ram_bytes: max_ram.map(|gib| u64::from(gib.get()) << 30),
                 gpus,
             };
-            sei_control::host::run(&at.dir(home), turns, share, stop).await?;
+            let end = sei_control::host::run(&dir, turns, share, launched, stop).await?;
+            if end == sei_control::host::End::Changed {
+                std::process::exit(there::CHANGED.into());
+            }
+        }
+        Worker::AllowUpdates {
+            at,
+            preview,
+            least,
+            agree,
+            off,
+        } => {
+            let dir = at.dir(home);
+            let ran = there::launches(&dir);
+            let what = match off {
+                true => there::Allow::Not,
+                false => there::Allow::Yes {
+                    preview,
+                    least,
+                    agree,
+                },
+            };
+            there::allow(&dir, what)?;
+            match off {
+                true => println!("This machine takes no version of Sei from its Space any more."),
+                false => println!(
+                    "This machine takes the signed versions of Sei that its Space names from now on. \
+                     `sei worker allow-updates --off` ends that."
+                ),
+            }
+            if !off && !ran {
+                eprintln!("If `sei worker run` runs here already, start it again.");
+            }
         }
         Worker::Bootstrap {
             target,
@@ -181,6 +264,16 @@ pub async fn run(home: &Path, action: Worker) -> Result<(), LinkError> {
             let params = json!({ "worker": worker, "undo": undo });
             let done = crate::call(home, "worker.drain", params, None).await?;
             println!("{}", line(&done["worker"]));
+        }
+        Worker::Update { worker } => {
+            let done =
+                crate::call(home, "worker.update", json!({ "worker": worker }), None).await?;
+            for worker in done["workers"].as_array().into_iter().flatten() {
+                if !worker["update"].is_null() {
+                    println!("{}", line(worker));
+                }
+            }
+            println!("It goes on by itself; `sei worker list` says how far it is.");
         }
         Worker::Remove { worker, force } => {
             let params = json!({ "worker": worker, "force": force });
@@ -214,6 +307,7 @@ fn line(worker: &Value) -> String {
         worker["running"],
         worker["workspaces"],
     );
+    let mut more = Vec::new();
     if facts.is_object() {
         let gib = |name: &str| facts[name].as_u64().unwrap_or(0) >> 30;
         let harnesses = facts["harnesses"].as_object();
@@ -230,11 +324,34 @@ fn line(worker: &Value) -> String {
         if facts["gpus"].as_u64().is_some_and(|cards| cards > 0) {
             line += &format!("  {} graphics cards", facts["gpus"]);
         }
+        if let Some(version) = facts["version"].as_str() {
+            line += &format!("  Sei {version}");
+        }
         if let Some(why) = facts["refused"].as_str() {
-            line += &format!("\n    {why}");
+            more.push(why.to_owned());
         }
     }
-    line
+    let step = &worker["update"];
+    if let Some(to) = step["version"].as_str() {
+        let stage = match step["stage"].as_str() {
+            Some("wanted") => "is to come",
+            Some("prepared") => "is ready there",
+            Some("waits") => "waits",
+            Some("changing") if step["late"] == true => {
+                "may have taken over or not; it has not connected since"
+            }
+            Some("changing") => "takes over",
+            _ => "did not stay",
+        };
+        let why = step["why"].as_str();
+        let why = why.map(|why| format!(": {why}")).unwrap_or_default();
+        more.push(format!("version {to} {stage}{why}"));
+    }
+    // All of it but the ID is what that machine says.
+    let all = [line].into_iter().chain(more);
+    all.map(|part| crate::line(&part))
+        .collect::<Vec<_>>()
+        .join("\n    ")
 }
 
 async fn invite(home: &Path, name: Option<String>) -> Result<Value, LinkError> {

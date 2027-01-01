@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "update/workers.rs"]
+mod workers;
+
 const OWN: &str = env!("CARGO_BIN_EXE_sei");
 /// In the tests nothing waits longer, in milliseconds.
 const PACE: &str = "400";
@@ -321,14 +324,19 @@ impl Here {
     }
 
     fn command(&self, program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
+        self.on(self.dir.path(), program, args)
+    }
+
+    /// On a machine that has its files in `dir`.
+    fn on(&self, dir: &Path, program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
         let mut command = Command::new(program);
-        command.arg("--home").arg(self.at("space")).args(args);
+        command.arg("--home").arg(dir.join("space")).args(args);
         for agent in sei_link::local::AGENTS.iter().chain(&["CI"]) {
             command.env_remove(agent);
         }
         command
-            .env("HOME", self.dir.path())
-            .env("USERPROFILE", self.dir.path())
+            .env("HOME", dir)
+            .env("USERPROFILE", dir)
             // Nobody's account is used here, whatever this machine has.
             .env("SEI_CODEX_BIN", self.at("none"))
             .env("SEI_CLAUDE_BIN", self.at("none"))
@@ -963,6 +971,8 @@ fn where_neither_may_open_the_space_only_a_signed_one_mends_it() {
     let before = fs::read(here.at("space/sei.db")).unwrap();
     here.refused(&["agents"], "it was withdrawn");
     here.refused(&["agents"], "sei update apply");
+    // Nor with a daemon that something else starts.
+    here.refused(&["daemon", "run"], "it was withdrawn");
     for copy in ["sei.db.before-upgrade", "sei.db.before-upgrade.new"] {
         assert!(!here.at("space").join(copy).exists());
     }

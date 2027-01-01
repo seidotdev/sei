@@ -32,12 +32,23 @@ use tokio::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Ask {
-    /// How much is free where its copies go.
+    /// How much is free where its copies go, and what it says of its version.
     Room,
     /// What kind of machine it is, answered with `HostFacts`. `space` says where the Space can be
-    /// reached from now on.
+    /// reached from now on, and `side` which Sei it has.
     Look {
         space: Value,
+        #[serde(default)]
+        side: crate::update::Side,
+    },
+    /// Have this build of Sei there, checked, for [`Ask::Change`]. It takes its time: asked again, it
+    /// says how far that is, as [`Bringing`].
+    Prepare {
+        build: String,
+    },
+    /// Go on with the build that is there now. It ends all Workers, and the connection.
+    Change {
+        build: String,
     },
     /// The Workers and the checkouts that are there, as [`Held`].
     List,
@@ -126,6 +137,15 @@ impl Ask {
             _ => Class::Control,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", content = "why", rename_all = "snake_case")]
+pub(crate) enum Bringing {
+    Going,
+    There,
+    /// It does not come, for now or at all.
+    Not(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,10 +242,11 @@ pub(crate) struct Hosts {
 struct Up {
     opener: Opener,
     harnesses: BTreeMap<String, String>,
+    since_ms: i64,
 }
 
 /// Whether the connection failed, not what was asked.
-fn is_lost(e: &io::Error) -> bool {
+pub(crate) fn is_lost(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::BrokenPipe
@@ -239,13 +260,29 @@ fn is_lost(e: &io::Error) -> bool {
 
 impl Hosts {
     pub fn arrived(&self, host: HostId, opener: Opener, harnesses: BTreeMap<String, String>) {
-        let up = Up { opener, harnesses };
+        let up = Up {
+            opener,
+            harnesses,
+            since_ms: crate::update::now_ms(),
+        };
         // It came again, so its earlier connection is dead, which takes long to show by itself.
         // Turns that still wait on that one find the new one at once.
         if let Some(earlier) = self.up.lock().unwrap().insert(host, up) {
             earlier.opener.close();
         }
         self.changed.send_replace(());
+    }
+
+    /// What it can run for the Space now.
+    pub fn does(&self, host: HostId, harnesses: BTreeMap<String, String>) {
+        if let Some(up) = self.up.lock().unwrap().get_mut(&host) {
+            up.harnesses = harnesses;
+        }
+    }
+
+    /// When it connected.
+    pub fn since(&self, host: HostId) -> Option<i64> {
+        self.up.lock().unwrap().get(&host).map(|up| up.since_ms)
     }
 
     /// Whether the machine is away now. It may have connected again meanwhile.

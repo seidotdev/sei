@@ -1715,6 +1715,25 @@ pub struct HostFacts {
     /// Why it gets no work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// The digest of its `sei`, and which version of what it says to a Space.
+    #[serde(default)]
+    pub build: Option<String>,
+    #[serde(default)]
+    pub protocol: u32,
+    #[serde(default)]
+    pub updates: HostUpdates,
+}
+
+/// What a machine lets the Space do about the version of Sei that it has.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostUpdates {
+    /// Somebody there agreed that it takes the versions of this Space.
+    pub allowed: bool,
+    /// Why it takes none all the same.
+    pub why: Option<String>,
+    /// Why it does not have the last one that it was to have.
+    pub went_back: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
