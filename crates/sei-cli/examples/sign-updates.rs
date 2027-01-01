@@ -211,6 +211,10 @@ async fn withdraw(at: &Path, what: &Path, key: &str) -> Res<()> {
     if build.is_none() || ![json!("withdrawn"), json!("cleared")].contains(&word["is"]) {
         return Err("which build, and is it withdrawn or cleared?".into());
     }
+    let limits = word.get("limits");
+    if limits.is_some_and(|limits| !sei_control::keeps_to(limits)) {
+        return Err("no Space keeps to one of these limits".into());
+    }
     word["build"] = build.into();
     let mut list = list(at, ALARM)?;
     let numbers = list

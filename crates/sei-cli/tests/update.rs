@@ -887,6 +887,7 @@ fn what_the_makers_sign_with_their_own_tool_is_believed_and_no_key_does_more_tha
     let bad = [
         json!({ "build": "z".repeat(64), "is": "withdrawn" }),
         json!({ "build": sha(&two), "is": "withdrawn", "product": "Sei" }),
+        json!({ "build": sha(&two), "is": "withdrawn", "limits": [{ "write": 9999 }, { "send": "mail" }] }),
     ];
     for bad in bad {
         let bad = file("word.json", bad.to_string().as_bytes());

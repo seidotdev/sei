@@ -360,7 +360,7 @@ async fn step(shared: &Shared, name: &str, asked: bool) -> Result<(), String> {
             let offered = state.offered(&new.build);
             let managed = state.engines.entry(name.into()).or_default();
             if missing.is_empty() && !offered {
-                // It stays here, and is tried again when it is signed again.
+                // It goes again below, and is brought anew when it is signed again.
             } else if missing.is_empty() {
                 managed.before = managed.current.replace(new.build.clone());
                 managed.follows.clear();

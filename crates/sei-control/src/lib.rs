@@ -28,6 +28,8 @@ mod reach;
 mod remote;
 mod results;
 pub use provider::Config;
+#[doc(hidden)]
+pub use update::keeps_to;
 mod talk;
 mod telemetry;
 pub mod terminal;

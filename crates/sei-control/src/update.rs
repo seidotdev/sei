@@ -248,6 +248,13 @@ impl Limit {
     }
 }
 
+/// Whether each of these limits is one that a Space keeps to. It passes over any other.
+#[doc(hidden)]
+pub fn keeps_to(limits: &Value) -> bool {
+    let all = limits.as_array();
+    all.is_some_and(|all| all.iter().all(|limit| Limit::read(limit).is_some()))
+}
+
 /// The abilities towards the outside that can be withdrawn, each by itself.
 pub(crate) const SENDS: [&str; 5] = ["call", "channel", "deliver", "push", "request"];
 
@@ -665,17 +672,16 @@ impl State {
     pub fn write(&self, home: &Path) -> io::Result<()> {
         let mut pairs = self.pairs.clone();
         pairs.retain(|_, pair| !pair.works);
-        // First, so that whatever the other one goes by is in here too.
-        if !self.words.is_empty() || self.least.is_some() || !pairs.is_empty() || self.false_one {
-            let said = Self {
-                words: self.words.clone(),
-                least: self.least.clone(),
-                false_one: self.false_one,
-                pairs,
-                ..Self::default()
-            };
-            sei_link::identity::write_private(&home.join(AGAINST), &said, true)?;
-        }
+        // First, so that whatever the other one goes by is in here too. Also when there is nothing any
+        // more, or what was taken back would hold again.
+        let said = Self {
+            words: self.words.clone(),
+            least: self.least.clone(),
+            false_one: self.false_one,
+            pairs,
+            ..Self::default()
+        };
+        sei_link::identity::write_private(&home.join(AGAINST), &said, true)?;
         sei_link::identity::write_private(&home.join(FILE), self, true)
     }
 
@@ -945,7 +951,15 @@ mod tests {
         let alike = side("1.0.0", 'd', 1);
         state.false_one = true;
         assert!(state.works(&space, &alike).is_err());
+        let home = tempfile::tempdir().unwrap();
+        state.write(home.path()).unwrap();
         state.hears(&said(Value::Null));
         assert_eq!(state.works(&space, &alike), Ok(Does::All));
+        // Nor does it come back when the rest is lost.
+        state.write(home.path()).unwrap();
+        std::fs::write(home.path().join(FILE), "{").unwrap();
+        let known = State::known(home.path()).unwrap();
+        assert_eq!(known.works(&space, &alike), Ok(Does::All));
+        assert!(known.works(&space, &same).is_err());
     }
 }
