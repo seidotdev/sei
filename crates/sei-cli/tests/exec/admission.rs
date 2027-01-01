@@ -29,7 +29,7 @@ fn like(home: &Path, how: &str) {
 }
 
 /// A copy of the stand-ins that a test may replace.
-fn install(home: &Path) -> PathBuf {
+pub(super) fn install(home: &Path) -> PathBuf {
     let place = home.join("vendor/bin");
     fs::create_dir_all(&place).unwrap();
     let all = fake_codex().parent().unwrap().to_owned();

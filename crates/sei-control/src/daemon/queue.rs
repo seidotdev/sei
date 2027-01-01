@@ -77,6 +77,8 @@ async fn advance(shared: &Arc<Shared>, session: AgentId) -> Result<(), SeiError>
             Ok(ready) => ready,
             Err(e) => {
                 shared.store.pause_queue(session, None).await?;
+                // What a Bot was woken for is due again after a while.
+                shared.alarm.notify_one();
                 return Err(e);
             }
         };

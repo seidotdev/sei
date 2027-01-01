@@ -1056,6 +1056,7 @@ fn webhook_rejects_invalid_hmac_and_filters_irrelevant_payloads_before_waking_mo
 fn a_bot_that_was_asked_to_tell_of_a_merge_sleeps_until_it_comes() {
     let (dir, project, _service) = ready();
     let home = dir.path();
+    let program = super::admission::install(home);
     done(home, &["daemon", "start"]);
     let _up = Resident(home.to_owned());
     let desk = [
@@ -1126,7 +1127,16 @@ fn a_bot_that_was_asked_to_tell_of_a_merge_sleeps_until_it_comes() {
     assert_eq!(post(address, PR, "a", &event(41, true), HOOK_KEY), 202);
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(turns(), before, "that was another one");
+    // Its harness is away just then. It is woken soon after that is back, not only when its time is up.
+    let away = program.with_extension("away");
+    fs::rename(&program, &away).unwrap();
     assert_eq!(post(address, PR, "b", &event(42, true), HOOK_KEY), 202);
+    wait_for("the Bot to be woken in vain", || {
+        let log = fs::read_to_string(home.join("space/daemon.log"));
+        log.is_ok_and(|log| log.contains(" did not go on: "))
+    });
+    fs::rename(&away, &program).unwrap();
+    assert_eq!(turns(), before);
     wait_for("the Bot to be woken", || turns() == before + 1);
     assert!(
         shown().contains("a Bot looks at the merge of acme/api#42 now"),
