@@ -186,7 +186,7 @@ Three things are told to those who work in a project, and each goes its own way:
 
 ### When work comes back to a Bot
 
-A Bot hears when the Tasks that it sent out are done, when a run fails, and when you change or hand back a Task. Each of these stays open until one of these things is a fact, and Sei checks which:
+A Bot hears when the Tasks that it sent out are done, when one of their runs fails, and when you change or hand back a Task. A run that you started yourself fails in front of you, so it is not handed to the Bot. Each of these stays open until one of these things is a fact, and Sei checks which:
 
 - **The Bot told you what came of it**, named it, and its turn ended well.
 - **It suggested what comes next, or asked you something**, about this very work. This counts once you can answer it in `sei feed list`, or once it runs. While it waits for room it does not count, and if it cannot start, the Bot gets it back.

@@ -28,8 +28,8 @@ use tokio::{
     task::AbortHandle,
 };
 
-/// How long a host may take to be there.
-const START: Duration = Duration::from_secs(5);
+/// How long a host may take to be there, on a busy computer as well. One that ends is not waited for.
+const START: Duration = Duration::from_secs(30);
 /// How long one may take to end what runs in it.
 const STOP: Duration = Duration::from_secs(8);
 
