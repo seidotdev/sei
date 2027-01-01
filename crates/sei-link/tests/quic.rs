@@ -2614,6 +2614,53 @@ async fn a_refusal_heard_during_a_direct_connection_still_counts_once_that_is_go
     tokio::join!(one("bad-grant"), one("blocked"));
 }
 
+/// The Space stands still when it was found at the other relay, so the connection that is to be used
+/// takes long. The relay that was asked first refuses in that time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_while_a_connection_is_made_at_the_other_relay_is_not_missed() {
+    let (first, other) = (Meets::new(None).await, Meets::new(None).await);
+    let split = Alone::new(&first, &other).await;
+    let (space, runtime) = split.open(&other, Vec::new()).await;
+    let (goes_on, waits) = std::sync::mpsc::channel();
+    *space.stands.lock().unwrap() = Some((1, waits));
+    let decks = || {
+        let came = space.came.lock().unwrap();
+        came.iter()
+            .filter(|what| **what == Protocol::Client)
+            .count()
+    };
+    let refuses = async {
+        while space.came.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(Duration::from_millis(200)).await;
+        let asked = first.asked();
+        *first.door.0.lock().unwrap() = Some("bad-grant".into());
+        first.cut.send_replace(());
+        while first.asked() == asked {
+            sleep(Duration::from_millis(5)).await;
+        }
+        // The device hears it a little later.
+        sleep(SOON * 2).await;
+        goes_on.send(()).unwrap();
+    };
+    let both = async { tokio::join!(split.connect(), refuses) };
+    let (said, ()) = timeout(LONG * 2, both).await.unwrap();
+    let said = said.map(drop);
+    assert!(
+        matches!(&said, Err(LinkError::TurnedAway(why)) if why == "bad-grant"),
+        "{said:?}"
+    );
+    let before = decks();
+    let said = split.connect().await.map(drop);
+    assert!(
+        matches!(&said, Err(LinkError::TurnedAway(why)) if why == "bad-grant"),
+        "{said:?}"
+    );
+    assert_eq!(decks(), before);
+    runtime.shutdown_background();
+}
+
 /// The way through the other relay is ready, but somebody else is just dialling, and until that is
 /// over the other relay refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
