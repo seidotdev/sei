@@ -2769,8 +2769,23 @@ pub struct HandOver {
     pub moves: Vec<HandedOver>,
     /// What somebody named a Bot for goes on with that Bot, and so does all that is below it.
     pub stays: Vec<String>,
+    /// What was approved of rules for any of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<HandedRule>,
     /// Stands for all of this, but not for how far it is right now.
     pub seen: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HandedRule {
+    pub id: crate::id::TriggerId,
+    pub version: u32,
+    pub name: String,
+    /// Whom it wakes, or who does what it says, after that.
+    pub bot_id: crate::id::AgentId,
+    /// It was approved for whoever led this, so somebody has to approve it again. Otherwise its own Bot
+    /// goes on with it.
+    pub ends: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

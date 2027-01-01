@@ -2,7 +2,7 @@
 //! the place that this one sends what it is told to. That is known only once a harness runs, so it is
 //! looked at again before anything is said to it.
 use super::{
-    Result, StoreError, StorePool, bots, estop, graph, limits, patrols, project::NOW,
+    Result, StoreError, StorePool, automations, bots, estop, graph, limits, patrols, project::NOW,
     runs::against, session, ways,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -22,6 +22,8 @@ struct Said {
     scope: GoalScope,
     /// Still, as a limit for all that is a part of the Goal.
     holds: bool,
+    /// The user took it back. Otherwise it only ran out, or what it rested on is gone.
+    withdrawn: bool,
 }
 
 impl Said {
@@ -39,7 +41,16 @@ impl Said {
 
 /// What was said of each Goal from `item` up, itself included, the nearest first.
 fn said(db: &Connection, item: &str) -> Result<Vec<Said>> {
-    type Row = (String, String, String, String, String, Option<String>, bool);
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        bool,
+        bool,
+    );
     let rows: Vec<Row> = db
         .prepare_cached(&format!(
             "WITH RECURSIVE up(id,n) AS (SELECT ?1,0 UNION ALL SELECT coalesce(x.parent_id,x.goal_id),n+1 FROM work_items x
@@ -47,22 +58,24 @@ fn said(db: &Connection, item: &str) -> Result<Vec<Said>> {
              SELECT g.scope,g.id,g.bot_id,g.policy_json,g.expires_at,
                CASE WHEN g.revoked_at IS NOT NULL THEN coalesce(g.revoked_reason,'withdrawn') WHEN g.expires_at<={NOW} THEN 'expired'
                  WHEN g.suspended_at IS NOT NULL THEN 'suspended' END,
-               g.expires_at>{NOW} AND g.suspended_at IS NULL AND (g.revoked_at IS NULL OR g.revoked_reason IN ('{HANDED}','model_changed'))
+               g.expires_at>{NOW} AND g.suspended_at IS NULL AND (g.revoked_at IS NULL OR g.revoked_reason IN ('{HANDED}','model_changed')),
+               g.revoked_at IS NOT NULL AND coalesce(g.revoked_reason,'withdrawn')='withdrawn'
              FROM up JOIN standing_grants g ON g.scope=up.id AND g.project_id IS NULL AND g.grant_kind='auto_dispatch'
              WHERE g.rowid=(SELECT max(o.rowid) FROM standing_grants o WHERE o.scope=g.scope AND o.project_id IS NULL AND o.grant_kind='auto_dispatch')
              ORDER BY up.n"
         ))?
         .query_map([item], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     rows.into_iter()
         .map(
-            |(goal, id, bot, policy, expires_at, revoked_reason, holds)| {
+            |(goal, id, bot, policy, expires_at, revoked_reason, holds, withdrawn)| {
                 let policy: Value = serde_json::from_str(&policy)?;
                 Ok(Said {
                     goal,
                     holds,
+                    withdrawn,
                     scope: GoalScope {
                         id,
                         bot_id: bot.parse().map_err(|_| StoreError::Reconcile)?,
@@ -105,28 +118,32 @@ fn beyond(
     let goal: Option<String> = db
         .prepare_cached("SELECT goal_id FROM work_items WHERE id=?")?
         .query_row([task], |r| r.get(0))?;
-    past_all(db, task, &goal.unwrap_or_default(), project, choice)
+    let goal = goal.unwrap_or_default();
+    past_all(db, (task, &goal), project, choice, false)
 }
 
-/// The same of what begins for `goal` and is no Task yet.
+/// The same of what begins for `goal` and is no Task yet. With `approved` a person approved that by
+/// itself. Then what was said of a Goal has only to leave room for it, also after that ran out, but
+/// not once the user took it back.
 pub(super) fn past(
     db: &Connection,
     goal: &str,
     project: &str,
     choice: Option<&Choice>,
+    approved: bool,
 ) -> Result<Option<String>> {
-    past_all(db, goal, goal, project, choice)
+    past_all(db, (goal, goal), project, choice, approved)
 }
 
 fn past_all(
     db: &Connection,
-    item: &str,
-    goal: &str,
+    (item, goal): (&str, &str),
     project: &str,
     choice: Option<&Choice>,
+    approved: bool,
 ) -> Result<Option<String>> {
     for above in said(db, item)? {
-        let on = above.on(project);
+        let on = (above.scope.projects.get(project)).map_or(&[][..], Vec::as_slice);
         let fits = match choice {
             Some(choice) => on.iter().any(|route| route.choice == *choice),
             None => !on.is_empty(),
@@ -145,7 +162,10 @@ fn past_all(
             false => "a Goal above its own",
         };
         let lacks = match choice {
-            _ if !above.holds => format!("what was allowed for {of} does not hold any more"),
+            _ if approved && above.withdrawn => format!("what was allowed for {of} was taken back"),
+            _ if !approved && !above.holds => {
+                format!("what was allowed for {of} does not hold any more")
+            }
             _ if on.is_empty() => {
                 format!("what was allowed for {of} does not hold for this project")
             }
@@ -388,7 +408,7 @@ fn revoke(tx: &Transaction<'_>, root: &str, why: &str, which: &str) -> Result<()
         &format!(
             "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?2 WHERE revoked_at IS NULL AND {which} AND scope IN (
                WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id OR (c.goal_id=down.id AND c.execution_mode='wake_bot'))
-               SELECT id FROM down UNION SELECT v.automation_id FROM automation_versions v JOIN down ON v.looks_for=down.id)"
+               SELECT id FROM down UNION SELECT p.automation_id FROM automation_approvals p JOIN down ON p.lead_of=down.id WHERE p.revoked_at IS NULL)"
         ),
         (root, why),
     )?;
@@ -456,23 +476,55 @@ pub(super) fn of(
             continue;
         }
         // The Bot itself uses the harness's own login, also where the project has an account.
-        let to = match limits::first(db, lanes, project, &choice.provider)? {
-            Some(lane) => Some(lane.to.clone()),
-            None => known(db, project, choice)?,
-        };
-        let to = to.ok_or_else(|| {
-            StoreError::Refused(format!(
-                "Sei cannot tell yet where {} sends what it is told, and for whom. Run something \
-                 on it once, and allow it then",
-                bots::runs_on(choice)
-            ))
-        })?;
-        all.push(Route {
-            choice: choice.clone(),
-            to,
+        all.push(match limits::first(db, lanes, project, &choice.provider)? {
+            Some(lane) => Route {
+                choice: choice.clone(),
+                to: lane.to.clone(),
+            },
+            None => own(db, project, choice)?,
         });
     }
     Ok(all)
+}
+
+/// The same with the harness's own login, as the Bot itself uses it.
+pub(super) fn own(db: &Connection, project: &str, choice: &Choice) -> Result<Route> {
+    let to = known(db, project, choice)?.ok_or_else(|| {
+        StoreError::Refused(format!(
+            "Sei cannot tell yet where {} sends what it is told, and for whom. Run something \
+             on it once, and allow it then",
+            bots::runs_on(choice)
+        ))
+    })?;
+    Ok(Route {
+        choice: choice.clone(),
+        to,
+    })
+}
+
+/// Why something that runs on this, and sends what it is told there, is none of `routes`, if so.
+pub(super) fn off(
+    routes: &[Route],
+    (provider, model): (&str, Option<&str>),
+    to: &Destination,
+    none: &'static str,
+) -> Option<&'static str> {
+    if to.endpoint.is_none() || to.account.is_none() {
+        return Some("Sei could not tell where this would send what it is told, or for whom");
+    }
+    // One that the harness chose by itself was allowed as that.
+    let same = |route: &&Route| {
+        route.choice.provider == provider
+            && (route.choice.model.is_none() || route.choice.model.as_deref() == model)
+    };
+    let mut same = routes.iter().filter(same).peekable();
+    if same.peek().is_none() {
+        return Some(none);
+    }
+    (!same.any(|route| route.to == *to)).then_some(
+        "this would send what it is told somewhere else, for another account or by other rules \
+         than you allowed",
+    )
 }
 
 pub(super) fn listed(policy: &Value) -> Result<Vec<Route>> {
@@ -499,7 +551,8 @@ pub(super) fn not_on(
         .query_map([bot, project], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let in_goals = narrow(tx, Some(bot), project, |route| route.choice != *choice)?;
-    if held.is_empty() && !in_goals {
+    let in_rules = automations::not_on(tx, bot, project, choice)?;
+    if held.is_empty() && !in_goals && !in_rules {
         return Err(StoreError::CannotRun(
             "nothing was allowed to start by itself on that in this project",
         ));
@@ -626,20 +679,9 @@ fn may_go(
     let Some(routes) = bound(tx, &session)? else {
         return Ok(None);
     };
-    let known = to.endpoint.is_some() && to.account.is_some();
-    // One that the harness chose by itself was allowed as that.
-    let same = |route: &&Route| {
-        route.choice.provider == provider
-            && (route.choice.model.is_none() || route.choice.model == model)
-    };
-    let reason = match routes.iter().find(same) {
-        Some(route) if known && route.to == *to => return Ok(None),
-        _ if !known => "Sei could not tell where this would send what it is told, or for whom",
-        Some(_) => {
-            "this would send what it is told somewhere else, for another account or by other rules \
-             than you allowed"
-        }
-        None => "you did not let work start by itself on this, or not any more",
+    let none = "you did not let work start by itself on this, or not any more";
+    let Some(reason) = off(&routes, (&provider, model.as_deref()), to, none) else {
+        return Ok(None);
     };
     Ok(Some(Refused {
         why: Limit::Elsewhere,

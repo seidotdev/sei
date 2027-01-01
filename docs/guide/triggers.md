@@ -37,7 +37,7 @@ sei tasks run <check-id>          # look now
 
 At each time Sei asks the model of the Bot that leads the Goal, apart from the Bot's conversation, whether there is anything to do. It is shown the Bot's instructions and notes, how the Tasks of the Goal stand, and the end of the conversation, and it has no tools. If there is nothing to do, the look is over, and the conversation stays as it is. If there is, or if the model cannot tell, Sei wakes the Bot itself, and the Bot suggests what is missing. Use one check for each question. Only one look is taken at a time. Whatever comes up during it makes one more look afterwards, not a pile of them. If nobody saw how a look ended, for example because the machine went down, Sei asks you before that check looks again.
 
-If you give the Goal to [another Bot](bots-and-sessions.md#hand-work-to-another-bot), that one looks from then on, in the checks that are there and in new ones. It has to work in the project of the check. Otherwise Sei says so, and nobody looks.
+If you give the Goal to [another Bot](bots-and-sessions.md#hand-work-to-another-bot), that one looks from then on, in the checks that are there and in new ones. It has to work in the project of the check. Otherwise Sei says so, and nobody looks. Nobody looks either in a check that an earlier version of Sei made for another Bot than the one that leads its Goal. `sei tasks board` says so for each one, and you cancel it and make it again.
 
 What a look costs counts toward the budget of the Goal.
 

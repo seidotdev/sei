@@ -3,7 +3,7 @@
 use crate::{
     id::{AgentId, ConnectorId, GateId, ProjectId, TriggerId, WorkItemId},
     policy::Budget,
-    store::{Lane, StoreCaller, StoreResult, Timing},
+    store::{Choice, Lane, Route, StoreCaller, StoreResult, Timing},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -21,6 +21,10 @@ pub struct Rule {
     pub goal_id: Option<WorkItemId>,
     /// Who does it. A rule that looks for work for a Goal is done by the Bot that leads this one.
     pub bot_id: AgentId,
+    /// What that may run on for this rule. Where each of them sends what it is told is looked up when
+    /// somebody is asked to approve the version, and approved with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<Choice>,
     pub when: When,
     pub action: Action,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,15 +149,31 @@ pub struct Precheck {
     pub reads: BTreeSet<String>,
 }
 
-/// Something that the rule is about to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Something that the rule is about to do. A [`Route`] is what that would run on and where that one
+/// sends what it is told, both as they are at this moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deed {
     Read(Source),
     Create(ProjectId),
-    Run(ProjectId),
+    Run(ProjectId, Route),
     Send(ConnectorId),
+    /// Its Bot looks, and is told of what was found.
+    Wake(Route),
     /// What it suggests in this project begins without asking. Approving the rule does not allow that.
-    Begin(ProjectId),
+    Begin(ProjectId, Route),
+}
+
+/// One thing that the rule may run on in a project, and where that sends what it is told. Nothing is
+/// put together of two of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleRoute {
+    /// Without one, it is what its Bot runs on when the rule wakes that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(flatten)]
+    pub route: Route,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -175,10 +195,12 @@ pub enum AutomationChange {
         id: TriggerId,
         version: u32,
     },
-    /// What was approved does not hold any longer.
+    /// What was approved does not hold any longer, or with `on` only that it runs on this.
     Revoke {
         id: TriggerId,
         version: u32,
+        #[serde(default)]
+        on: Option<Choice>,
     },
     Pause {
         id: TriggerId,
@@ -239,6 +261,10 @@ pub struct AutomationVersion {
 pub struct Approval {
     pub gate_id: GateId,
     pub scope: Scope,
+    /// What it may run on, as the card showed it.
+    pub on: Vec<RuleRoute>,
+    /// The Goal or the Task that its Bot led then. The approval ends when another one leads that.
+    pub lead_of: Option<WorkItemId>,
     pub member: String,
     pub device: Option<String>,
     pub approved_at: String,

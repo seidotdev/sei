@@ -11,7 +11,7 @@ use sei_types::{
     store::{HandOver, HandedOver, StoreResult},
 };
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -68,8 +68,6 @@ fn plan(db: &Connection, id: &str, to: AgentId, also: &[WorkItemId]) -> Result<H
                AND EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id AND r.agent_id=g.agent_id AND r.outcome IS NULL))),
            json_array(w.owner_agent_id,w.parent_id,w.project_id,w.lead_named,w.lifecycle,w.trigger_kind,
              (SELECT json_group_array(g.id) FROM (SELECT id FROM standing_grants WHERE scope=w.id AND revoked_at IS NULL ORDER BY id) g),
-             (SELECT json_group_array(p.gate_id) FROM (SELECT p.gate_id FROM automation_versions v JOIN automation_approvals p
-                ON p.automation_id=v.automation_id AND p.version=v.version WHERE v.looks_for=w.id AND p.revoked_at IS NULL ORDER BY p.gate_id) p),
              (SELECT json_group_array(r.id||'/'||r.attempt_no) FROM runs r WHERE r.task_id=w.id AND r.outcome IS NULL),
              (SELECT json_array(count(*),sum(r.attempt_no)) FROM runs r WHERE r.task_id=w.id),
              (SELECT json_group_array(g.id||g.status) FROM (SELECT id,status FROM gates WHERE work_item_id=w.id AND status IN ('pending','approved') ORDER BY id) g),
@@ -131,17 +129,32 @@ fn plan(db: &Connection, id: &str, to: AgentId, also: &[WorkItemId]) -> Result<H
         }
     }
     let (mut moves, mut stays, mut what) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rules = BTreeMap::new();
     if !named || from.as_ref() != Some(&bot) || !also.is_empty() {
         for (one, goes, state) in all {
             match goes {
                 true => {
-                    what.push(json!([one.id, one.revision, one.session_id, state]));
+                    let its = automations::of_work(db, &one.id)?;
+                    let cards: Vec<_> = its
+                        .iter()
+                        .map(|(_, gate, lead_of)| (gate, lead_of))
+                        .collect();
+                    what.push(json!([one.id, one.revision, one.session_id, state, cards]));
+                    rules.extend(its.into_iter().map(|(rule, _, of)| (rule.id, (rule, of))));
                     moves.push(one);
                 }
                 false => stays.push(one.id),
             }
         }
     }
+    let rules = rules.into_values().map(|(mut rule, of)| {
+        rule.ends = of.is_some_and(|of| moves.iter().any(|one| one.id == of));
+        if rule.ends {
+            rule.bot_id = to;
+        }
+        rule
+    });
+    let rules = rules.collect();
     // What it goes on with counts too.
     let on: String = db.query_row(
         "SELECT coalesce(model_config_json,'') FROM agents WHERE id=?",
@@ -155,6 +168,7 @@ fn plan(db: &Connection, id: &str, to: AgentId, also: &[WorkItemId]) -> Result<H
         to,
         moves,
         stays,
+        rules,
         seen,
     })
 }

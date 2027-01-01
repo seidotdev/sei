@@ -9,17 +9,18 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use sei_types::{
     automation::{
         Action, Approval, AutomationChange, AutomationChanged, AutomationStore, AutomationVersion,
-        AutomationView, Deed, Rule, Scope, Source, WHOLE, When,
+        AutomationView, Deed, Rule, RuleRoute, Scope, Source, WHOLE, When,
     },
     id::{DeviceId, GateId, ProjectId, TriggerId},
     sanitize::canonical_content_sha256,
     schema::{GrantTarget, Permission},
-    store::{Lane, StoreCaller, StoreResult, Timing},
+    store::{Choice, HandedRule, Lane, Route, StoreCaller, StoreResult, Timing},
 };
 use serde_json::{Value, json};
 
 const METHOD: &str = "automation.change";
 const MOST_PARTS: usize = 64;
+const OTHER_LEAD: &str = "another Bot leads that now; approve a version for that one";
 const CHANGED: StoreError =
     StoreError::CannotRun("this has changed since you looked at it; look at the rule again");
 
@@ -118,10 +119,65 @@ fn end(tx: &Transaction<'_>, which: &str, of: &str, why: &str) -> Result<()> {
     Ok(())
 }
 
-/// Another Bot leads this Goal, so what the one before could look for there has to be approved again.
-pub(super) fn handed(tx: &Transaction<'_>, goal: &str) -> Result<()> {
-    let of = "(automation_id,version) IN (SELECT automation_id,version FROM automation_versions WHERE looks_for=?1)";
-    end(tx, of, goal, routes::HANDED)
+/// A rule that was approved for this Goal or Task or for whoever leads it, the card that it was
+/// approved on, and what its Bot led then.
+pub(super) fn of_work(
+    db: &Connection,
+    item: &str,
+) -> Result<Vec<(HandedRule, String, Option<String>)>> {
+    type Row = (String, u32, String, String, String, Option<String>);
+    let rows: Vec<Row> = db
+        .prepare_cached(
+            "SELECT p.automation_id,p.version,v.rule_json->>'$.name',v.rule_json->>'$.bot_id',p.gate_id,p.lead_of
+             FROM automation_approvals p JOIN automation_versions v ON v.automation_id=p.automation_id AND v.version=p.version
+             WHERE p.revoked_at IS NULL AND (p.goal_id=?1 OR p.lead_of=?1) ORDER BY 1",
+        )?
+        .query_map([item], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.into_iter()
+        .map(|(id, version, name, bot, gate, lead_of)| {
+            let rule = HandedRule {
+                id: id.parse().map_err(|_| StoreError::Reconcile)?,
+                version,
+                name,
+                bot_id: bot.parse().map_err(|_| StoreError::Reconcile)?,
+                ends: false,
+            };
+            Ok((rule, gate, lead_of))
+        })
+        .collect()
+}
+
+/// Another Bot leads this, so what the one before did because it led it has to be approved again.
+pub(super) fn handed(tx: &Transaction<'_>, item: &str) -> Result<()> {
+    end(tx, "lead_of=?1", item, routes::HANDED)
+}
+
+/// Nothing that was approved runs on `choice` in this project any more, by rules that this Bot does.
+pub(super) fn not_on(
+    tx: &Transaction<'_>,
+    bot: &str,
+    project: &str,
+    choice: &Choice,
+) -> Result<bool> {
+    let its = "project_id=?3 AND gate_id IN (SELECT p.gate_id FROM automation_approvals p JOIN automation_versions v
+        ON v.automation_id=p.automation_id AND v.version=p.version WHERE p.revoked_at IS NULL AND v.rule_json->>'$.bot_id'=?4)";
+    unroute(tx, choice, its, &[project, bot])
+}
+
+fn unroute(tx: &Transaction<'_>, choice: &Choice, which: &str, of: &[&str]) -> Result<bool> {
+    let mut all = vec![Some(choice.provider.as_str()), choice.model.as_deref()];
+    all.extend(of.iter().map(|one| Some(*one)));
+    let n = tx.execute(
+        &format!(
+            "UPDATE automation_routes SET revoked_at={NOW} WHERE revoked_at IS NULL AND route_json->>'$.provider'=?1
+               AND route_json->>'$.model' IS ?2 AND {which}"
+        ),
+        rusqlite::params_from_iter(all),
+    )?;
+    Ok(n > 0)
 }
 
 /// The device has no access any more.
@@ -129,16 +185,23 @@ pub(super) fn take_back(tx: &Transaction<'_>, device: &str) -> Result<()> {
     end(tx, "device=?1", device, "device_revoked")
 }
 
-/// Who looks or works for it now.
-fn lead(db: &Connection, rule: &Rule) -> Result<Option<String>> {
-    match (&rule.action, rule.goal_id) {
-        (Action::Discover { .. }, Some(goal)) => Ok(db
-            .prepare_cached("SELECT owner_agent_id FROM work_items WHERE id=?")?
-            .query_row([goal.to_string()], |r| r.get(0))
-            .optional()?
-            .flatten()),
-        _ => Ok(Some(rule.bot_id.to_string())),
-    }
+/// Whether this Bot leads it now.
+fn leads(db: &Connection, bot: &str, item: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM work_items WHERE id=? AND owner_agent_id=?")?
+        .exists([item, bot])?)
+}
+
+/// What the Bot of this rule leads that the rule is for, if it does.
+fn lead_of(db: &Connection, rule: &Rule) -> Result<Option<String>> {
+    let of = match rule.action {
+        Action::Continue { task_id } => Some(task_id),
+        _ => rule.goal_id,
+    };
+    Ok(match of.map(|id| id.to_string()) {
+        Some(of) if leads(db, &rule.bot_id.to_string(), &of)? => Some(of),
+        _ => None,
+    })
 }
 
 /// What keeps the rule from doing anything, whatever that is, if something does.
@@ -155,15 +218,21 @@ fn hinders(db: &Connection, rule: &Rule) -> Result<Option<String>> {
         if !db.prepare_cached(there)?.exists([&bot])? {
             return Err(StoreError::CannotRun("there is no such Bot"));
         }
-        if lead(db, rule)?.as_ref() != Some(&bot) {
-            return Err(StoreError::CannotRun(
-                "another Bot leads its Goal now; approve a version that names that one",
-            ));
+        // It looks as whoever leads the Goal.
+        if let (Action::Discover { .. }, Some(goal)) = (&rule.action, rule.goal_id)
+            && !leads(db, &bot, &goal.to_string())?
+        {
+            return Err(StoreError::CannotRun(OTHER_LEAD));
         }
         bots::listens(db, &bot)?;
+        let (roleless, why) = bots::ROLELESS;
+        let none = format!("SELECT 1 FROM (SELECT ? AS owner_agent_id) w WHERE {roleless}");
+        if db.prepare_cached(&none)?.exists([&bot])? {
+            return Err(StoreError::CannotRun(why));
+        }
         if let Action::Continue { task_id } = rule.action {
             let of_goal: Option<Option<String>> = db
-                .prepare_cached("SELECT goal_id FROM work_items WHERE id=? AND kind='task' AND lifecycle='open' AND cancel_at IS NULL")?
+                .prepare_cached("SELECT goal_id FROM work_items WHERE id=? AND kind='task' AND lifecycle='open' AND plan_status='ready' AND cancel_at IS NULL")?
                 .query_row([task_id.to_string()], |r| r.get(0))
                 .optional()?;
             match of_goal {
@@ -171,6 +240,8 @@ fn hinders(db: &Connection, rule: &Rule) -> Result<Option<String>> {
                 Some(_) => return Err(StoreError::CannotRun("its Task is not for the same Goal")),
                 None => return Err(StoreError::CannotRun("its Task is not open any more")),
             }
+            // It, or something between it and the Goal, can be stopped by itself.
+            estop::refuse_new(db, Some(&task_id.to_string()))?;
         }
         Ok(())
     };
@@ -194,16 +265,57 @@ fn stands(db: &Connection, id: TriggerId, version: u32, rule: &Rule) -> Result<O
         None => "nobody approved this version, or that was taken back",
         Some((now, _)) if now != version => "another version of the rule was approved",
         _ if row.paused_at.is_some() => "the rule is paused",
+        _ if !still_leads(db, id, rule)? => OTHER_LEAD,
         _ => return hinders(db, rule),
     };
     Ok(Some(why.into()))
+}
+
+/// Whether its Bot leads what it led when this was approved.
+fn still_leads(db: &Connection, id: TriggerId, rule: &Rule) -> Result<bool> {
+    let of: Option<String> = db
+        .prepare_cached(
+            "SELECT lead_of FROM automation_approvals WHERE automation_id=? AND revoked_at IS NULL",
+        )?
+        .query_row([id.to_string()], |r| r.get(0))?;
+    match of {
+        Some(of) => leads(db, &rule.bot_id.to_string(), &of),
+        None => Ok(true),
+    }
+}
+
+/// What the approved version may run on in this project now, or without one when the Bot looks.
+fn approved_on(db: &Connection, id: TriggerId, project: Option<ProjectId>) -> Result<Vec<Route>> {
+    let rows: Vec<String> = db
+        .prepare_cached(
+            "SELECT r.route_json FROM automation_routes r JOIN automation_approvals p ON p.gate_id=r.gate_id AND p.revoked_at IS NULL
+             WHERE p.automation_id=? AND r.project_id IS ? AND r.revoked_at IS NULL ORDER BY r.id",
+        )?
+        .query_map((id.to_string(), project.map(|id| id.to_string())), |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.iter()
+        .map(|row| Ok(serde_json::from_str(row)?))
+        .collect()
+}
+
+/// Why this would not be what somebody approved that it runs on, where, and for whom.
+fn off(
+    db: &Connection,
+    id: TriggerId,
+    project: Option<ProjectId>,
+    on: &Route,
+) -> Result<Option<String>> {
+    let all = approved_on(db, id, project)?;
+    let what = (on.choice.provider.as_str(), on.choice.model.as_deref());
+    let none = "the rule was not approved to run on this, or not any more";
+    Ok(routes::off(&all, what, &on.to, none).map(Into::into))
 }
 
 fn in_project(
     db: &Connection,
     rule: &Rule,
     project: ProjectId,
-    runs: bool,
+    on: Option<&Choice>,
 ) -> Result<Option<String>> {
     let (bot, project) = (rule.bot_id.to_string(), project.to_string());
     if !bots::allows(db, &bot, &project)? {
@@ -215,11 +327,7 @@ fn in_project(
     let Some(goal) = rule.goal_id else {
         return Ok(None);
     };
-    let choice = match runs {
-        true => bots::choice(db, &bot)?,
-        false => None,
-    };
-    routes::past(db, &goal.to_string(), &project, choice.as_ref())
+    routes::past(db, &goal.to_string(), &project, on, true)
 }
 
 /// Why this version may not do this now, if so: what was approved, and what its Bot, the project, its
@@ -238,13 +346,17 @@ pub(super) fn lacks(
     let Some((_, scope)) = approved(db, id)? else {
         return Err(StoreError::Reconcile);
     };
-    let (allowed, of) = match deed {
-        Deed::Read(of) => (scope.reads.contains(&of), "to read this"),
-        Deed::Create(of) | Deed::Begin(of) => {
-            (scope.creates.contains(&of), "to make Tasks in this project")
+    let (allowed, of) = match &deed {
+        Deed::Read(of) => (scope.reads.contains(of), "to read this"),
+        Deed::Create(of) | Deed::Begin(of, _) => {
+            (scope.creates.contains(of), "to make Tasks in this project")
         }
-        Deed::Run(of) => (scope.runs.contains(&of), "to run anything in this project"),
-        Deed::Send(to) => (scope.sends.contains(&to), "to send anything there"),
+        Deed::Run(of, _) => (scope.runs.contains(of), "to run anything in this project"),
+        Deed::Send(to) => (scope.sends.contains(to), "to send anything there"),
+        Deed::Wake(_) => (
+            matches!(rule.action, Action::Discover { .. }),
+            "to have its Bot look",
+        ),
     };
     if !allowed {
         return Ok(Some(format!("the rule was not approved {of}")));
@@ -253,24 +365,28 @@ pub(super) fn lacks(
         match object {
             Some(object) if only.contains(object) => {}
             // It has to look before it knows which ones there are.
-            None if matches!(deed, Deed::Read(_)) => {}
+            None if matches!(deed, Deed::Read(_) | Deed::Wake(_)) => {}
             _ => return Ok(Some("the rule was approved for other objects only".into())),
         }
     }
-    let why = match deed {
+    let why = match &deed {
         Deed::Read(Source::Channel(of)) | Deed::Send(of) => channel(db, &rule, &of.to_string())?,
         Deed::Read(Source::Project(of)) => in_reach(db, &rule, &of.to_string())?,
-        Deed::Create(of) | Deed::Begin(of) => in_project(db, &rule, of, false)?,
-        Deed::Run(of) => in_project(db, &rule, of, true)?,
+        Deed::Create(of) => in_project(db, &rule, *of, None)?,
+        Deed::Run(of, on) | Deed::Begin(of, on) => in_project(db, &rule, *of, Some(&on.choice))?,
+        Deed::Wake(_) => None,
     };
-    match deed {
-        Deed::Begin(of) if why.is_none() => {
-            let may = signed(db, id, version, &rule, of)?;
-            Ok((!may).then(|| {
-                "nobody allowed this version to begin what it suggests without asking".into()
-            }))
-        }
-        _ => Ok(why),
+    if why.is_some() {
+        return Ok(why);
+    }
+    match &deed {
+        Deed::Run(of, on) => off(db, id, Some(*of), on),
+        Deed::Wake(on) => off(db, id, None, on),
+        Deed::Begin(of, on) => match off(db, id, Some(*of), on)? {
+            None => signed(db, id, version, &rule, *of, on),
+            why => Ok(why),
+        },
+        _ => Ok(None),
     }
 }
 
@@ -283,36 +399,53 @@ fn in_reach(db: &Connection, rule: &Rule, project: &str) -> Result<Option<String
 }
 
 fn channel(db: &Connection, rule: &Rule, id: &str) -> Result<Option<String>> {
-    let of: Option<Option<String>> = db
-        .prepare_cached("SELECT filter_config_json->>'$.project' FROM connectors WHERE id=?")?
-        .query_row([id], |r| r.get(0))
+    type Row = (Option<String>, bool, bool, bool);
+    let of: Option<Row> = db
+        .prepare_cached(
+            "SELECT filter_config_json->>'$.project',coalesce(filter_config_json->>'$.off',0),
+               status='connected' AND NOT EXISTS(SELECT 1 FROM agents a WHERE a.id=owner_bot_id AND a.bot_role='space_coordinator'),
+               owner_bot_id IS NOT NULL AND owner_bot_id<>?2 FROM connectors WHERE id=?1",
+        )?
+        .query_row([id, &rule.bot_id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?;
-    match of {
-        None => Ok(Some("there is no such channel any more".into())),
-        Some(None) => Ok(None),
-        Some(Some(project)) => in_reach(db, rule, &project),
-    }
+    let why = match of {
+        None | Some((_, true, ..)) => "this channel was removed",
+        Some((_, _, false, _)) => "this channel is not connected now",
+        Some((.., true)) => "this channel is there for another Bot",
+        // One that is there for nobody by name is there for all.
+        Some((None, ..)) => return Ok(None),
+        Some((Some(project), ..)) => return in_reach(db, rule, &project),
+    };
+    Ok(Some(why.into()))
 }
 
-/// Whether the user let this very version begin what it suggests, on what the Bot runs on now.
+/// Why the user did not let this very version begin what it suggests on this, if so.
 fn signed(
     db: &Connection,
     id: TriggerId,
     version: u32,
     rule: &Rule,
     project: ProjectId,
-) -> Result<bool> {
+    on: &Route,
+) -> Result<Option<String>> {
     let (bot, project) = (rule.bot_id.to_string(), project.to_string());
-    let Some(choice) = bots::choice(db, &bot)? else {
-        return Ok(false);
-    };
+    // That rests on what was said of the Goals above, and not only within it.
     if let Some(goal) = rule.goal_id
-        && routes::past(db, &goal.to_string(), &project, Some(&choice))?.is_some()
+        && let Some(why) = routes::past(db, &goal.to_string(), &project, Some(&on.choice), false)?
     {
-        return Ok(false);
+        return Ok(Some(why));
     }
     let this = format!("g.policy_json->>'$.version'={version}");
-    Ok(routes::granted(db, (&bot, &project), &id.to_string(), &choice, &this)?.is_some())
+    let none = "nobody allowed this version to begin what it suggests without asking";
+    let given = routes::granted(db, (&bot, &project), &id.to_string(), &on.choice, &this)?;
+    let Some((_, policy)) = given else {
+        return Ok(Some(none.into()));
+    };
+    let all = routes::listed(&serde_json::from_str(&policy)?)?;
+    let what = (on.choice.provider.as_str(), on.choice.model.as_deref());
+    Ok(routes::off(&all, what, &on.to, none).map(Into::into))
 }
 
 /// Whether the rule makes sense by itself. What may have changed since is looked at each time.
@@ -375,6 +508,10 @@ fn fits(db: &Connection, rule: &Rule) -> Result<()> {
                 .any(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())))
     {
         return no("a precheck has a script, and the SHA-256 of all that this one runs");
+    }
+    let wakes = matches!(rule.action, Action::Discover { .. });
+    if rule.on.is_empty() && (wakes || !rule.scope.runs.is_empty()) {
+        return no("say what it may run on");
     }
     let said = |text: &str| !text.trim().is_empty();
     match &rule.action {
@@ -441,10 +578,37 @@ fn add(tx: &Transaction<'_>, from: Option<(TriggerId, u32)>) -> Result<TriggerId
     Ok(id)
 }
 
+/// Where all that the rule may run on sends what it is told now, in each project and for its Bot.
+fn reach(db: &Connection, lanes: &[Lane], rule: &Rule) -> Result<Vec<RuleRoute>> {
+    let mut all = Vec::new();
+    let mut add = |project_id, routes: Vec<Route>| {
+        all.extend(routes.into_iter().map(|route| RuleRoute {
+            project_id,
+            route,
+            revoked_at: None,
+        }));
+    };
+    if matches!(rule.action, Action::Discover { .. }) {
+        let own = (rule.on.iter()).map(|choice| routes::own(db, "", choice));
+        add(None, own.collect::<Result<_>>()?);
+    }
+    for project in rule.scope.runs.union(&rule.scope.creates) {
+        let on = routes::of(db, lanes, &project.to_string(), &rule.on)?;
+        add(Some(*project), on);
+    }
+    Ok(all)
+}
+
 /// One card for the draft, in place of any for an older one.
-fn ask(tx: &Transaction<'_>, id: TriggerId, version: u32, rule: &Rule) -> Result<()> {
+fn ask(
+    tx: &Transaction<'_>,
+    (id, version): (TriggerId, u32),
+    rule: &Rule,
+    lanes: &[Lane],
+) -> Result<()> {
     withdraw(tx, id)?;
-    let what = json!({ "automation": { "id": id, "version": version } });
+    let on = reach(tx, lanes, rule)?;
+    let what = json!({ "automation": { "id": id, "version": version, "on": on } });
     upkeep::ask(
         tx,
         &rule.bot_id.to_string(),
@@ -470,10 +634,23 @@ pub(super) fn approve(
     let (member, device) = bots::giver(tx, device)?;
     end(tx, "automation_id=?1", &id.to_string(), "replaced")?;
     tx.execute(
-        &format!("INSERT INTO automation_approvals(gate_id,automation_id,version,scope_json,member,device,approved_at)
-         VALUES(?,?,?,?,?,?,{NOW})"),
-        (gate.to_string(), id.to_string(), version, serde_json::to_string(&rule.scope)?, member, device),
+        &format!("INSERT INTO automation_approvals(gate_id,automation_id,version,scope_json,goal_id,lead_of,member,device,approved_at)
+         VALUES(?,?,?,?,?,?,?,?,{NOW})"),
+        (gate.to_string(), id.to_string(), version, serde_json::to_string(&rule.scope)?,
+         rule.goal_id.map(|id| id.to_string()), lead_of(tx, &rule)?, member, device),
     )?;
+    // What the card showed, and not what it would be by now.
+    let on: Vec<RuleRoute> = serde_json::from_value(what["on"].clone())?;
+    for one in on {
+        tx.execute(
+            "INSERT INTO automation_routes(gate_id,project_id,route_json) VALUES(?,?,?)",
+            (
+                gate.to_string(),
+                one.project_id.map(|id| id.to_string()),
+                serde_json::to_string(&one.route)?,
+            ),
+        )?;
+    }
     dropped(tx, id)
 }
 
@@ -503,7 +680,9 @@ pub(super) fn card(db: &Connection, what: &Value) -> Result<Value> {
         Some((now, _)) => Some(json!({ "version": now, "rule": rule(db, id, now)? })),
         None => None,
     };
-    Ok(json!({ "id": id, "version": version, "rule": rule(db, id, version)?, "approved": now }))
+    Ok(
+        json!({ "id": id, "version": version, "rule": rule(db, id, version)?, "on": what["on"], "approved": now }),
+    )
 }
 
 fn let_begin(
@@ -511,7 +690,6 @@ fn let_begin(
     (id, version): (TriggerId, u32),
     days: Option<u32>,
     device: Option<DeviceId>,
-    lanes: &[Lane],
 ) -> Result<()> {
     if approved(tx, id)?.map(|(now, _)| now) != Some(version) {
         return Err(CHANGED);
@@ -543,8 +721,14 @@ fn let_begin(
     let choice = bots::choice(tx, &bot)?.ok_or(StoreError::Conflict)?;
     let (member, device) = bots::giver(tx, device)?;
     for project in &rule.scope.creates {
+        let mut on = approved_on(tx, id, Some(*project))?;
+        on.retain(|route| route.choice == choice);
+        if on.is_empty() {
+            return Err(StoreError::CannotRun(
+                "the rule was not approved for what its Bot runs on now",
+            ));
+        }
         let project = project.to_string();
-        let on = routes::of(tx, lanes, &project, std::slice::from_ref(&choice))?;
         tx.execute(
             &format!("INSERT INTO standing_grants(id,bot_id,project_id,scope,model,grant_kind,policy_json,granted_by_member,granted_by_device,expires_at,created_at)
              VALUES(?,?,?,?,?,'auto_dispatch',?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||?||' days'),{NOW})"),
@@ -605,10 +789,10 @@ fn change(
             let current = approved(tx, id)?.map(|(version, _)| version) == Some(last);
             if last == 0 || rule(tx, id, last)? != **new {
                 write(tx, id, last + 1, new, &by)?;
-                ask(tx, id, last + 1, new)?;
+                ask(tx, (id, last + 1), new, lanes)?;
             } else if !current {
                 set(id, &format!("draft={last}"))?;
-                ask(tx, id, last, new)?;
+                ask(tx, (id, last), new, lanes)?;
             }
             id
         }
@@ -624,14 +808,24 @@ fn change(
             }
             let what = rule(tx, *id, *version)?;
             fits(tx, &what)?;
-            ask(tx, *id, *version, &what)?;
+            ask(tx, (*id, *version), &what, lanes)?;
             *id
         }
-        AutomationChange::Revoke { id, version } => {
+        AutomationChange::Revoke { id, version, on } => {
             if approved(tx, *id)?.map(|(now, _)| now) != Some(*version) {
                 return Err(CHANGED);
             }
-            end(tx, "automation_id=?1", &id.to_string(), "withdrawn")?;
+            let name = id.to_string();
+            let its = "gate_id=(SELECT gate_id FROM automation_approvals WHERE automation_id=?3 AND revoked_at IS NULL)";
+            match on {
+                None => end(tx, "automation_id=?1", &name, "withdrawn")?,
+                Some(on) if unroute(tx, on, its, &[&name])? => {}
+                Some(_) => {
+                    return Err(StoreError::CannotRun(
+                        "the rule was not approved to run on this",
+                    ));
+                }
+            }
             *id
         }
         AutomationChange::Pause { id } => {
@@ -655,7 +849,7 @@ fn change(
             *id
         }
         AutomationChange::Let { id, version, days } => {
-            let_begin(tx, (*id, *version), *days, device, lanes)?;
+            let_begin(tx, (*id, *version), *days, device)?;
             *id
         }
     };
@@ -675,8 +869,10 @@ fn versions(db: &Connection, id: TriggerId, only: Option<u32>) -> Result<Vec<Aut
          WHERE automation_id=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC",
     )?;
     let mut given = db.prepare_cached(
-        "SELECT gate_id,scope_json,member,device,approved_at,revoked_at,revoked_reason FROM automation_approvals
-         WHERE automation_id=? AND version=? ORDER BY rowid DESC",
+        "SELECT gate_id,scope_json,member,device,approved_at,revoked_at,revoked_reason,lead_of,
+           (SELECT json_group_array(json_patch(json_patch(r.route_json,json_object('project_id',r.project_id)),json_object('revoked_at',r.revoked_at)))
+            FROM (SELECT * FROM automation_routes WHERE gate_id=p.gate_id ORDER BY id) r)
+         FROM automation_approvals p WHERE automation_id=? AND version=? ORDER BY rowid DESC",
     )?;
     type Of = (u32, String, String, String);
     let rows: Vec<Of> = found
@@ -697,6 +893,12 @@ fn versions(db: &Connection, id: TriggerId, only: Option<u32>) -> Result<Vec<Aut
                     approved_at: r.get(4)?,
                     revoked_at: r.get(5)?,
                     revoked_reason: r.get(6)?,
+                    lead_of: (r
+                        .get::<_, Option<String>>(7)?
+                        .map(|id| id.parse())
+                        .transpose())
+                    .map_err(|_| StoreError::Reconcile)?,
+                    on: serde_json::from_str(&r.get::<_, String>(8)?)?,
                 });
             }
             Ok(AutomationVersion {
@@ -733,10 +935,13 @@ fn view(db: &Connection, id: TriggerId) -> Result<AutomationView> {
                 ))?
                 .query_row((id.to_string(), project.to_string()), |r| r.get(0))
                 .optional()?;
-            if let Some(until) = until
-                && lacks.is_none()
-                && signed(db, id, now.version, &now.rule, *project)?
-            {
+            let choice = bots::choice(db, &now.rule.bot_id.to_string())?;
+            let on = (approved_on(db, id, Some(*project))?.into_iter())
+                .find(|route| Some(&route.choice) == choice.as_ref());
+            let (Some(until), Some(on)) = (until, on) else {
+                continue;
+            };
+            if self::lacks(db, id, now.version, Deed::Begin(*project, on), None)?.is_none() {
                 begins.push((*project, until));
             }
         }
