@@ -101,7 +101,8 @@ fn find(tx: &Transaction<'_>, bot: &str, turn: &str, now: bool, quote: &str) -> 
     let found: Option<String> = tx
         .query_row(
             &format!(
-                "SELECT e.id FROM timeline_events e WHERE {SAID} AND (NOT ?4 OR e.physical_session_id=?2)
+                "SELECT e.id FROM timeline_events e WHERE {SAID} AND e.physical_session_id IN (SELECT id FROM physical_sessions WHERE agent_id=?1)
+                   AND (NOT ?4 OR e.physical_session_id=?2)
                    AND e.codec=0 AND instr(e.payload_json->>'$.text',?3)>0 AND {} ORDER BY e.seq DESC LIMIT 1",
                 scope::held("e.physical_session_id", "?5")
             ),
@@ -341,7 +342,7 @@ pub(super) fn copies(tx: &Transaction<'_>, event: &str) -> Result<Vec<String>> {
         ids.extend(
             tx.prepare_cached(
                 "SELECT e.id FROM timeline_events e JOIN timeline_events o ON o.id=?1 AND e.agent_id=o.agent_id AND e.seq>o.seq
-                 WHERE e.kind='tool.call' AND e.codec=0
+                 WHERE e.kind='tool.call' AND e.codec=0 AND e.physical_session_id IN (SELECT id FROM physical_sessions WHERE agent_id=o.agent_id)
                    AND (instr(e.payload_json,'sei_propose_task')>0 OR instr(e.payload_json,'sei_add_to_task')>0)
                    AND (instr(e.payload_json,?2)>0 OR instr(e.payload_json,?3)>0)",
             )?

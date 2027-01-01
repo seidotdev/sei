@@ -754,7 +754,7 @@ fn operations(db: &rusqlite::Connection, agent: AgentId) -> Result<Vec<Operation
     let mut query = db.prepare(
         "SELECT e.id,e.seq,e.agent_id,e.occurred_at,e.payload_json FROM timeline_events e
          WHERE e.agent_id IN (SELECT id FROM agents WHERE id=?1 OR fork_from_agent_id=?1)
-           AND e.kind IN ('branch.created','checkpoint') AND e.codec=0 AND e.payload_json->>'$.action' IS NOT 'dispatch'
+           AND (e.kind='branch.created' OR e.kind='checkpoint') AND e.codec=0 AND e.payload_json->>'$.action' IS NOT 'dispatch'
            AND (e.agent_id=?1 OR json_extract(e.payload_json,'$.source_agent_id')=?1) ORDER BY e.seq",
     )?;
     let rows = query.query_map([agent.to_string()], |r| {

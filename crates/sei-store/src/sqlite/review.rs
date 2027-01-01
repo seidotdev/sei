@@ -516,11 +516,10 @@ fn last_check(db: &Connection, id: &str) -> Result<Option<Value>> {
     let observed = session::OBSERVED;
     let found: Option<(String, String)> = db
         .prepare_cached(&format!(
-            "SELECT {observed}->>'$.reason',{observed}->'$.content_blocks[0]' FROM work_items w JOIN timeline_events e ON e.agent_id=w.bound_agent_id
+            "SELECT {observed}->>'$.reason',{observed}->'$.content_blocks[0]' FROM work_items w JOIN runs r ON r.task_id=w.id
+             JOIN run_attempts t ON t.run_id=r.id JOIN timeline_events e ON e.physical_session_id=t.physical_session_id AND e.agent_id=w.bound_agent_id
              WHERE w.id=? AND e.seq>w.context_reset_seq AND e.kind='execution.observed' AND e.codec=0
-               AND {observed}->>'$.scope'='verification'
-               AND EXISTS(SELECT 1 FROM runs r JOIN run_attempts t ON t.run_id=r.id
-                 WHERE r.task_id=w.id AND t.physical_session_id=e.physical_session_id) ORDER BY e.seq DESC LIMIT 1"
+               AND {observed}->>'$.scope'='verification' ORDER BY e.seq DESC LIMIT 1"
         ))?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
