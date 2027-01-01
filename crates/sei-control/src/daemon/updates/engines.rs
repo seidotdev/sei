@@ -185,6 +185,16 @@ pub(in crate::daemon) async fn choose(
     }
 }
 
+struct Summed<'a, R>(R, &'a mut Sha256);
+
+impl<R: io::Read> io::Read for Summed<'_, R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(to)?;
+        self.1.update(&to[..n]);
+        Ok(n)
+    }
+}
+
 /// Unpack what was signed, and nothing that would be outside of its folder. No script of it runs.
 fn unpack(home: &Path, part: &Path, engine: &Engine) -> io::Result<Copy> {
     let no = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_owned());
@@ -205,7 +215,9 @@ fn unpack(home: &Path, part: &Path, engine: &Engine) -> io::Result<Copy> {
     }
     let inside = new.join(INSIDE);
     fs::create_dir_all(&inside)?;
-    let packed = flate2::read::GzDecoder::new(io::BufReader::new(fs::File::open(part)?));
+    let mut sum = Sha256::new();
+    let read = Summed(fs::File::open(part)?, &mut sum);
+    let packed = flate2::read::GzDecoder::new(io::BufReader::new(read));
     let mut packed = tar::Archive::new(packed);
     let (mut size, mut count) = (0u64, 0);
     for one in packed.entries()? {
@@ -238,6 +250,11 @@ fn unpack(home: &Path, part: &Path, engine: &Engine) -> io::Result<Copy> {
         let mut to = how.open(&at)?;
         io::copy(&mut one, &mut to)?;
         to.sync_all()?;
+    }
+    // Of the bytes that were unpacked, and not of what the file was before or is after.
+    io::copy(&mut packed.into_inner().into_inner(), &mut io::sink())?;
+    if data_encoding::HEXLOWER.encode(&sum.finalize()) != engine.build {
+        return Err(no("it is not what was signed"));
     }
     if !inside.join(&engine.program).symlink_metadata()?.is_file() {
         return Err(no("the program is not in it"));
@@ -303,10 +320,14 @@ async fn step(shared: &Shared, name: &str, asked: bool) -> Result<(), String> {
         .filter(|b| !state.withdrawn(b))
         .and_then(version);
     let newest = named(&state, name).map(|(_, e)| e).filter(|e| {
-        managed.on && !managed.bad.contains_key(&e.build) && now < Version::read(&e.version)
+        managed.on
+            && state.offered(&e.build)
+            && !managed.bad.contains_key(&e.build)
+            && now < Version::read(&e.version)
     });
     let again =
         (state.offers.iter()).filter(|e| e.harness == name && managed.wants.contains(&e.build));
+    let again = again.filter(|e| state.offered(&e.build));
     let lacks: Vec<_> = (again.chain(newest))
         .filter(|e| !managed.copies.contains_key(&e.build))
         .collect();
@@ -328,14 +349,19 @@ async fn step(shared: &Shared, name: &str, asked: bool) -> Result<(), String> {
             .map(|m| m.copies.contains_key(build));
         Ok::<_, String>(copies == Some(true))
     };
+    // What was signed can have run out while it came.
     if let Some(new) = newest
         && there(&new.build)?
+        && updates.state().map_err(text)?.offered(&new.build)
     {
         let with = Brought::with(&new.build);
         let missing = trial(shared, name, &with).await.map_err(text)?;
         let kept = updates.change(|state| {
+            let offered = state.offered(&new.build);
             let managed = state.engines.entry(name.into()).or_default();
-            if missing.is_empty() {
+            if missing.is_empty() && !offered {
+                // It stays here, and is tried again when it is signed again.
+            } else if missing.is_empty() {
                 managed.before = managed.current.replace(new.build.clone());
                 managed.follows.clear();
                 managed.stays.clear();
@@ -529,9 +555,9 @@ mod tests {
         use tar::EntryType::{Regular, Symlink};
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
-        let engine = |program: &str| Engine {
+        let engine = |build: &str, program: &str| Engine {
             harness: "codex".into(),
-            build: "ab".into(),
+            build: build.into(),
             name: "codex.tgz".into(),
             size: 1,
             version: "1.2.3".into(),
@@ -541,8 +567,10 @@ mod tests {
         };
         let part = home.join("part");
         let unpacks = |entries: &[_], program: &str| {
-            fs::write(&part, packed(entries)).unwrap();
-            unpack(home, &part, &engine(program))
+            let bytes = packed(entries);
+            fs::write(&part, &bytes).unwrap();
+            let build = data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes));
+            unpack(home, &part, &engine(&build, program)).map(|copy| (copy, build))
         };
         for bad in [
             &[("p/run", Regular), ("../../out", Regular)][..],
@@ -555,10 +583,20 @@ mod tests {
         }
         // It would be found there, by a way that leads out first.
         assert!(unpacks(&[("p/run", Regular)], "../node_modules/p/run").is_err());
-        assert!(!home.join("out").exists() && !home.join(FOLDER).join("ab").exists());
+        // Nor what is other bytes than those that were signed.
+        fs::write(&part, packed(&[("p/run", Regular)])).unwrap();
+        let other = data_encoding::HEXLOWER.encode(&Sha256::digest("other"));
+        assert!(unpack(home, &part, &engine(&other, "p/run")).is_err());
+        let there = fs::read_dir(home.join(FOLDER)).unwrap();
+        assert!(!home.join("out").exists());
+        assert!(
+            there
+                .into_iter()
+                .all(|one| one.unwrap().file_name() == "new")
+        );
 
-        let copy = unpacks(&[("p/run", Regular), ("p/lib", Regular)], "p/run").unwrap();
-        let inside = folder(home, "ab").join(INSIDE);
+        let (copy, build) = unpacks(&[("p/run", Regular), ("p/lib", Regular)], "p/run").unwrap();
+        let inside = folder(home, &build).join(INSIDE);
         assert_eq!(contents(&inside).unwrap(), copy.sum);
         fs::write(inside.join("p/lib"), "ho").unwrap();
         assert_ne!(contents(&inside).unwrap(), copy.sum);

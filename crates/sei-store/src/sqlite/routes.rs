@@ -135,7 +135,9 @@ pub(super) fn begin_in_goal(tx: &Transaction<'_>, task: &str) -> Result<()> {
            OR json_array_length(coalesce(w.way_json->'$.repositories','[]'))>1
            OR EXISTS(SELECT 1 FROM agents a WHERE a.id=w.owner_agent_id AND a.paused_at IS NOT NULL)
            OR EXISTS(SELECT 1 FROM work_items g WHERE g.id=w.goal_id AND (g.origin_role<>'owner' OR g.plan_status<>'ready'))
-           OR EXISTS(SELECT 1 FROM work_items o WHERE o.work_fingerprint=w.work_fingerprint AND o.plan_status='rejected')",
+           OR EXISTS(SELECT 1 FROM work_items o WHERE o.work_fingerprint=w.work_fingerprint AND o.plan_status='rejected')
+           -- What a check finds begins only by what was said of the check.
+           OR EXISTS(SELECT 1 FROM coordination_duties d JOIN json_each(d.members_json) m ON m.value=w.id WHERE d.duty_kind='patrol')",
         "",
     )];
     if against(tx, task, &plain)?.is_some() {
@@ -260,11 +262,30 @@ fn policy(projects: &BTreeMap<String, Vec<Route>>, max_open: u32) -> Value {
     json!({ "projects": projects, "max_open": max_open, "on": on })
 }
 
-/// Nothing that was allowed for a Goal, or a check, in the tree of `root` holds any longer.
-pub(super) fn forget(tx: &Transaction<'_>, root: &str, why: &str) -> Result<()> {
+/// Nothing that was allowed for a Goal in the tree of `root` holds any longer, nor for a check if
+/// `checks` too.
+pub(super) fn forget(tx: &Transaction<'_>, root: &str, why: &str, checks: bool) -> Result<()> {
+    revoke(
+        tx,
+        root,
+        why,
+        if checks { "1" } else { "project_id IS NULL" },
+    )
+}
+
+/// What may begin by itself for a Goal has a limit. Without any, somebody has to allow it again.
+pub(super) fn unlimited(tx: &Transaction<'_>, root: &str) -> Result<()> {
+    let without = format!(
+        "project_id IS NULL AND EXISTS(SELECT 1 FROM work_items w WHERE w.id=scope AND w.budget_json IS NULL AND NOT {})",
+        graph::over_is("p.budget_json IS NOT NULL")
+    );
+    revoke(tx, root, "it has no budget any more", &without)
+}
+
+fn revoke(tx: &Transaction<'_>, root: &str, why: &str, which: &str) -> Result<()> {
     tx.execute(
         &format!(
-            "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?2 WHERE revoked_at IS NULL AND scope IN (
+            "UPDATE standing_grants SET revoked_at={NOW},revoked_reason=?2 WHERE revoked_at IS NULL AND {which} AND scope IN (
                WITH RECURSIVE down(id) AS (SELECT ?1 UNION SELECT c.id FROM work_items c JOIN down ON c.parent_id=down.id OR (c.goal_id=down.id AND c.execution_mode='wake_bot'))
                SELECT id FROM down)"
         ),

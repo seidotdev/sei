@@ -64,8 +64,7 @@ fn text(e: SeiError) -> io::Error {
 fn go_back(home: &Path, change: &Change, why: &str) -> io::Result<()> {
     let _one = alone_in(home)?;
     let mut state = State::read(home)?;
-    let least = state.least.as_deref().and_then(Version::read);
-    if state.withdrawn(&change.old_build) || Version::read(&change.old.version) < least {
+    if (state.unsafe_now(Some(&change.old_build), &change.old.version)).is_some() {
         return Err(io::Error::other(format!(
             "{why}. The version before it is not safe any more either, so somebody has to install \
              another one here"
@@ -298,7 +297,7 @@ impl Here {
                 good: false,
             },
         )?;
-        programs::take_ready(home).map_err(text)?;
+        programs::take_ready(home, build).map_err(text)?;
         let taken = self.updates.change(|state| {
             (state.ready, state.approved, state.waits) = (None, None, None);
         });
@@ -473,6 +472,20 @@ pub async fn launch(home: &Path, stop: impl Future<Output = ()>) -> io::Result<u
         let program = match programs::start(home) {
             Ok(program) => program,
             Err(e) => {
+                let trying = changing(home).filter(|change| !change.good);
+                if let Some(change) = trying {
+                    go_back(home, &change, &e.message)?;
+                    continue;
+                }
+                let state = State::known(home)?;
+                let own = env!("CARGO_PKG_VERSION");
+                if let Some(why) = state.unsafe_now(programs::own_build(), own) {
+                    return Err(io::Error::other(format!(
+                        "{}. This one, version {own}, does not go on instead: {why}. Somebody has to \
+                         install another one here",
+                        e.message
+                    )));
+                }
                 crate::log!("sei: {}. This one goes on.", e.message);
                 programs::choose(home).map_err(text)?;
                 None

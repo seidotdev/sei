@@ -18826,7 +18826,7 @@ mod graph {
                 on: vec![],
                 max_open: Some(n),
             };
-            self.set(key, goal, to)
+            self.set(&format!("allow {key}"), goal, to)
         }
 
         /// A Goal of this Bot, with a limit for what it may cost.
@@ -19070,6 +19070,176 @@ mod graph {
         let free = (s.pool).release(&StoreCaller::Host, "go", StopScope::Space, &at, &[]);
         block_on(free).unwrap();
         assert_eq!(begins(g, "stopped1"), []);
+    }
+
+    #[test]
+    fn what_a_check_finds_begins_only_by_what_was_said_of_the_check_too() {
+        let s = space();
+        let bot = in_both(&s, "lead");
+        // The check goes along to the Bot that the Goal is handed to.
+        let watched = |key: &str, title: &str, read: &[&str]| {
+            let goal = s.goal(key);
+            let check = s.check(goal, title, read);
+            s.hands(goal, bot);
+            let most = update(vec![], None, Some(at_most(50.0)));
+            s.set(&format!("{key} budget"), goal, most).unwrap();
+            (goal, check)
+        };
+        let (g, check) = watched("G", "Guides", &[]);
+        s.allows("goal", g, &[s.a], 9).unwrap();
+        let finds = |version: &str| {
+            s.set(version, check, WorkItemChange::Look).unwrap();
+            let (turn, duty) = s.woken_again(bot);
+            let new = Proposal {
+                goal_id: None,
+                as_goal: false,
+                uses: vec![],
+                project_id: s.a,
+                title: format!("Fix {version}"),
+                objective: None,
+                done_when: Some("the tests pass".into()),
+                check: None,
+                subject: finding("x", Some(["the guide", version, "fix it"])).subject,
+                race: Vec::new(),
+                budget: None,
+                quotes: Vec::new(),
+                how: Default::default(),
+            };
+            let fix = block_on((s.pool).propose(turn.physical_session_id, version, &new)).unwrap();
+            s.through(&turn, &[&duty[0]], &fix.to_string()).unwrap();
+            s.end(&turn, Outcome::Succeeded);
+            (s.settles(&turn).granted, fix)
+        };
+        let (begins, fix) = finds("1");
+        assert_eq!(begins, [], "nobody let the check start anything");
+        assert_eq!(view_of(&s, fix).plan_status, "draft");
+        s.set("no", fix, WorkItemChange::Cancel).unwrap();
+        let yes = WorkItemChange::Allow { days: Some(30) };
+        s.set("check", check, yes).unwrap();
+        let (begins, fix) = finds("2");
+        assert_eq!(begins, [], "another version of it was refused");
+        s.set("nor", fix, WorkItemChange::Cancel).unwrap();
+
+        // What was said of the Goal limits the check, which has its own word otherwise.
+        let (g, check) = watched("H", "Releases", &["svc:repo:/releases"]);
+        s.allows("elsewhere", g, &[s.b], 9).unwrap();
+        let yes = WorkItemChange::Allow { days: Some(30) };
+        s.set("check 2", check, yes).unwrap();
+        let looks = |key: &str| {
+            s.set(key, check, WorkItemChange::Look).unwrap();
+            s.found(&[finding(key, Some([key, "1", "fix"]))])
+        };
+        assert_eq!(looks("out of it"), []);
+        s.allows("here", g, &[s.a], 9).unwrap();
+        assert_eq!(looks("within").len(), 1);
+    }
+
+    #[test]
+    fn what_was_allowed_for_a_goal_needs_what_it_was_allowed_with() {
+        let s = space();
+        let bot = in_both(&s, "lead");
+        let ended = |goal| view_of(&s, goal).scope.and_then(|said| said.revoked_reason);
+        let none = || update(vec![], None, Some(sei_types::policy::Budget::default()));
+        // The budget of the one above is enough, until it is gone as well.
+        let g = s.paid("paid", bot);
+        let part = s.inner(g, "part");
+        s.allows("g", g, &[s.a], 9).unwrap();
+        s.allows("part", part, &[s.a], 9).unwrap();
+        let own = update(vec![], None, Some(at_most(9.0)));
+        s.set("own", part, own).unwrap();
+        s.set("own gone", part, none()).unwrap();
+        assert_eq!([ended(g), ended(part)], [None, None]);
+        s.set("all gone", g, none()).unwrap();
+        assert!([g, part].map(ended).iter().all(Option::is_some));
+        let most = update(vec![], None, Some(at_most(50.0)));
+        s.set("paid again", g, most).unwrap();
+        let (done, _) = s.wants(bot, part, "after", &[(s.a, "after", false)]);
+        assert_eq!(done.granted, [], "to put it back does not allow it again");
+
+        // It was allowed where it was, though nothing was said of what it was in.
+        let (from, to) = (s.paid("from", bot), s.paid("to", bot));
+        let moves = s.inner(from, "moves");
+        s.allows("moves", moves, &[s.a], 9).unwrap();
+        let own = update(vec![], None, Some(at_most(9.0)));
+        s.set("moves own", moves, own).unwrap();
+        s.set("move", moves, update(vec![], Some(to), None))
+            .unwrap();
+        assert!(ended(moves).is_some());
+
+        let g = s.paid("ends", bot);
+        s.allows("ends", g, &[s.a], 9).unwrap();
+        let endless = Wording {
+            ongoing: Some(true),
+            ..Wording::default()
+        };
+        s.set("endless", g, WorkItemChange::Edit(endless)).unwrap();
+        assert!(ended(g).is_some());
+
+        // To ask first in a project, or to put that away, ends it there and nowhere else.
+        let g = s.paid("asks", bot);
+        let here = || {
+            let said = view_of(&s, g).scope.unwrap();
+            assert_eq!(said.revoked_reason, None);
+            said.projects.into_keys().collect::<Vec<_>>()
+        };
+        s.allows("both", g, &[s.a, s.b], 9).unwrap();
+        let first = BotChange::ProposeFirst { project_id: s.a };
+        s.change("first", bot, first).unwrap();
+        assert_eq!(here(), [s.b.to_string()]);
+        s.allows("both again", g, &[s.a, s.b], 9).unwrap();
+        let scope = StopScope::Project { project_id: s.b };
+        let at = block_on((s.pool).stop(&StoreCaller::Host, "pause", scope));
+        let at = at.unwrap().at;
+        block_on(s.pool.archive_project(&StoreCaller::Host, s.b)).unwrap();
+        block_on(s.pool.restore_project(&StoreCaller::Host, s.b)).unwrap();
+        block_on((s.pool).release(&StoreCaller::Host, "go", scope, &at, &[])).unwrap();
+        assert_eq!(here(), [s.a.to_string()]);
+    }
+
+    #[test]
+    fn a_goal_is_shown_to_the_user_with_what_can_be_done_about_it() {
+        let s = space();
+        let bot = in_both(&s, "lead");
+        let g = s.goal("G");
+        s.hands(g, bot);
+        let (done, ids) = s.wants(bot, g, "more", &[(s.a, "another Goal", true)]);
+        assert_eq!(done.waiting, ids);
+        let card = (s.cards().into_iter())
+            .find(|card| card.title.contains("another Goal"))
+            .unwrap();
+        assert_eq!(card.options[0].label, "Approve");
+        s.approve(ids[0]).unwrap();
+        assert_eq!(view_of(&s, ids[0]).plan_status, "ready");
+
+        // One that ran as a Task, and did not get there, is made of its parts from now on.
+        for (key, outcome) in [("failed", Outcome::Failed), ("done", Outcome::Succeeded)] {
+            let task = s.add(&WorkItemDraft {
+                title: key.into(),
+                ..task(&s, key)
+            });
+            s.runs(task, key, outcome);
+            s.set(&format!("{key} up"), task, WorkItemChange::Promote)
+                .unwrap();
+            let all = s.cards();
+            let about = |card: &&FeedCard| card.title.contains(key) && card.kind != "duty";
+            let options: Vec<_> = (all.iter().filter(about))
+                .flat_map(|card| &card.options)
+                .filter(|option| option.refused.is_none())
+                .map(|option| option.id.as_str())
+                .collect();
+            assert!(
+                !options.contains(&"retry") && !options.contains(&"cancel"),
+                "{key}: {options:?}"
+            );
+            if outcome != Outcome::Succeeded {
+                let no = why(s.set("is not", task, WorkItemChange::Complete));
+                assert!(no.contains("none of its Tasks"), "{no}");
+                s.runs(s.piece(task, "part"), "part", Outcome::Succeeded);
+            }
+            let done = format!("{key} is done");
+            s.set(&done, task, WorkItemChange::Complete).unwrap();
+            assert_eq!(s.lifecycle(task), "completed");
+        }
     }
 
     #[test]

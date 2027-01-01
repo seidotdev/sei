@@ -42,11 +42,16 @@ fn stop(dir: &Path) {
 }
 
 fn kept(dir: &Path) -> Value {
-    let db = rusqlite::Connection::open(dir.join("space/telemetry.db")).unwrap();
-    let json: String = db
-        .query_row("SELECT json FROM state", [], |r| r.get(0))
-        .unwrap();
-    serde_json::from_str(&json).unwrap()
+    let (file, mut json) = (dir.join("space/telemetry.db"), None);
+    // A daemon that just began can still be making it.
+    wait_for("what was chosen", || {
+        json = file.exists().then(|| {
+            let db = rusqlite::Connection::open(&file).unwrap();
+            db.query_row("SELECT json FROM state", [], |r| r.get::<_, String>(0))
+        });
+        matches!(json, Some(Ok(_)))
+    });
+    serde_json::from_str(&json.unwrap().unwrap()).unwrap()
 }
 
 /// What was chosen, without how far it was counted.

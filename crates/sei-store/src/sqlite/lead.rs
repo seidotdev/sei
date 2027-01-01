@@ -239,7 +239,7 @@ pub(super) fn alone(tx: &Transaction<'_>, id: &str) -> Result<()> {
         (id, &was),
     )?;
     // What it was allowed was allowed as a part of that.
-    routes::forget(tx, id, "its Goal stands by itself now")?;
+    routes::forget(tx, id, "its Goal stands by itself now", true)?;
     duties::changed(tx, &was, "a Goal in it goes on by itself now")?;
     duties::changed(tx, id, "it is no part of another Goal any more")
 }

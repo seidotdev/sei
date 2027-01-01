@@ -301,7 +301,7 @@ fn a_new_version_waits_until_the_user_has_tried_the_harness_of_a_plugin_with_it(
     let sum = ring::digest::digest(&ring::digest::SHA256, &next);
     let build = data_encoding::HEXLOWER.encode(sum.as_ref());
     let at = home.join(".local/share/sei/programs").join(&build);
-    fs::create_dir_all(&at).unwrap();
+    fs::create_dir_all(at.join("chosen")).unwrap();
     for private in [at.parent().unwrap(), &at] {
         fs::set_permissions(private, PermissionsExt::from_mode(0o700)).unwrap();
     }
@@ -319,6 +319,10 @@ fn a_new_version_waits_until_the_user_has_tried_the_harness_of_a_plugin_with_it(
         "rollout": 100, "urgent": false, "needs": [] } });
     fs::write(&state, said.to_string()).unwrap();
     fs::set_permissions(&state, PermissionsExt::from_mode(0o600)).unwrap();
+    let uses = home.join("space/program.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&uses).unwrap()).unwrap();
+    record["ready"] = json!({ "kept": build, "version": "9.0.0", "launch": 1 });
+    fs::write(&uses, record.to_string()).unwrap();
     e.start("work");
     let waits = || {
         let state: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap_or_default();

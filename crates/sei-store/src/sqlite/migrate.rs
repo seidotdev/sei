@@ -343,8 +343,9 @@ pub(super) fn drop_copies(path: &Path) -> Result<()> {
 }
 
 pub(super) fn fits(path: &Path, database: i64, events: u32) -> Result<bool> {
+    // One that is gone fits nobody: whoever had it would begin an empty one.
     let Some((format, _)) = chosen(path)? else {
-        return Ok(true);
+        return Ok(false);
     };
     if format > database {
         return Ok(false);

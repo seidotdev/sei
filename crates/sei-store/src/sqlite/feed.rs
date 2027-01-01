@@ -239,6 +239,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         command: Option<String>,
         /// What its Bot says that it is the answer to.
         follows: Value,
+        goal: bool,
     }
     // A Task that somebody took over, or that waits for an answer, asks for nothing else.
     let rows: Vec<Row> = db
@@ -250,10 +251,11 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                CASE WHEN {missed} THEN w.trigger_config_json->>'$.missed.why' END,{goes_on},{holds_up},
                iif({submitted},substr(w.event_match_key,5),NULL),w.plan_artifact_json->'$.asked',
                iif({stopped},w.trigger_config_json,NULL),w.verifier_json->>'$.command',
-               (SELECT json_group_array(json_object('work_item_id',f.id,'title',f.title)) FROM json_each(w.work_refs_json,'$.follows') x JOIN work_items f ON f.id=x.value)
+               (SELECT json_group_array(json_object('work_item_id',f.id,'title',f.title)) FROM json_each(w.work_refs_json,'$.follows') x JOIN work_items f ON f.id=x.value),
+               w.kind='goal'
              FROM work_items w LEFT JOIN runs r ON r.id=
                (SELECT id FROM runs l WHERE l.task_id=w.id ORDER BY l.admitted_at DESC,l.id DESC LIMIT 1)
-             WHERE NOT {groups} AND w.execution_mode<>'wake_bot' AND (
+             WHERE (w.plan_status='draft' OR NOT {groups}) AND w.execution_mode<>'wake_bot' AND (
                (w.lifecycle='completed' AND w.notify_on_done=1)
                OR (w.lifecycle='open' AND w.cancel_at IS NULL AND w.held_by_member_id IS NULL AND (
                  (w.plan_status='draft' AND (w.proposed_in IS NOT NULL OR {delegated} OR w.origin_role='unknown' OR {from} OR {submitted}
@@ -304,6 +306,7 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                 stopped: r.get(19)?,
                 command: r.get(20)?,
                 follows: r.get::<_, String>(21).map(|all| serde_json::from_str(&all).unwrap_or_default())?,
+                goal: r.get(22)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -333,7 +336,12 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
         let (kind, needs_you, options) = if row.lifecycle == "completed" {
             ("done", false, vec![option("seen", "Seen", None)])
         } else if row.plan == "draft" {
-            let start = option("approve", "Approve and start", None);
+            let label = if row.goal {
+                "Approve"
+            } else {
+                "Approve and start"
+            };
+            let start = option("approve", label, None);
             (
                 "proposal",
                 row.holds_up || super::handed::of(db, &row.id)?.is_some(),
@@ -357,7 +365,11 @@ fn tasks(db: &Connection, cards: &mut Vec<FeedCard>) -> Result<()> {
                     true => !duties::with_lead(db, &row.id)?,
                     false => review.is_some() || !review::coming(db, &row.id)?,
                 },
-                vec![accept(db)?, cancel],
+                // Nobody cancels a Goal. They end it, or add what is still to do.
+                match row.goal {
+                    true => vec![accept(db)?],
+                    false => vec![accept(db)?, cancel],
+                },
             )
         } else {
             ("failed", true, vec![retry, cancel])

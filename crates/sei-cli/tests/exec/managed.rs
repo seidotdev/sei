@@ -178,8 +178,28 @@ fn a_kept_copy_changes_only_as_it_was_signed_and_a_conversation_stays_with_its_o
     let (newer, with) = k.turn(None);
     assert_eq!(with.as_ref(), Some(&second));
 
-    // And this one does.
+    // And this one does. It does not come while nobody can tell whether it is still signed.
+    k.maker.is().breaks = Some(10);
     let third = k.signs(archive("0.183.0", "", ("", "")));
+    let file = k.dir.path().join("space/updates.json");
+    let start = Instant::now();
+    while !fs::read_to_string(&file).unwrap().contains(&third) {
+        assert!(start.elapsed() < Duration::from_secs(60), "it was not seen");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(k.up.take());
+    let mut known: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(known["offers_until_ms"].as_i64().unwrap() > 1);
+    known["offers_until_ms"] = json!(1);
+    fs::write(&file, known.to_string()).unwrap();
+    k.maker.says_for(-1, &k.all, &k.words);
+    k.maker.is().breaks = None;
+    let gets = k.maker.gets();
+    k.start();
+    std::thread::sleep(Duration::from_millis(3000));
+    assert_eq!(k.maker.gets(), gets);
+    assert!(!k.file(&third).exists());
+    k.says();
     let follows = |k: &Kept| {
         let start = Instant::now();
         while k.turn(Some(&old)).1.as_ref() != Some(&third) {

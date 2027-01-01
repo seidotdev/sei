@@ -18,6 +18,8 @@ const PRODUCT: &str = "sei";
 /// What a vendor made, as one archive, of which the makers of Sei signed that it may be used.
 const HARNESS: &str = "harness";
 const FILE: &str = "updates.json";
+/// What was said against versions, once more: it has to count also when the file above cannot be read.
+const AGAINST: &str = "withdrawn.json";
 /// Whoever may only withdraw, and not release.
 const ALARM: &str = "withdrawals";
 /// No program is larger. More is not even begun.
@@ -594,6 +596,8 @@ pub(crate) struct State {
     /// The copies of harnesses that Sei keeps, and all that are signed.
     pub engines: BTreeMap<String, Managed>,
     pub offers: Vec<Engine>,
+    /// Until when those are believed.
+    pub offers_until_ms: i64,
 }
 
 /// How far one machine is on its way to another version.
@@ -634,13 +638,61 @@ pub(crate) enum Stage {
 impl State {
     pub fn read(home: &Path) -> io::Result<Self> {
         match sei_link::identity::read_private(&home.join(FILE)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::said(home),
             read => read,
         }
     }
 
+    /// What was said against versions, whatever became of the rest.
+    pub fn known(home: &Path) -> io::Result<Self> {
+        Self::read(home).or_else(|_| Self::said(home))
+    }
+
+    fn said(home: &Path) -> io::Result<Self> {
+        let at = home.join(AGAINST);
+        match sei_link::identity::read_private(&at) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            read => read.map_err(|e| {
+                io::Error::other(format!(
+                    "what was withdrawn of Sei cannot be read from {}: {e}. To go on without that, \
+                     remove the file",
+                    at.display()
+                ))
+            }),
+        }
+    }
+
     pub fn write(&self, home: &Path) -> io::Result<()> {
+        let mut pairs = self.pairs.clone();
+        pairs.retain(|_, pair| !pair.works);
+        // First, so that whatever the other one goes by is in here too.
+        if !self.words.is_empty() || self.least.is_some() || !pairs.is_empty() || self.false_one {
+            let said = Self {
+                words: self.words.clone(),
+                least: self.least.clone(),
+                false_one: self.false_one,
+                pairs,
+                ..Self::default()
+            };
+            sei_link::identity::write_private(&home.join(AGAINST), &said, true)?;
+        }
         sei_link::identity::write_private(&home.join(FILE), self, true)
+    }
+
+    /// Why a version must not come back by itself, if it must not.
+    pub fn unsafe_now(&self, build: Option<&str>, version: &str) -> Option<&'static str> {
+        let least = self.least.as_deref().and_then(Version::read);
+        if build.is_some_and(|build| self.withdrawn(build)) {
+            return Some("it was withdrawn");
+        }
+        (Version::read(version) < least).then_some("it is older than what is safe")
+    }
+
+    /// Whether that copy of a harness may be had or begun with now.
+    pub fn offered(&self, build: &str) -> bool {
+        now_ms() < self.offers_until_ms
+            && !self.withdrawn(build)
+            && self.offers.iter().any(|engine| engine.build == build)
     }
 
     /// Take in what is signed now. What was said about a build before stays until that is changed.
@@ -661,6 +713,7 @@ impl State {
                 && !self.withdrawn(&e.build)
         };
         self.offers = signed.engines.iter().filter(fits).cloned().collect();
+        self.offers_until_ms = signed.until_ms;
     }
 
     /// The version that was signed for `side`, or else what it says of itself.

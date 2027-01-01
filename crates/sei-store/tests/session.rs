@@ -6360,6 +6360,12 @@ mod handover {
                     set(events);
                     assert!(fits(FORMAT), "{table}");
                 }
+                // An older one would make an empty one in its place.
+                drop((writes, pool));
+                std::fs::write(space.join("sei.db"), "").unwrap();
+                assert!(!fits(FORMAT));
+                std::fs::remove_file(space.join("sei.db")).unwrap();
+                assert!(!fits(FORMAT));
             }
 
             #[test]

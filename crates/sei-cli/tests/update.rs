@@ -320,6 +320,39 @@ fn a_newer_one_is_checked_and_waits_until_somebody_approves_it() {
     assert_eq!(fs::read(&kept).unwrap(), here.new);
     assert_eq!(here.running(), first);
 
+    let asks = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let link = sei_link::local::connect(&here.at("space"), false, None).await;
+            let mut link = link.unwrap().unwrap();
+            link.call_keyed("update.approve", json!({}), None).await
+        })
+    };
+    // Only what was checked is approved: not when it was changed since, and not another one.
+    for other in [false, true] {
+        if other {
+            let file = here.at("space/program.json");
+            let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let ready = &mut record["ready"]["kept"];
+            assert_eq!(*ready, *sha(&here.new));
+            *ready = json!(sha(b"another"));
+            fs::write(&file, record.to_string()).unwrap();
+        } else {
+            #[cfg(unix)]
+            fs::set_permissions(&kept, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            let mut file = fs::OpenOptions::new().append(true).open(&kept).unwrap();
+            std::io::Write::write_all(&mut file, b"!").unwrap();
+        }
+        let said = asks().unwrap_err().to_string();
+        assert!(said.contains("was changed or is another one"), "{said}");
+        here.done(&["update", "get"]);
+        assert_eq!(fs::read(&kept).unwrap(), here.new);
+    }
+
     // Being here is no permission.
     let takes = |why: &str| {
         let out = here.run(&kept, &["daemon", "upgrade"]);
@@ -328,19 +361,7 @@ fn a_newer_one_is_checked_and_waits_until_somebody_approves_it() {
         assert_eq!(here.running(), first);
     };
     takes("nobody approved it");
-    let approve = || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let link = sei_link::local::connect(&here.at("space"), false, None).await;
-            let mut link = link.unwrap().unwrap();
-            link.call_keyed("update.approve", json!({}), None)
-                .await
-                .unwrap()
-        });
-    };
+    let approve = || asks().unwrap();
     approve();
     here.done(&["update", "set", "remind"]);
     takes("nobody approved it");
@@ -582,9 +603,35 @@ fn a_withdrawn_one_begins_none_of_what_was_named_until_that_is_taken_back() {
     here.done(&["daemon", "start", "--offline"]);
     named(here.status());
     assert!(!runs("codex"));
+    // Nor does it end when the rest of what is known here is lost.
+    here.stop();
+    let (file, against) = (
+        here.at("space/updates.json"),
+        here.at("space/withdrawn.json"),
+    );
+    let said = fs::read(&against).unwrap();
+    fs::write(&file, "{").unwrap();
+    here.done(&["daemon", "start", "--offline"]);
+    assert!(!runs("codex") && runs("claude"));
+    here.stop();
+    fs::write(&against, "{").unwrap();
+    here.done(&["daemon", "start", "--offline"]);
+    let unknown = "what was withdrawn of Sei cannot be read";
+    let begins = [
+        "exec",
+        "--harness",
+        "claude",
+        "--project",
+        &project,
+        "hello",
+    ];
+    here.refused(&begins, unknown);
+    here.refused(&["update", "set", "pin"], unknown);
+    fs::write(&against, said).unwrap();
     here.stop();
     here.done(&["daemon", "start"]);
     here.done(&["update", "set", "pin"]);
+    named(here.status());
     here.maker.says(&[], &[word(2, &own, "cleared", json!([]))]);
     here.done(&["update", "check"]);
     assert!(!runs("codex"));
@@ -610,6 +657,7 @@ fn a_withdrawn_one_begins_none_of_what_was_named_until_that_is_taken_back() {
     let db = rusqlite::Connection::open(here.at("space/sei.db")).unwrap();
     db.pragma_update(None, "user_version", format - 1).unwrap();
     drop(db);
+    fs::write(&file, "{").unwrap();
     here.refused(
         &["daemon", "run", "--explicit"],
         "because of the database that it writes",
@@ -835,7 +883,17 @@ fn what_the_makers_sign_with_their_own_tool_is_believed_and_no_key_does_more_tha
     let known = &pairs[&format!("{}:{}", sha(&two), sha(&one))];
     assert_eq!(known["works"], true);
 
-    let word = json!({ "build": sha(&two), "is": "withdrawn", "why": "it loses input" });
+    // Whoever looks reads it in one way only, so that is how it is signed.
+    let bad = [
+        json!({ "build": "z".repeat(64), "is": "withdrawn" }),
+        json!({ "build": sha(&two), "is": "withdrawn", "product": "Sei" }),
+    ];
+    for bad in bad {
+        let bad = file("word.json", bad.to_string().as_bytes());
+        assert!(signs(&["withdraw", &at, &bad, &alarm]).is_err());
+    }
+    let build = sha(&two).to_uppercase();
+    let word = json!({ "build": build, "is": "withdrawn", "why": "it loses input" });
     signs(&[
         "withdraw",
         &at,

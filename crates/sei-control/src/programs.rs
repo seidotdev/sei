@@ -128,18 +128,32 @@ fn by(program: &Program) -> Option<&'static str> {
 /// This program.
 fn own() -> io::Result<Chosen> {
     let real = sei_os::fs::full(&std::env::current_exe()?)?;
-    let mut program = Program::File(homebrew(&real).unwrap_or_else(|| real.clone()));
-    // One whose bytes are not those of its name is just some file.
-    if let Some(name) = kept_as(&real)
-        && digest(&real)? == name
-    {
-        program = Program::Kept(name);
-    }
+    let program = match kept_as(&real) {
+        Some(name) if !is_build(&real, &name) => return Err(io::Error::other(changed(&real))),
+        Some(name) => Program::Kept(name),
+        None => Program::File(homebrew(&real).unwrap_or(real)),
+    };
     Ok(Chosen {
         program,
         version: env!("CARGO_PKG_VERSION").into(),
         launch: LAUNCH,
     })
+}
+
+fn changed(at: &Path) -> String {
+    format!("the copy at {} was changed after Sei kept it", at.display())
+}
+
+/// Whether the program at `at` may be started: a copy that Sei keeps only as what it was kept as.
+pub fn sound(at: &Path) -> Result<(), SeiError> {
+    let folder = sei_os::fs::full(at.parent().unwrap_or(at)).map_err(failed)?;
+    let at = folder.join(at.file_name().unwrap_or_default());
+    match kept_as(&at) {
+        Some(name) if !is_build(&at, &name) => {
+            Err(no(format!("{}, so it is not started", changed(&at))))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The digest in the name of the folder, if `real` is one of the copies.
@@ -174,10 +188,23 @@ fn read(home: &Path) -> Result<Option<Record>, SeiError> {
     }
 }
 
+/// The format of the database of this Space, 0 if it has none yet. One that is gone is not made anew.
+fn format(home: &Path, record: Option<&Record>) -> Result<i64, SeiError> {
+    match StorePool::chosen(home)? {
+        Some((format, _)) => Ok(format),
+        None if record.is_some_and(|record| record.database > 0) => Err(no(format!(
+            "the database of this Space, {}, is gone or empty. Nothing was made in its place: put a \
+             backup there, or use another directory for a new Space",
+            home.join("sei.db").display()
+        ))),
+        None => Ok(0),
+    }
+}
+
 /// The program of this Space, if it is another one than `own`.
 fn other(home: &Path, own: &Chosen, replaces: Option<&str>) -> Result<Option<Chosen>, SeiError> {
-    let database = StorePool::chosen(home)?;
     let Some(record) = read(home)? else {
+        let database = StorePool::chosen(home)?;
         let upgrade = "run `sei daemon upgrade` to have this one, version";
         let version = &own.version;
         return match database {
@@ -193,7 +220,7 @@ fn other(home: &Path, own: &Chosen, replaces: Option<&str>) -> Result<Option<Cho
             _ => Ok(None),
         };
     };
-    let format = database.map_or(0, |(format, _)| format);
+    let format = format(home, Some(&record))?;
     let to_next = |next: &Next| next.to.program == own.program && replaces == Some(&next.replaces);
     let now = match record.next {
         Some(next) if to_next(&next) => return Ok(None),
@@ -318,13 +345,15 @@ pub(crate) fn own_build() -> Option<&'static str> {
 /// Whether this program may make or change the database at `home`. One that was withdrawn for how it
 /// does that still opens a database that is as it needs it.
 fn may_write(home: &Path) -> Result<(), SeiError> {
-    let state = State::read(home).unwrap_or_default();
-    if state.words.is_empty() {
+    let state = State::known(home);
+    if state.as_ref().is_ok_and(|state| state.words.is_empty())
+        || StorePool::chosen(home)?.is_some_and(|(format, _)| format >= DATABASE_VERSION)
+    {
         return Ok(());
     }
+    let state = state.map_err(|e| no(e.to_string()))?;
     let limits = own_build().map_or(&[][..], |build| state.limits(build));
-    let changes = StorePool::chosen(home)?.is_none_or(|(format, _)| format < DATABASE_VERSION);
-    match limits.contains(&Limit::Write(DATABASE_VERSION)) && changes {
+    match limits.contains(&Limit::Write(DATABASE_VERSION)) {
         true => Err(no(format!(
             "this version of Sei, {}, was withdrawn because of the database that it writes, so it \
              makes none and changes none of an earlier version. Use another version",
@@ -393,13 +422,22 @@ pub fn uses(home: &Path, at: &Path) -> bool {
     now.is_some_and(|record| file(&record.now.program).is_ok_and(|now| now == at))
 }
 
-/// Have the copy that waits for the Space at `home` be the one that starts. Nothing serves it.
-pub(crate) fn take_ready(home: &Path) -> Result<Chosen, SeiError> {
+/// The copy that waits for the Space at `home`, if it is still `build`.
+pub(crate) fn waits(home: &Path, build: &str) -> Result<Chosen, SeiError> {
+    let ready = read(home)?.and_then(|record| record.ready);
+    let whole = |ready: &Chosen| file(&ready.program).is_ok_and(|at| is_build(&at, build));
+    ready.filter(whole).ok_or_else(|| {
+        no("the new version that waits here is gone, was changed or is another one; `sei update get` \
+            brings it again")
+    })
+}
+
+/// Have `build`, which waits for the Space at `home`, be the one that starts. Nothing serves it.
+pub(crate) fn take_ready(home: &Path, build: &str) -> Result<Chosen, SeiError> {
     let record = read(home)?.ok_or_else(|| no("this Space did not write down what it uses"))?;
-    let ready = record.ready.clone();
-    let ready = ready.ok_or_else(|| no("no new version is here and waits"))?;
+    let ready = waits(home, build)?;
     let now = ready.clone();
-    let database = StorePool::chosen(home)?.map_or(0, |(format, _)| format);
+    let database = format(home, Some(&record))?;
     write(home, |old| {
         let old = old.unwrap_or(record);
         Record {
@@ -462,8 +500,9 @@ pub(crate) fn entered(home: &Path, store: &StorePool) -> Result<(), SeiError> {
 /// Have this program open the Space at `home` from now on. Nothing serves it.
 pub fn choose(home: &Path) -> Result<(), SeiError> {
     let own = own().map_err(failed)?;
-    may_take_over(home, &own, read(home).ok().flatten().as_ref())?;
-    let format = StorePool::chosen(home)?.map_or(0, |(format, _)| format);
+    let record = read(home).ok().flatten();
+    let format = format(home, record.as_ref())?;
+    may_take_over(home, &own, record.as_ref())?;
     crate::handover::over(home).map_err(failed)?;
     write(home, |old| match old {
         Some(old) if old.now.program == own.program => Record {
@@ -493,8 +532,9 @@ pub fn choose(home: &Path) -> Result<(), SeiError> {
 /// Have this program take the Space over from the daemon of the launch `replaces`, once.
 pub fn hand_over(home: &Path, replaces: &str) -> Result<(), SeiError> {
     let own = own().map_err(failed)?;
-    may_take_over(home, &own, read(home).ok().flatten().as_ref())?;
-    let format = StorePool::chosen(home)?.map_or(0, |(format, _)| format);
+    let record = read(home).ok().flatten();
+    let format = format(home, record.as_ref())?;
+    may_take_over(home, &own, record.as_ref())?;
     let next = Some(Next {
         to: own.clone(),
         replaces: replaces.into(),
@@ -605,10 +645,12 @@ pub fn add(all: &Path, from: &Path, version: &str, launch: u32, id: &str) -> io:
         let digest = digest(&at)?;
         let to = all.join(&digest);
         match to.exists() {
-            true if self::digest(&to.join(NAME))? != digest => {
-                return Err(io::Error::other(format!("{} was changed", to.display())));
+            true if is_build(&to.join(NAME), &digest) => {}
+            true => {
+                // That one was changed.
+                moved(&at, &to.join(NAME))?;
+                sei_os::fs::sync_folder(&to)?;
             }
-            true => {}
             false => {
                 let about = About {
                     version: version.into(),

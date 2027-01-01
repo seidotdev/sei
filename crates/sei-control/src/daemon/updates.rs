@@ -170,6 +170,12 @@ impl Updates {
         })
     }
 
+    /// At least what was said against versions.
+    fn known(&self) -> io::Result<State> {
+        let state = self.state.lock().unwrap().clone();
+        state.or_else(|_| State::known(&self.home))
+    }
+
     /// What another program wrote meanwhile counts.
     fn fresh(&self) {
         if self.store.is_none() {
@@ -234,8 +240,10 @@ impl Updates {
 
     /// Why this version begins no turn with the harness or plugin `name`, if it must not.
     pub fn barred(&self, name: &str) -> Option<String> {
-        let state = self.state.lock().unwrap();
-        let limits = state.as_ref().map_or_else(|_| Vec::new(), own_limits);
+        let limits = match self.known() {
+            Ok(state) => own_limits(&state),
+            Err(e) => return Some(e.to_string()),
+        };
         limits.contains(&Limit::Run(name.into())).then(|| {
             format!(
                 "this version of Sei was withdrawn because of how it runs {name}, so it begins nothing \
@@ -982,10 +990,7 @@ async fn by_itself(updates: &Arc<Updates>) -> Result<(), SeiError> {
     let Some(found) = state.found.clone() else {
         return Ok(());
     };
-    let there = state
-        .ready
-        .as_ref()
-        .is_some_and(|ready| ready.build == found.build);
+    let there = is_here(updates, &state, &found.build);
     // So often in a row, each time after a longer wait, and then no more until somebody asks for it.
     let failed = state.failed.get(&found.build);
     let rests = failed.is_some_and(|failed| {
@@ -1099,11 +1104,18 @@ async fn change_over(shared: &Arc<Shared>) -> Result<(), SeiError> {
 pub(super) fn next(updates: &Arc<Updates>) -> Result<(String, PathBuf), SeiError> {
     let none = || no("no new version is here and waits; `sei update get` brings one");
     let ready = updates.state()?.ready.ok_or_else(none)?;
+    programs::waits(&updates.home, &ready.build)?;
     let at = programs::at(&ready.build).map_err(|e| kept_wrong(&e))?;
-    match programs::is_build(&at, &ready.build) {
-        true => Ok((ready.version, at)),
-        false => Err(no("the new version that waits here is gone or was changed")),
-    }
+    Ok((ready.version, at))
+}
+
+/// Whether `build` is here, checked, and waits.
+fn is_here(updates: &Arc<Updates>, state: &State, build: &str) -> bool {
+    state
+        .ready
+        .as_ref()
+        .is_some_and(|ready| ready.build == build)
+        && next(updates).is_ok()
 }
 
 /// Returns only if this daemon goes on, and says why.
@@ -1189,16 +1201,17 @@ pub async fn mend(
         &release,
         asked.is_some_and(|asked| asked["agree"] == true),
     )?;
-    if state
-        .ready
-        .as_ref()
-        .is_none_or(|ready| ready.build != release.build)
-    {
+    if !is_here(updates, &state, &release.build) {
         bring(updates, &release, from.as_deref())
             .await
             .map_err(no)?;
+        if said.until_ms <= now_ms() {
+            return Err(no(
+                "what was signed ran out while it came; the next try looks again",
+            ));
+        }
     }
-    crate::handover::again(home)?;
+    crate::handover::again(home, &release.build)?;
     Ok(release.version)
 }
 
@@ -1273,8 +1286,7 @@ pub(super) async fn prepare(shared: &View, params: &Value) -> Result<Value, SeiE
             let state = updates.state()?;
             let release = wanted(&state, &said, version.as_deref())?.clone();
             agree_to(updates, &release, agree)?;
-            let ready = state.ready.as_ref();
-            if ready.is_some_and(|ready| ready.build == release.build) {
+            if is_here(updates, &state, &release.build) {
                 return Ok(());
             }
             bring(updates, &release, from).await.map_err(no)
@@ -1318,7 +1330,7 @@ pub(super) async fn approve(shared: &View, params: &Value) -> Result<Value, SeiE
     }
     wanted(&state, &said, Some(&ready.version))?;
     agree_to(updates, &ready, params["agree"] == true)?;
-    let at = programs::at(&ready.build).map_err(|e| kept_wrong(&e))?;
+    let (_, at) = next(updates)?;
     let now = now_ms();
     let does = updates.policy(&state);
     updates.change(|state| {
@@ -1351,10 +1363,10 @@ pub(super) fn set(shared: &View, params: &Value) -> Result<Value, SeiError> {
         return Err(invalid("policy or channel is required"));
     }
     {
-        // Whoever chooses also mends what cannot be read. What was withdrawn is learned again.
+        // Whoever chooses also mends what cannot be read, but not what was said against versions.
         let mut state = updates.state.lock().unwrap();
         if state.is_err() {
-            *state = Ok(State::default());
+            *state = Ok(State::known(&updates.home).map_err(|e| no(e.to_string()))?);
         }
     }
     updates.halt.send_modify(|halt| *halt += 1);

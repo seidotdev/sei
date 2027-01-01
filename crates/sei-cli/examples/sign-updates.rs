@@ -60,6 +60,12 @@ fn digest(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
+/// As whoever looks reads it, who passes over any other way to write it.
+fn hex(build: &str) -> Option<String> {
+    let is = build.len() == 64 && build.bytes().all(|b| b.is_ascii_hexdigit());
+    is.then(|| build.to_ascii_lowercase())
+}
+
 /// In words, for `tough` counts time with another version of the same crate.
 fn after<T: std::str::FromStr<Err: std::fmt::Debug>>(days: i64) -> T {
     let at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * days);
@@ -135,10 +141,11 @@ async fn release(at: &Path, what: &Path, key: &str, alarm: Option<&str>) -> Res<
     for pair in &mut tried {
         for side in ["space", "worker"] {
             let is = pair[side].as_str().ok_or("who was tried with whom?")?;
-            let hex = is.len() == 64 && is.bytes().all(|b| b.is_ascii_hexdigit());
-            if !hex {
-                pair[side] = digest(&fs::read(beside.join(is))?).into();
+            pair[side] = match hex(is) {
+                Some(build) => build,
+                None => digest(&fs::read(beside.join(is))?),
             }
+            .into();
         }
         if !pair["works"].is_boolean() || !pair["protocol"].is_array() {
             return Err(format!("what came of it? {pair}").into());
@@ -176,6 +183,14 @@ async fn release(at: &Path, what: &Path, key: &str, alarm: Option<&str>) -> Res<
         }
         if about["product"].is_null() {
             about["product"] = "sei".into();
+        }
+        if !["sei", "harness"]
+            .map(Value::from)
+            .contains(&about["product"])
+        {
+            return Err(format!("{file}: what product is that? {}", about["product"]).into());
+        }
+        if about["product"] == "sei" {
             let of_it: Vec<_> = (tried.iter())
                 .filter(|pair| pair["space"] == build || pair["worker"] == build)
                 .collect();
@@ -192,11 +207,11 @@ async fn release(at: &Path, what: &Path, key: &str, alarm: Option<&str>) -> Res<
 
 async fn withdraw(at: &Path, what: &Path, key: &str) -> Res<()> {
     let mut word: Value = read(what)?;
-    if word["build"].as_str().is_none_or(|build| build.len() != 64)
-        || ![json!("withdrawn"), json!("cleared")].contains(&word["is"])
-    {
+    let build = word["build"].as_str().and_then(hex);
+    if build.is_none() || ![json!("withdrawn"), json!("cleared")].contains(&word["is"]) {
         return Err("which build, and is it withdrawn or cleared?".into());
     }
+    word["build"] = build.into();
     let mut list = list(at, ALARM)?;
     let numbers = list
         .targets
@@ -206,6 +221,12 @@ async fn withdraw(at: &Path, what: &Path, key: &str) -> Res<()> {
     word["number"] = number.into();
     if word["product"].is_null() {
         word["product"] = "sei".into();
+    }
+    if !["sei", "harness"]
+        .map(Value::from)
+        .contains(&word["product"])
+    {
+        return Err("it is of the product `sei` or `harness`".into());
     }
     add(&mut list, &format!("{ALARM}/{number}"), b"{}", &word)?;
     let holder = KeyHolder::Delegations(may_withdraw(at)?);

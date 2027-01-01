@@ -101,7 +101,7 @@ fn every_run_of_a_task_uses_its_session_and_a_fresh_start_tells_the_model_nothin
     );
     let (code, _, said) = run(dir, &goal, &[]);
     assert_eq!(code, 1, "{said}");
-    assert!(said.contains("split up"), "{said}");
+    assert!(said.contains("does not run itself"), "{said}");
     let (code, result, said) = run(dir, &task, &[]);
     assert_eq!(code, 0, "{said}");
     assert_eq!(result["run"]["outcome"], "completed", "{result}");

@@ -28,11 +28,12 @@ pub(super) const ONGOING: &str = "coalesce(w.plan_artifact_json->>'$.ongoing',0)
 
 /// It was split up, and only its parts are carried out. A suggestion for it splits nothing up.
 pub(super) const SPLIT: &str = "EXISTS(SELECT 1 FROM work_items c WHERE c.parent_id=w.id AND c.plan_status NOT IN ('draft','rejected'))";
-/// The Goal `w` is made of what is in it. One that nobody split up, and that has run, is accepted as a
-/// Task is.
+/// The Goal `w` is made of what is in it. One that nobody split up, and that delivered something when a
+/// Goal still ran, is accepted as a Task is.
 pub(super) fn groups() -> String {
     format!(
-        "(w.kind='goal' AND ({ONGOING} OR {SPLIT} OR NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=w.id)))"
+        "(w.kind='goal' AND ({ONGOING} OR {SPLIT} OR coalesce((SELECT r.outcome FROM runs r WHERE r.task_id=w.id
+           ORDER BY r.admitted_at DESC,r.id DESC LIMIT 1),'')<>'completed'))"
     )
 }
 /// What is above `w`, and `w` itself, as `up`. A patrol is under the Goal that it watches.
@@ -651,9 +652,9 @@ pub(super) fn leaves(tx: &Transaction<'_>, root: &str, goal: &str) -> Result<()>
     // What was allowed in it was allowed within what was said of that.
     let bounded =
         left("EXISTS(SELECT 1 FROM standing_grants g WHERE g.scope=p.id AND g.project_id IS NULL)");
-    if against(tx, root, &[(&bounded, "")])?.is_some() {
-        routes::forget(tx, root, "it is for another Goal now")?;
-    }
+    let checks = against(tx, root, &[(&bounded, "")])?.is_some();
+    // What was allowed for a Goal was allowed for it where it was.
+    routes::forget(tx, root, "it is for another Goal now", checks)?;
     let closed = left("p.visibility<>'project_shared'");
     if against(tx, root, &[(&closed, "")])?.is_some() {
         results::set_open(tx, root, false)?;

@@ -282,4 +282,20 @@ fn a_machine_that_changed_and_is_not_heard_of_is_not_known_to_have_failed() {
     a.stop();
     a.start(&here, "");
     a.has(&here, &here.new);
+
+    // That one is broken, and what starts it is older than what is safe: then nothing goes on.
+    a.stop();
+    a.done(&here, &["worker", "allow-updates", "--least", "10.0.0"]);
+    let all = a.dir.path().join(".local/share/sei/programs");
+    fs::remove_file(all.join(sha(&here.new)).join("sei")).unwrap();
+    a.start(&here, "");
+    let run = a.run.as_mut().unwrap();
+    let start = Instant::now();
+    while run.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "it goes on");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    a.run = None;
+    let said = fs::read_to_string(a.dir.path().join("run.log")).unwrap();
+    assert!(said.contains("does not go on instead"), "{said}");
 }

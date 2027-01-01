@@ -3,7 +3,7 @@
 //! it is there, whatever starts Sei for this Space first decides here which version that is.
 use crate::daemon::error;
 use crate::programs::{self, Chosen};
-use crate::update::{Failed, Limit, State, TRIES as GIVE_UP, Version, now_ms};
+use crate::update::{Failed, Limit, State, TRIES as GIVE_UP, now_ms};
 use sei_link::identity::{read_private, write_private};
 use sei_store::sqlite::{DATABASE_VERSION, StorePool};
 use sei_types::error::{ErrorCode, SeiError};
@@ -154,11 +154,11 @@ pub(crate) fn enter(home: &Path) -> Result<(), SeiError> {
 }
 
 /// Try the version that is here and waits, instead of the one that did not start.
-pub(crate) fn again(home: &Path) -> Result<(), SeiError> {
+pub(crate) fn again(home: &Path, build: &str) -> Result<(), SeiError> {
     // One that cannot be read says nothing of what the version before could open: then there is no way
     // back, and only a version that works ends this.
     let record = read(home).ok().flatten();
-    let new = programs::take_ready(home)?;
+    let new = programs::take_ready(home, build)?;
     let Some(record) = record else {
         return over(home).map_err(|e| no(e.to_string()));
     };
@@ -226,20 +226,18 @@ fn unsafe_to_return(home: &Path, old: &Old) -> Result<Option<String>, SeiError> 
     }
     let state = State::read(home)
         .map_err(|e| no(format!("it is not known whether it was withdrawn: {e}")))?;
-    if state.withdrawn(&old.build)
-        || state
-            .limits(&old.build)
-            .contains(&Limit::Write(old.database))
-    {
-        return Ok(Some("it was withdrawn".into()));
+    if let Some(why) = state.unsafe_now(Some(&old.build), &old.chosen.version) {
+        return Ok(Some(why.into()));
     }
-    let least = state.least.as_deref().and_then(Version::read);
-    if Version::read(&old.chosen.version) < least {
-        return Ok(Some("it is older than what is safe".into()));
+    let writes = Limit::Write(old.database);
+    if state.limits(&old.build).contains(&writes) {
+        return Ok(Some("it was withdrawn".into()));
     }
     match StorePool::fits(home, old.database, old.events)? {
         true => Ok(None),
-        false => Ok(Some("the newer one changed what is stored".into())),
+        false => Ok(Some(
+            "the newer one changed what is stored, or the database is gone".into(),
+        )),
     }
 }
 

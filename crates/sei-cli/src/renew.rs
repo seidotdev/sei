@@ -35,6 +35,7 @@ pub async fn change(
     ambient: Ambient,
 ) -> Result<(), (u8, String)> {
     let before = status(home).await.map_err(fail)?;
+    programs::sound(program).map_err(|e| (e.code.exit_code(), e.message))?;
     let wrong = |e: std::io::Error| (1, format!("{} was not started: {e}", program.display()));
     let mut command = tokio::process::Command::new(program);
     command

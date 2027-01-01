@@ -53,7 +53,13 @@ async fn machines(shared: &Shared) -> Result<Vec<Machine>, SeiError> {
 /// What the machine that says `said` may do for this Space, by all that is known now.
 pub(in crate::daemon) fn judge(updates: &Updates, said: &HostFacts) -> HostFacts {
     let (mut facts, its) = (said.clone(), side(said));
-    let state = updates.state().unwrap_or_default();
+    let state = match updates.known() {
+        Ok(state) => state,
+        Err(e) => {
+            facts.refused.get_or_insert(e.to_string());
+            return facts;
+        }
+    };
     match state.works(&Side::own(), &its) {
         Ok(Does::All) => {}
         Ok(Does::Only(names)) => facts.harnesses.retain(|name, _| names.contains(name)),

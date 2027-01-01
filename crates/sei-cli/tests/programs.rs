@@ -223,6 +223,23 @@ fn what_is_not_known_for_sure_opens_nothing() {
     });
     assert_eq!(here.started(OWN, "a"), here.new);
     here.stop("a");
+    // What it had is gone. That is no new Space.
+    let db = here.at("a/sei.db");
+    for empty in [true, false] {
+        for name in ["sei.db", "sei.db-wal", "sei.db-shm"] {
+            let _ = fs::remove_file(here.at("a").join(name));
+        }
+        if empty {
+            fs::write(&db, "").unwrap();
+        }
+        for program in [Path::new(OWN), &here.new] {
+            for args in [&["agents"][..], &["daemon", "run"], &["daemon", "upgrade"]] {
+                let said = here.refused(program, "a", args);
+                assert!(said.contains("is gone or empty"), "{args:?}: {said}");
+            }
+        }
+        assert_eq!(fs::read(&db).ok(), empty.then(Vec::new));
+    }
 }
 
 #[test]
@@ -322,5 +339,5 @@ fn a_copy_of_ours_is_there_for_as_long_as_something_needs_it() {
     let said = here.refused(OWN, "c", &["agents"]);
     assert!(said.contains("which is gone or was changed"), "{said}");
     let said = here.refused(changed.join(NAME), "c", &["daemon", "run"]);
-    assert!(said.contains("does not open it"), "{said}");
+    assert!(said.contains("was changed after Sei kept it"), "{said}");
 }

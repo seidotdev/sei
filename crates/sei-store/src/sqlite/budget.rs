@@ -83,7 +83,10 @@ pub(super) fn set(tx: &Transaction<'_>, id: &str, asked: &Budget) -> Result<()> 
                 "DELETE FROM budget_ledgers WHERE scope_kind='work_item' AND scope_id=?",
                 [id],
             )?;
-            Ok(())
+            match limited {
+                true => Ok(()),
+                false => super::routes::unlimited(tx, id),
+            }
         }
     }
 }
