@@ -245,11 +245,12 @@ The Bot that leads the Goal then splits it up and begins the Tasks, each in a sa
 - does not say how to tell that it is done,
 - is for another Bot, or for several repositories at once,
 - is something that you turned down before,
+- comes from a check, unless you [allowed that check](./triggers.md#what-a-suggestion-becomes) too,
 - or comes when as many as you allowed are open already.
 
 What you allow for a Goal holds for all of its parts, and is a limit for them: what you say of a part can only be less. Sei looks at all of it once more before each turn of this work sends anything to a model.
 
-It ends when its time is over, when you end it with `--off`, when you hand the Goal to another Bot, change what it says, move it into another Goal, or cancel what came of it. If you hand the Goal to another Bot, that one has to ask, and what you said stays a limit for the parts that the first Bot still leads. An emergency stop of the whole Space suspends it until you let it go on. Publishing, sending and spending still need [their own approval](../cli/commands.md#what-waits-for-you).
+It ends when its time is over, when you end it with `--off`, when you take away the last budget that holds for the Goal, hand the Goal to another Bot, change what it says, move it into another Goal, or cancel what came of it. If you hand the Goal to another Bot, that one has to ask, and what you said stays a limit for the parts that the first Bot still leads. An emergency stop of the whole Space suspends it until you let it go on. Publishing, sending and spending still need [their own approval](../cli/commands.md#what-waits-for-you).
 
 ### When a task is waiting for another task
 
