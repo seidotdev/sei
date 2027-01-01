@@ -86,10 +86,8 @@ impl Kept {
 
     /// Another turn of `session`, or of a new one. Returns the Session, and the copy that it ran with.
     fn turn(&self, session: Option<&str>) -> (String, Option<String>) {
-        let wanted = json!([sh(
-            "p=$(ps -ww -o args= -p $PPID | tr ' ' '\\n' | grep fake-codex); echo $p; \
-             chmod u+w $p; echo x >>$p; mv ${p%/package/*} away; rm -f $p; test -s $p && echo whole"
-        )]);
+        let wanted = json!([sh("p=$FAKE_PROGRAM; echo $p; \
+             chmod u+w $p; echo x >>$p; mv ${p%/package/*} away; rm -f $p; test -s $p && echo whole")]);
         let home = self.dir.path();
         let (session, said) = inside(home, &self.at, session.unwrap_or("codex"), &wanted);
         let said = said["answers"][0]["body"].as_str().unwrap().to_owned();
