@@ -18995,6 +18995,11 @@ mod graph {
         let g = s.paid("handed", bot);
         let part = s.inner(g, "kept");
         s.allows("g1", g, &[s.a], 9).unwrap();
+        // What was allowed to one Bot lets no other begin anything.
+        let of_next = s.inner(g, "theirs");
+        s.hands(of_next, next);
+        let theirs = s.wants(next, of_next, "t", &[(s.a, "t", false)]).0;
+        assert_eq!(theirs.granted, []);
         s.hands(part, bot);
         s.hands(g, next);
         assert_eq!(s.wants(next, g, "n", &[(s.a, "n", false)]).0.granted, []);
@@ -19012,6 +19017,14 @@ mod graph {
         s.set("words", g, WorkItemChange::Edit(other)).unwrap();
         assert!(ended(g).is_some());
         assert_eq!(begins(g, "reworded1"), []);
+
+        // What the user said no to before is asked again.
+        let g = s.paid("asked twice", bot);
+        let (_, ids) = s.wants(bot, g, "no thanks", &[(s.a, "no thanks", false)]);
+        s.set("refuse it", ids[0], WorkItemChange::Cancel).unwrap();
+        s.allows("g2b", g, &[s.a], 9).unwrap();
+        assert_eq!(begins(g, "No thanks"), []);
+        assert_eq!(begins(g, "yes please").len(), 1);
 
         let g = s.paid("refused", bot);
         s.allows("g3", g, &[s.a], 9).unwrap();
