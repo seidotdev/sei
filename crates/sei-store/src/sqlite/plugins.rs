@@ -5,7 +5,7 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use sei_types::{
-    id::{HookId, PluginId, ProjectId},
+    id::{HookId, PhysicalSessionId, PluginId, ProjectId},
     store::{
         HarnessCheck, Plugin, PluginBinding, PluginCall, PluginCallView, PluginContent,
         PluginDecision, PluginHook, PluginOutcome, PluginStore, StoreResult,
@@ -684,6 +684,49 @@ impl PluginStore for StorePool {
             (harness_checks(tx, &harness)?.into_iter())
                 .find(|check| check.print == print)
                 .ok_or(StoreError::Reconcile)
+        })
+        .await
+    }
+
+    async fn engine_of(&self, harness: &str, native: &str) -> StoreResult<Option<String>> {
+        let of = [harness, native].map(str::to_owned);
+        self.reading(move |db| {
+            // Each binding of a conversation says it anew, so the last one counts.
+            let last = db.query_row(
+                "SELECT engine FROM physical_sessions WHERE provider=?1 AND native_session_id=?2
+                 ORDER BY rowid DESC LIMIT 1",
+                of.each_ref(),
+                |r| r.get(0),
+            );
+            Ok(last.optional()?.flatten())
+        })
+        .await
+    }
+
+    async fn keep_engine(&self, of: PhysicalSessionId, engine: Option<&str>) -> StoreResult<()> {
+        let engine = engine.map(str::to_owned);
+        self.queued(move |tx| {
+            tx.execute(
+                "UPDATE physical_sessions SET engine=?1 WHERE id=?2 AND engine IS NOT ?1",
+                (engine, of.to_string()),
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn engines_used(&self) -> StoreResult<Vec<String>> {
+        self.reading(|db| {
+            // What a conversation was before its last binding is not gone on with, and nobody goes
+            // on with most that rested for long.
+            let mut query = db.prepare_cached(
+                "SELECT DISTINCT p.engine FROM physical_sessions p WHERE p.engine IS NOT NULL
+                 AND p.updated_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
+                 AND NOT EXISTS(SELECT 1 FROM physical_sessions l WHERE l.agent_id=p.agent_id
+                   AND l.ordinal>p.ordinal AND l.native_session_id IS NOT NULL)",
+            )?;
+            let all = query.query_map([], |r| r.get(0))?;
+            Ok(all.collect::<rusqlite::Result<_>>()?)
         })
         .await
     }

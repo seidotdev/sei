@@ -88,14 +88,29 @@ pub(super) struct Brought {
     pub at: Option<PathBuf>,
     /// The Sei that has it work, if that is not this one but the one to come.
     pub host: Option<PathBuf>,
+    /// What the conversation was last run with that it goes on with: a copy that Sei keeps, or
+    /// what the user installed.
+    pub was: Option<Option<String>>,
+    /// Only this copy, to try it.
+    pub with: Option<String>,
 }
 
 impl Brought {
     pub fn new(env: &[String], at: Option<PathBuf>) -> Self {
         let steers = |name: &&String| STEERS.iter().any(|start| name.starts_with(start));
         let env = env.iter().filter(steers).cloned().collect();
-        let host = None;
-        Self { env, at, host }
+        Self {
+            env,
+            at,
+            ..Self::default()
+        }
+    }
+
+    pub fn with(build: &str) -> Self {
+        Self {
+            with: Some(build.into()),
+            ..Self::default()
+        }
     }
 }
 
@@ -107,6 +122,8 @@ pub(super) struct Chain {
     pub print: String,
     /// The plugin that it comes from, and which version of that.
     pub plugin: Option<(PluginId, String)>,
+    /// The copy of Sei's that it is.
+    pub engine: Option<String>,
     hold: Hold,
     speaks: Vec<ModelApi>,
     env: Vec<Variable>,
@@ -199,6 +216,7 @@ async fn chain(
     let refuse = |why: String| error(ErrorCode::ProviderPreflightFailed, &why);
     let mut speaks = shared.proxy.speaks(name);
     let mut plugin = None;
+    let mut engine = None;
     let (program, launch, what) = match name.strip_prefix(PLUGIN) {
         Some(short) => {
             let project = project.ok_or_else(|| {
@@ -279,7 +297,15 @@ async fn chain(
                 )
             })?;
             let told = shared.ambient.get(told);
+            let kept = match hold {
+                Hold::Sandbox => updates::engines::choose(shared, name, brought).await,
+                _ => Ok(None),
+            };
             let program = match (name, hold) {
+                _ if let Some((build, at)) = kept.map_err(refuse)? => {
+                    engine = Some(build);
+                    at
+                }
                 (_, Hold::There(remote, _)) => remote.program(name).map_err(internal)?.into(),
                 ("opencode", _) => shared.providers.opencode(told)?,
                 _ => shared.providers.ready(name, told).await?,
@@ -339,6 +365,7 @@ async fn chain(
         launch,
         print,
         plugin,
+        engine,
         hold: hold.clone(),
         speaks,
         env,
@@ -477,6 +504,39 @@ async fn tried(
     missing.dedup();
     let kept = (shared.store).keep_harness_check(name, &now.print, &missing);
     Ok((found, kept.await?))
+}
+
+/// Try one copy of a harness as it would work in a sandbox. Returns what it lacks.
+pub(super) async fn trial(
+    shared: &Shared,
+    name: &str,
+    brought: &Brought,
+) -> Result<Vec<String>, SeiError> {
+    let _one = shared.trying.lock().await;
+    let now = chain(shared, None, name, &Hold::Sandbox, brought).await?;
+    Ok(tried(shared, None, name, &now, brought).await?.1.missing)
+}
+
+/// Try whether one copy of a harness goes on with a conversation that another one began. Returns why
+/// it does not.
+pub(super) async fn carries(
+    shared: &Shared,
+    name: &str,
+    from: &Brought,
+    to: &Brought,
+) -> Result<Option<String>, SeiError> {
+    let _one = shared.trying.lock().await;
+    let from = chain(shared, None, name, &Hold::Sandbox, from).await?;
+    let to = chain(shared, None, name, &Hold::Sandbox, to).await?;
+    for api in &to.speaks {
+        let mut room = Room::make(shared, name, &from, *api).await?;
+        let why = room.carries(&to).await;
+        room.leave().await;
+        if let Some(why) = why? {
+            return Ok(Some(why));
+        }
+    }
+    Ok(None)
 }
 
 /// What to do before `host`, which is `version` of Sei, takes over: try out with it each harness of a
@@ -977,9 +1037,6 @@ impl<'a> Room<'a> {
         self.prompter.play([first, Part::Say(done.into())]);
         let prompt = format!("Remember the word {word}. Then do what you are told.");
         let first = self.turn(&prompt, None, false, false, None).await?;
-        let native_session = first.outcome["native_session_id"]
-            .as_str()
-            .map(str::to_owned);
         let said = first.outcome["message"].as_str().unwrap_or_default();
         let made = self.says("made");
         let works = match (first.status(), self.prompter.trouble()) {
@@ -1011,40 +1068,10 @@ impl<'a> Room<'a> {
             return Ok(all);
         }
 
-        let again = Part::Say("Again.".into());
-        match bare {
-            true => self.prompter.play([again]),
-            false => {
-                let make = Part::Make("again", put("again", "again"));
-                self.prompter.play([make, again]);
-            }
-        }
-        let second = self.turn("Go on.", Some(&outcome), false, false, None);
-        let second = second.await?;
-        let asked = self.prompter.asked();
-        let knows = asked.iter().any(|asked| asked.contains(word));
-        let resumes = match second.status() {
-            "completed"
-                if second.outcome["native_session_id"].as_str() != native_session.as_deref() =>
-            {
-                Some("it began another conversation in place of the one it was to go on with")
-            }
-            "completed" if !knows => Some("it went on without what was said before"),
-            "completed" if !bare && self.says("again").is_none() => {
-                Some("it said it was done, but had not done it")
-            }
-            "completed" => None,
-            _ => Some(""),
-        };
-        let resumes = resumes.map(|why| match why.is_empty() {
-            true => second.ended(),
-            false => why.to_owned(),
-        });
         all.push(found(
             "goes on with a conversation after it was closed",
-            resumes,
+            self.goes_on(word, &outcome).await?,
         ));
-        shut(self.shared, second.loaded).await;
 
         if self.chain.hold.isolates() {
             self.prompter.play([
@@ -1170,6 +1197,57 @@ impl<'a> Room<'a> {
             shut(self.shared, last.loaded).await;
         }
         Ok(all)
+    }
+
+    /// Why it did not go on with the conversation that ended as `before`, in which `word` was said.
+    async fn goes_on(&self, word: &str, before: &Value) -> Result<Option<String>, SeiError> {
+        let bare = matches!(self.chain.hold, Hold::Bare);
+        let again = Part::Say("Again.".into());
+        match bare {
+            true => self.prompter.play([again]),
+            false => {
+                let make = Part::Make("again", put("again", "again"));
+                self.prompter.play([make, again]);
+            }
+        }
+        let second = self.turn("Go on.", Some(before), false, false, None);
+        let second = second.await?;
+        let asked = self.prompter.asked();
+        let knows = asked.iter().any(|asked| asked.contains(word));
+        let why = match second.status() {
+            "completed" if second.outcome["native_session_id"] != before["native_session_id"] => {
+                Some(
+                    "it began another conversation in place of the one it was to go on with".into(),
+                )
+            }
+            "completed" if !knows => Some("it went on without what was said before".into()),
+            "completed" if !bare && self.says("again").is_none() => {
+                Some("it said it was done, but had not done it".into())
+            }
+            "completed" => None,
+            _ => Some(second.ended()),
+        };
+        shut(self.shared, second.loaded).await;
+        Ok(why)
+    }
+
+    /// Begin a conversation, and have `to` go on with it.
+    async fn carries(&mut self, to: &'a Chain) -> Result<Option<String>, SeiError> {
+        let word = &ulid::Ulid::generate().to_string()[16..];
+        let make = Part::Make("made", put("here", "made"));
+        self.prompter.play([make, Part::Say("It is done.".into())]);
+        let prompt = format!("Remember the word {word}. Then do what you are told.");
+        let first = self.turn(&prompt, None, false, false, None).await?;
+        let (worked, ended) = (first.status() == "completed", first.ended());
+        let Turned { outcome, loaded } = first;
+        shut(self.shared, loaded).await;
+        if !worked {
+            return Err(internal(format!(
+                "what the older one does was not to be seen: {ended}"
+            )));
+        }
+        self.chain = to;
+        self.goes_on(word, &outcome).await
     }
 
     /// `wrote`, unless it is certain that nothing was written outside of where it works.

@@ -15,6 +15,8 @@ use tough::{RepositoryLoader, Transport};
 use url::Url;
 
 const PRODUCT: &str = "sei";
+/// What a vendor made, as one archive, of which the makers of Sei signed that it may be used.
+const HARNESS: &str = "harness";
 const FILE: &str = "updates.json";
 /// Whoever may only withdraw, and not release.
 const ALARM: &str = "withdrawals";
@@ -84,6 +86,68 @@ struct About {
     /// Which Spaces and Workers were tried together, as [`Pairs`].
     #[serde(default)]
     works_with: Value,
+}
+
+/// The same about the archive of a harness.
+#[derive(Deserialize)]
+struct AboutHarness {
+    product: String,
+    platform: String,
+    channel: Channel,
+    version: String,
+    harness: String,
+    /// Where its vendor has it. Without one it is beside what else is signed.
+    #[serde(default)]
+    url: Option<Url>,
+    /// The program in it.
+    program: String,
+}
+
+/// One version of a harness that Sei may keep a copy of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Engine {
+    pub harness: String,
+    /// The digest of the archive.
+    pub build: String,
+    pub name: String,
+    pub size: u64,
+    pub version: String,
+    pub channel: Channel,
+    pub url: Option<Url>,
+    pub program: String,
+}
+
+/// A copy of it that is here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Copy {
+    pub version: String,
+    /// The program, from the folder of this copy.
+    pub program: String,
+    /// Stands for every file in it.
+    pub sum: String,
+}
+
+/// What is known about the copies of one harness that Sei keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Managed {
+    /// Else only conversations that began with a copy go on with one.
+    pub on: bool,
+    /// What a new conversation begins with, and what that was before.
+    pub current: Option<String>,
+    pub before: Option<String>,
+    pub copies: BTreeMap<String, Copy>,
+    /// The ones whose conversations `current` was seen to go on with.
+    pub follows: BTreeSet<String>,
+    /// The ones whose conversations it was seen not to go on with, and why.
+    pub stays: BTreeMap<String, String>,
+    /// What a conversation needs that is not here any more.
+    pub wants: BTreeSet<String>,
+    /// What did not do all that it has to, and why.
+    pub bad: BTreeMap<String, String>,
+    pub failed: Option<Failed>,
+    /// Which copy was found changed, in words.
+    pub changed: Option<String>,
 }
 
 /// How pairs are written down. Of any other format nothing is taken.
@@ -228,6 +292,7 @@ impl From<&str> for Unsigned {
 pub(crate) struct Signed {
     /// For this product and platform.
     pub releases: Vec<Release>,
+    pub engines: Vec<Engine>,
     pub words: BTreeMap<String, Word>,
     /// For every platform: what a version is there, and what works together.
     pub builds: Builds,
@@ -267,7 +332,7 @@ type Custom = std::collections::HashMap<String, Value>;
 
 fn word(custom: &Custom) -> Option<(String, Word)> {
     let is = |name: &str| custom.get(name).and_then(Value::as_str);
-    if is("product")? != PRODUCT {
+    if ![PRODUCT, HARNESS].contains(&is("product")?) {
         return None;
     }
     let build = is("build").filter(|build| digest(build))?;
@@ -335,6 +400,7 @@ pub(crate) async fn look(
     ];
     let mut signed = Signed {
         releases: Vec::new(),
+        engines: Vec::new(),
         words: BTreeMap::new(),
         builds: BTreeMap::new(),
         pairs: BTreeMap::new(),
@@ -344,6 +410,27 @@ pub(crate) async fn look(
     // The top role only: whoever withdraws may not release.
     for (name, target) in &top.targets {
         let custom = Value::from_iter(target.custom.clone());
+        if let Ok(about) = serde_json::from_value::<AboutHarness>(custom.clone())
+            && about.product == HARNESS
+        {
+            let sound = plain(name.raw())
+                && target.length <= LARGEST
+                && plain(&about.harness)
+                && Version::read(&about.version).is_some();
+            if sound && about.platform == platform() {
+                signed.engines.push(Engine {
+                    harness: about.harness,
+                    build: HEXLOWER.encode(&target.hashes.sha256),
+                    name: name.raw().into(),
+                    size: target.length,
+                    version: about.version,
+                    channel: about.channel,
+                    url: about.url,
+                    program: about.program,
+                });
+            }
+            continue;
+        }
         let Ok(about) = serde_json::from_value::<About>(custom) else {
             continue;
         };
@@ -504,6 +591,9 @@ pub(crate) struct State {
     pub pairing: Option<String>,
     /// How far each machine is that runs Sessions for this Space.
     pub fleet: BTreeMap<String, Step>,
+    /// The copies of harnesses that Sei keeps, and all that are signed.
+    pub engines: BTreeMap<String, Managed>,
+    pub offers: Vec<Engine>,
 }
 
 /// How far one machine is on its way to another version.
@@ -566,6 +656,11 @@ impl State {
             self.pairs.entry(key.clone()).or_insert(pair.clone());
         }
         self.false_one = false;
+        let fits = |e: &&Engine| {
+            (e.channel == Channel::Stable || self.channel == Channel::Preview)
+                && !self.withdrawn(&e.build)
+        };
+        self.offers = signed.engines.iter().filter(fits).cloned().collect();
     }
 
     /// The version that was signed for `side`, or else what it says of itself.
@@ -749,6 +844,7 @@ mod tests {
                 .map(|pair| (key(&pair.space, &pair.worker), pair))
                 .collect(),
             least: None,
+            engines: Vec::new(),
             until_ms: 0,
         }
     }

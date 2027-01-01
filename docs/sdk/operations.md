@@ -403,6 +403,7 @@ This works only on the machine of the Space itself. The last two need `"interact
 | `provider.check_updates` | query | `daemon.manage` * |  | Whether there are newer ones |
 | `provider.install` | command | `daemon.manage` * | `name` | Install one |
 | `provider.update` | command | `daemon.manage` * | `name` | Update it |
+| `provider.manage` | command | `daemon.manage` * | `name`, `stop?` | Have Sei keep [a copy of its own](../cli/commands.md#a-copy-that-sei-keeps), or no longer begin with it. It answers when that was tried, which can take minutes. `kept` in `provider.list` says how it is |
 | `provider.check` | command | `system.control` * | `harness`, `project_id?` | Try out whether Sei can control it |
 | `protocol.list` | query | `system.control` * |  | The versions of protocols that this Space speaks |
 | `protocol.use` | command | `system.control` * | `protocol`, `version` | The one for clients that name none |

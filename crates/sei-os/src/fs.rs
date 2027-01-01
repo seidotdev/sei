@@ -371,6 +371,12 @@ pub fn free(at: &Path) -> io::Result<u64> {
     Ok(space.blocks_available() as u64 * space.fragment_size() as u64)
 }
 
+/// How many bytes this user can still write where `at` is.
+#[cfg(windows)]
+pub fn free(at: &Path) -> io::Result<u64> {
+    fs2::available_space(at)
+}
+
 /// Make sure that the names in the folder `at` outlive a power failure.
 pub fn sync_folder(at: &Path) -> io::Result<()> {
     system::sync_folder(at)

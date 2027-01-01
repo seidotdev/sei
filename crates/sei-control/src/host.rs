@@ -564,10 +564,7 @@ impl Machine {
     }
 
     fn free(&self) -> io::Result<u64> {
-        #[cfg(unix)]
-        return sei_os::fs::free(&self.state);
-        #[cfg(windows)]
-        return Err(io::ErrorKind::Unsupported.into());
+        sei_os::fs::free(&self.state)
     }
 
     async fn look(&self) -> io::Result<HostFacts> {

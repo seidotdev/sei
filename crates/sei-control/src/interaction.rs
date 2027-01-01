@@ -484,6 +484,7 @@ const COMMANDS: &[&str] = &[
     "protocol.withdraw",
     "provider.check",
     "provider.install",
+    "provider.manage",
     "provider.update",
     "push.confirm",
     "push.register",

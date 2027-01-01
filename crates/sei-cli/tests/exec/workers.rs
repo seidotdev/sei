@@ -1,6 +1,7 @@
 //! Other machines that run Sessions for a Space. Each is a process with a home of its own here.
 use super::super::proxy::{MODEL_KEY, start_with};
 use super::super::purging::{end, permit};
+use super::managed::{looks_at, maker::*};
 use super::*;
 use std::process::Child;
 use std::sync::{Arc, Mutex, atomic::Ordering};
@@ -296,6 +297,75 @@ fn a_drained_machine_ends_its_turn_and_the_same_run_goes_on_on_another_one() {
     assert_eq!(of(0, "session_id"), of(1, "session_id"));
     // Nobody there needs the first copy any more.
     wait_for("it to be removed", || !first.exists());
+}
+
+#[test]
+fn a_machine_changes_its_version_once_its_turn_ended_and_gets_work_again() {
+    let (dir, project, _log, _service, up) = ready();
+    let home = dir.path();
+    drop(up);
+    let maker = Maker::new();
+    // The Space is found again there after it changed as well.
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let config = home.join("space/config.toml");
+    let was = fs::read_to_string(&config).unwrap();
+    let rest = was.lines().filter(|line| !line.starts_with("listen"));
+    let listen = format!("listen = \"{}\"", port.local_addr().unwrap());
+    let all: Vec<_> = [listen.as_str()].into_iter().chain(rest).collect();
+    fs::write(&config, all.join("\n")).unwrap();
+    drop(port);
+    let started = command(home, "hang", &["daemon", "start"])
+        .env("SEI_TEST_LOOPBACK", "1")
+        .env("MODEL_KEY", MODEL_KEY)
+        .envs(looks_at(&maker))
+        .output();
+    let started = started.unwrap();
+    assert!(started.status.success(), "{}", text(&started.stderr));
+    let _up = Resident(home.to_owned());
+
+    let mut one = Machine::joined(home, "one");
+    done(one.dir.path(), &["worker", "allow-updates"]);
+    let log = fs::File::create(one.dir.path().join("run.log")).unwrap();
+    let run = command(one.dir.path(), "hang", &["worker", "run", "--turns", "2"])
+        .env("SEI_TEST_RECOVERER", "1")
+        .envs(looks_at(&maker))
+        .stderr(log)
+        .spawn();
+    one.run = Some(run.unwrap());
+    wait_for("it to connect", || worker(home, "one")["online"] == true);
+    let at = on(home, &project, "one");
+    let there = one.copy(home, &at.1);
+    let objective = format!("fake:web {}", waits("echo 1 >answer.txt"));
+    let (run, _) = task(home, &project, &at.0, &objective, &[]);
+    wait_for("it to begin", || there.join("began").exists());
+
+    let own = fs::read(SEI).unwrap();
+    let new = [&own[..], b"another build"].concat();
+    let pairs = json!({ "works_with": { "format": 1, "pairs": [{ "space": sha(&own),
+        "worker": sha(&new), "works": true, "does": [], "protocol": [1, 1] }] } });
+    maker.says(&[release("9.0.0", &new, pairs)], &[]);
+    done(home, &["update", "set", "auto"]);
+    // It gets no more, and ends what it has.
+    wait_for("it to get no more", || {
+        !worker(home, "one")["drained_at"].is_null()
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    let is = worker(home, "one");
+    assert_eq!(is["facts"]["build"], *sha(&own), "{is:#}");
+    assert!(there.join("began").exists(), "what runs there goes on");
+    fs::write(there.join("go"), "").unwrap();
+    let out = run.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let start = Instant::now();
+    loop {
+        let is = worker(home, "one");
+        if is["facts"]["build"] == *sha(&new) && is["online"] == true && is["update"].is_null() {
+            assert_eq!(is["drained_at"], Value::Null, "{is:#}");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(90), "{is:#}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[test]

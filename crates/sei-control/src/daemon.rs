@@ -353,7 +353,7 @@ fn remote_right(method: &str) -> Option<(Permission, About)> {
     use Permission::*;
     Some(match method {
         "session.ping" | "daemon.status" | "provider.list" => (DaemonRead, About::Space),
-        "provider.check_updates" | "provider.install" | "provider.update" => {
+        "provider.check_updates" | "provider.install" | "provider.manage" | "provider.update" => {
             (DaemonManage, About::Space)
         }
         "device.list" | "device.revoke" | "device.set_access" => (AccessManage, About::Space),
@@ -2674,7 +2674,11 @@ async fn run_turn(
     };
     // Whoever is signed in counts only where the harness has a login of its own.
     let signed_in = matches!(hold, Hold::Own | Hold::Bare);
-    let brought = Brought::new(&place.requested, Some(cwd.clone().into()));
+    let mut brought = Brought::new(&place.requested, Some(cwd.clone().into()));
+    if let (Hold::Sandbox, Some(native)) = (&hold, &session.resume_native_session_id) {
+        use sei_store::PluginStore;
+        brought.was = Some(shared.store.engine_of(provider, native).await?);
+    }
     // As it is now, which can be another one than when this was asked for.
     let ready = || harnesses::ready(shared, place.project, provider, hold.clone(), &brought);
     // It does no work here, so there is nothing to try out.
@@ -2686,7 +2690,10 @@ async fn run_turn(
         },
     };
     if let Some(chain) = &chain {
+        use sei_store::PluginStore;
         program = chain.program.to_string_lossy().into_owned();
+        let (turn, engine) = (session.physical_session_id, chain.engine.as_deref());
+        shared.store.keep_engine(turn, engine).await?;
     }
     let print = chain.as_ref().map(|chain| chain.print.clone());
     let plugin = chain.as_ref().and_then(|chain| chain.plugin.clone());
@@ -3537,8 +3544,13 @@ async fn handle(
                 "damaged": found.damaged, "backup": backup, "storage": shared.store.problems() }),
             )
         }
-        "provider.list" => shared.providers.list(false).await,
-        "provider.check_updates" => shared.providers.list(true).await,
+        "provider.list" | "provider.check_updates" => {
+            let latest = method == "provider.check_updates";
+            let mut listed = shared.providers.list(latest).await?;
+            updates::engines::along(shared, &mut listed);
+            Ok(listed)
+        }
+        "provider.manage" => updates::engines::manage(shared, params).await,
         "provider.install" => shared.providers.install(name(params)?).await,
         "provider.update" => shared.providers.update(name(params)?).await,
         "provider.check" => harnesses::check(shared, params).await,
@@ -4108,7 +4120,9 @@ async fn prepare(
     if sandboxed && shared.hosts.has(harness) {
         // It may run there, and what is to be known of it is asked once the turn has its place.
         let told = program_name(harness).and_then(|told| shared.ambient.get(told));
+        let kept = updates::engines::choose(shared, harness, &Brought::default()).await;
         let here = match harness {
+            _ if let Ok(Some((_, at))) = kept => Ok(at),
             "opencode" => shared.providers.opencode(told),
             _ => shared.providers.ready(harness, told).await,
         };

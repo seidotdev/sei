@@ -4863,6 +4863,16 @@ pub trait PluginStore {
         hook: &str,
     ) -> StoreResult<PluginHook>;
     async fn end_plugin_hook(&self, hook: crate::id::HookId) -> StoreResult<()>;
+    /// The copy of the harness that the conversation `native` was last run with, by its digest.
+    /// None: the user's own.
+    async fn engine_of(&self, harness: &str, native: &str) -> StoreResult<Option<String>>;
+    async fn keep_engine(
+        &self,
+        of: crate::id::PhysicalSessionId,
+        engine: Option<&str>,
+    ) -> StoreResult<()>;
+    /// The copies that a conversation may go on with.
+    async fn engines_used(&self) -> StoreResult<Vec<String>>;
     async fn keep_harness_check(
         &self,
         harness: &str,

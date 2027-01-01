@@ -1,5 +1,6 @@
 //! How this Space comes to a newer version of Sei: it looks, says what it found, and keeps a copy that
 //! was checked. Then it can have that one take over, which a process of its own sees through.
+pub(super) mod engines;
 pub(super) mod fleet;
 pub mod there;
 
@@ -81,6 +82,8 @@ pub(super) struct Updates {
     /// One at a time looks or gets something.
     busy: Arc<tokio::sync::Mutex<()>>,
     going: Mutex<Option<Going>>,
+    /// The copies of harnesses that were read and are what was signed, and how their files were then.
+    sound: Mutex<HashMap<String, String>>,
     /// Rises when something else was chosen, so that what goes on in the background ends.
     halt: tokio::sync::watch::Sender<u64>,
     /// In a test, how long everything here waits.
@@ -130,6 +133,7 @@ impl Updates {
             state: Mutex::new(State::read(home).map_err(|e| e.to_string())),
             busy: Arc::default(),
             going: Mutex::new(None),
+            sound: Mutex::default(),
             halt: tokio::sync::watch::channel(0).0,
             pace: test("SEI_TEST_UPDATES_PACE").and_then(|ms| ms.parse().ok()),
             metered: test("SEI_TEST_METERED").map(|is| is == "1"),
@@ -399,6 +403,12 @@ fn cards(state: &State, policy: Policy) -> Vec<Problem> {
             format!("{}. It is not tried again by itself.", dead.why),
         ));
     }
+    let changed: Vec<_> = (state.engines.values())
+        .filter_map(|managed| managed.changed.clone())
+        .collect();
+    if !changed.is_empty() {
+        cards.push(Problem::new("harness_changed", changed.join(" ")));
+    }
     let machines = state.fleet.values().filter_map(|step| {
         let Step { name, version, .. } = step;
         match (step.stage, &step.why) {
@@ -649,57 +659,53 @@ fn agreed(state: &State, release: &Release) -> Result<(), SeiError> {
     ))
 }
 
-/// Get a copy of `release` and keep it, checked. The caller has `busy`.
-async fn get(updates: &Arc<Updates>, release: &Release, from: Option<&Path>) -> Result<(), String> {
+/// Where the bytes are.
+enum Source {
+    At(Url),
+    File(PathBuf),
+}
+
+/// Get what was signed as `build`, and return the file with it. The caller has `busy`.
+async fn fetch(
+    updates: &Arc<Updates>,
+    what: &str,
+    build: &str,
+    size: u64,
+    from: Source,
+) -> Result<PathBuf, String> {
     let going = |got: u64| {
         *updates.going.lock().unwrap() = Some(Going {
-            version: release.version.clone(),
+            version: what.into(),
             got,
-            size: release.size,
+            size,
             ended: false,
             why: None,
         });
     };
     going(0);
     known(&updates.home).map_err(|e| e.to_string())?;
-    let part = (updates.home.join("updates")).join(format!("{}.part", release.build));
-    let (sum, mut got) = begun(&part, release.size)
-        .await
-        .map_err(|e| e.to_string())?;
-    let room = |at: &Path, more: u64| match sei_os::fs::free(at) {
-        Ok(free) if free < more + SPARE => Err("the disk is too full for it".to_owned()),
-        _ => Ok(()),
-    };
-    room(&updates.home, release.size - got)?;
-    let copies = programs::kept().map_err(|e| e.to_string())?;
-    let there = copies.ancestors().find(|at| at.exists());
-    room(there.unwrap_or(&copies), release.size)?;
-    let mut sum = sum;
-    let name = format!("{}.{}", release.build, release.name);
-    if got < release.size {
+    let part = (updates.home.join("updates")).join(format!("{build}.part"));
+    let (mut sum, mut got) = begun(&part, size).await.map_err(|e| e.to_string())?;
+    room(&updates.home, size - got)?;
+    if got < size {
         match from {
-            Some(folder) => {
-                let file = folder.join("targets").join(&name);
-                let file = tokio::fs::File::open(&file).await;
-                let mut file = file.map_err(|e| format!("{name}: {e}"))?;
+            Source::File(file) => {
+                let from = tokio::fs::File::open(&file).await;
+                let mut from = from.map_err(|e| format!("{}: {e}", file.display()))?;
                 (sum, got) = (Sha256::new(), 0);
                 let mut to = Part::new(&part, false).await?;
                 let mut some = vec![0; 1 << 20];
                 loop {
-                    let n = tokio::io::AsyncReadExt::read(&mut file, &mut some).await;
+                    let n = tokio::io::AsyncReadExt::read(&mut from, &mut some).await;
                     match n.map_err(|e| e.to_string())? {
                         0 => break,
-                        n => to.add(&some[..n], &mut sum, &mut got, release.size).await?,
+                        n => to.add(&some[..n], &mut sum, &mut got, size).await?,
                     }
                     going(got);
                 }
                 to.close().await?;
             }
-            None => {
-                let (at, _) = updates.from.as_ref().ok_or("there is nowhere to get it")?;
-                let url = at
-                    .join(&format!("targets/{name}"))
-                    .map_err(|e| e.to_string())?;
+            Source::At(url) => {
                 let (answer, connection) = ask(updates, &url, got).await?;
                 let taken = async {
                     let on = match answer.status().as_u16() {
@@ -718,7 +724,7 @@ async fn get(updates: &Arc<Updates>, release: &Release, from: Option<&Path>) -> 
                         let Some(frame) = next else { break };
                         let frame = frame.map_err(|e| e.to_string())?;
                         if let Ok(data) = frame.into_data() {
-                            to.add(&data, &mut sum, &mut got, release.size).await?;
+                            to.add(&data, &mut sum, &mut got, size).await?;
                             going(got);
                         }
                     }
@@ -730,20 +736,47 @@ async fn get(updates: &Arc<Updates>, release: &Release, from: Option<&Path>) -> 
             }
         }
     }
-    if got < release.size {
+    if got < size {
         return Err("it broke off; the next time it goes on from there".into());
     }
-    let build = data_encoding::HEXLOWER.encode(&sum.finalize());
-    if build != release.build {
+    if data_encoding::HEXLOWER.encode(&sum.finalize()) != build {
         let _ = tokio::fs::remove_file(&part).await;
         return Err("what came is not what was signed, so it was thrown away".into());
     }
-    let (home, version, launch) = (
-        updates.home.clone(),
-        release.version.clone(),
-        release.launch,
-    );
-    let from = part.clone();
+    Ok(part)
+}
+
+/// Whether `more` fits there.
+fn room(at: &Path, more: u64) -> Result<(), String> {
+    match sei_os::fs::free(at) {
+        Ok(free) if free < more + SPARE => Err("the disk is too full for it".to_owned()),
+        _ => Ok(()),
+    }
+}
+
+/// Get a copy of `release` and keep it, checked. The caller has `busy`.
+async fn get(updates: &Arc<Updates>, release: &Release, from: Option<&Path>) -> Result<(), String> {
+    let copies = programs::kept().map_err(|e| e.to_string())?;
+    let there = copies.ancestors().find(|at| at.exists());
+    room(there.unwrap_or(&copies), release.size)?;
+    let name = format!("targets/{}.{}", release.build, release.name);
+    let from = match from {
+        Some(folder) => Source::File(folder.join(name)),
+        None => {
+            let (at, _) = updates.from.as_ref().ok_or("there is nowhere to get it")?;
+            Source::At(at.join(&name).map_err(|e| e.to_string())?)
+        }
+    };
+    let part = fetch(
+        updates,
+        &release.version,
+        &release.build,
+        release.size,
+        from,
+    )
+    .await?;
+    let (home, build) = (updates.home.clone(), release.build.clone());
+    let (version, launch, from) = (release.version.clone(), release.launch, part.clone());
     let kept = tokio::task::spawn_blocking(move || {
         programs::prepare(&home, &from, &build, &version, launch)
     });
@@ -933,6 +966,7 @@ pub(super) async fn run(shared: Arc<Shared>) {
                 ),
             }
         }
+        kept(engines::drive(&shared).await);
         kept(change_over(&shared).await);
     }
 }

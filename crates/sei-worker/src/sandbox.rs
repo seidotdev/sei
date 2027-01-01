@@ -257,6 +257,10 @@ impl Sandbox {
             ("TMPDIR", self.tmp().into_os_string()),
             ("CLAUDE_CODE_TMPDIR", self.tmp().into_os_string()),
             ("PATH", path),
+            // It could not replace itself anyway, and would only try in vain.
+            ("DISABLE_AUTOUPDATER", "1".into()),
+            ("DISABLE_UPDATES", "1".into()),
+            ("PI_SKIP_VERSION_CHECK", "1".into()),
         ] {
             let mut set = OsString::from(format!("{name}="));
             set.push(value);

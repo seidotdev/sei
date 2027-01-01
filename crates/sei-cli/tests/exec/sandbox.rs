@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 mod engines;
 #[path = "guarded.rs"]
 mod guarded;
+#[path = "managed.rs"]
+mod managed;
 #[path = "plugged.rs"]
 mod plugged;
 #[path = "requested.rs"]

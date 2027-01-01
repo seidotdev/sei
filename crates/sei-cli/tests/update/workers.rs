@@ -164,6 +164,23 @@ fn a_machine_follows_the_space_only_where_somebody_there_agreed() {
     b.start(&here, "");
     let is = b.until(&here, "it to say no", |is| !why(is).is_empty());
     assert!(why(&is).contains("does not take version 9.0.0"), "{is:#}");
+    // That was said to this Space, and to no other that the machine works for later.
+    let file = b.dir.path().join("space/worker/updates.json");
+    let said = fs::read_to_string(&file).unwrap();
+    let mut other: Value = serde_json::from_str(&said).unwrap();
+    other["pairing"] = json!("another");
+    b.stop();
+    fs::write(&file, other.to_string()).unwrap();
+    b.start(&here, "");
+    b.until(&here, "it to follow nobody", |is| {
+        is["online"] == false && is["facts"]["updates"]["allowed"] == false
+    });
+    b.stop();
+    fs::write(&file, said).unwrap();
+    b.start(&here, "");
+    b.until(&here, "it to follow again", |is| {
+        is["facts"]["updates"]["allowed"] == true
+    });
     // Nor any after that was taken back.
     b.done(&here, &["worker", "allow-updates", "--off"]);
     b.until(&here, "it to be left alone", |is| {
@@ -256,6 +273,12 @@ fn a_machine_that_changed_and_is_not_heard_of_is_not_known_to_have_failed() {
     // It goes on with the new one, and nobody chose the one before again.
     let program = fs::read_to_string(a.dir.path().join("space/worker/program.json")).unwrap();
     assert!(program.contains(&sha(&here.new)), "{program}");
+    // However often it is started without the Space.
+    for _ in 0..4 {
+        a.stop();
+        a.start(&here, &format!("alone {}", sha(&here.new)));
+        std::thread::sleep(Duration::from_millis(1000));
+    }
     a.stop();
     a.start(&here, "");
     a.has(&here, &here.new);

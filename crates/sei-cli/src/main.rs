@@ -879,6 +879,15 @@ enum Provider {
     },
     /// Update a CLI with its own update command.
     Update { name: String },
+    /// Have Sei keep a copy of its own for work in sandboxes, and keep that up to date. What you
+    /// installed stays as it is.
+    Manage {
+        /// `claude`, `codex` or `pi`.
+        name: String,
+        /// Begin new conversations with what you installed again.
+        #[arg(long)]
+        stop: bool,
+    },
     /// Try out in a sandbox whether a harness does all that Sei relies on. Sei plays the model,
     /// so this costs nothing and asks nobody.
     Check {
@@ -3137,6 +3146,12 @@ async fn provider(home: &Path, action: Provider) -> Result<(), (u8, String)> {
             return Err((2, "name what to install, or pass --top3".into()));
         }
         Provider::Update { name } => ("provider.update", vec![name]),
+        Provider::Manage { name, stop } => {
+            let params = json!({ "name": name, "stop": stop });
+            let kept = connection.call("provider.manage", params).await;
+            println!("{:#}", kept.map_err(fail)?);
+            return Ok(());
+        }
         Provider::Check {
             name,
             project,

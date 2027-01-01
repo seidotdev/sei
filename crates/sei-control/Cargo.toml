@@ -14,6 +14,7 @@ ag-ui-a2ui = { version = "1.0.0", default-features = false, features = ["schema-
 async-trait = "0.1"
 bytes = "1"
 data-encoding = "2"
+flate2 = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -38,6 +39,7 @@ sei-worker = { path = "../sei-worker" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 # What is signed about new versions of Sei: The Update Framework.
