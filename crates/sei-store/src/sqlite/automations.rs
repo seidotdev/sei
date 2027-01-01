@@ -119,25 +119,26 @@ fn end(tx: &Transaction<'_>, which: &str, of: &str, why: &str) -> Result<()> {
     Ok(())
 }
 
+/// Such a rule, whether it has its Bot look, its card, and what its Bot had to lead for that.
+type OfWork = (HandedRule, bool, String, Option<String>);
+
 /// A rule that was approved for this Goal or Task or for whoever leads it, the card that it was
 /// approved on, and what its Bot led then.
-pub(super) fn of_work(
-    db: &Connection,
-    item: &str,
-) -> Result<Vec<(HandedRule, String, Option<String>)>> {
-    type Row = (String, u32, String, String, String, Option<String>);
+pub(super) fn of_work(db: &Connection, item: &str) -> Result<Vec<OfWork>> {
+    type Row = (String, u32, String, String, bool, String, Option<String>);
     let rows: Vec<Row> = db
         .prepare_cached(
-            "SELECT p.automation_id,p.version,v.rule_json->>'$.name',v.rule_json->>'$.bot_id',p.gate_id,p.lead_of
+            "SELECT p.automation_id,p.version,v.rule_json->>'$.name',v.rule_json->>'$.bot_id',
+               v.rule_json->'$.action.discover' IS NOT NULL,p.gate_id,p.lead_of
              FROM automation_approvals p JOIN automation_versions v ON v.automation_id=p.automation_id AND v.version=p.version
              WHERE p.revoked_at IS NULL AND (p.goal_id=?1 OR p.lead_of=?1) ORDER BY 1",
         )?
         .query_map([item], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     rows.into_iter()
-        .map(|(id, version, name, bot, gate, lead_of)| {
+        .map(|(id, version, name, bot, looks, gate, lead_of)| {
             let rule = HandedRule {
                 id: id.parse().map_err(|_| StoreError::Reconcile)?,
                 version,
@@ -145,7 +146,7 @@ pub(super) fn of_work(
                 bot_id: bot.parse().map_err(|_| StoreError::Reconcile)?,
                 ends: false,
             };
-            Ok((rule, gate, lead_of))
+            Ok((rule, looks, gate, lead_of))
         })
         .collect()
 }
@@ -327,7 +328,13 @@ fn in_project(
     let Some(goal) = rule.goal_id else {
         return Ok(None);
     };
-    routes::past(db, &goal.to_string(), &project, on, true)
+    let goal = goal.to_string();
+    // The Task that it goes on with is no other one that is open.
+    let item = match rule.action {
+        Action::Continue { task_id } => task_id.to_string(),
+        _ => goal.clone(),
+    };
+    routes::past(db, (&item, &goal), &project, on, true)
 }
 
 /// Why this version may not do this now, if so: what was approved, and what its Bot, the project, its
@@ -433,7 +440,8 @@ fn signed(
     let (bot, project) = (rule.bot_id.to_string(), project.to_string());
     // That rests on what was said of the Goals above, and not only within it.
     if let Some(goal) = rule.goal_id
-        && let Some(why) = routes::past(db, &goal.to_string(), &project, Some(&on.choice), false)?
+        && let goal = goal.to_string()
+        && let Some(why) = routes::past(db, (&goal, &goal), &project, Some(&on.choice), false)?
     {
         return Ok(Some(why));
     }
@@ -819,7 +827,14 @@ fn change(
             let its = "gate_id=(SELECT gate_id FROM automation_approvals WHERE automation_id=?3 AND revoked_at IS NULL)";
             match on {
                 None => end(tx, "automation_id=?1", &name, "withdrawn")?,
-                Some(on) if unroute(tx, on, its, &[&name])? => {}
+                // What it was let begin without asking goes with it: that was for this one only.
+                Some(on) if unroute(tx, on, its, &[&name])? => {
+                    tx.execute(
+                        &format!("UPDATE standing_grants AS g SET revoked_at={NOW},revoked_reason='withdrawn' WHERE scope=?1 AND revoked_at IS NULL
+                           AND EXISTS(SELECT 1 FROM json_each(g.policy_json,'$.on') o WHERE o.value->>'$.provider'=?2 AND o.value->>'$.model' IS ?3)"),
+                        (&name, &on.provider, &on.model),
+                    )?;
+                }
                 Some(_) => {
                     return Err(StoreError::CannotRun(
                         "the rule was not approved to run on this",

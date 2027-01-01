@@ -2781,7 +2781,7 @@ pub struct HandedRule {
     pub id: crate::id::TriggerId,
     pub version: u32,
     pub name: String,
-    /// Whom it wakes, or who does what it says, after that.
+    /// Whom it wakes after that, or the Bot that it names, which still does what it says.
     pub bot_id: crate::id::AgentId,
     /// It was approved for whoever led this, so somebody has to approve it again. Otherwise its own Bot
     /// goes on with it.

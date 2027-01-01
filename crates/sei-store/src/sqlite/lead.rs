@@ -137,19 +137,21 @@ fn plan(db: &Connection, id: &str, to: AgentId, also: &[WorkItemId]) -> Result<H
                     let its = automations::of_work(db, &one.id)?;
                     let cards: Vec<_> = its
                         .iter()
-                        .map(|(_, gate, lead_of)| (gate, lead_of))
+                        .map(|(_, _, gate, lead_of)| (gate, lead_of))
                         .collect();
                     what.push(json!([one.id, one.revision, one.session_id, state, cards]));
-                    rules.extend(its.into_iter().map(|(rule, _, of)| (rule.id, (rule, of))));
+                    let its = its.into_iter();
+                    rules.extend(its.map(|(rule, looks, _, of)| (rule.id, (rule, looks, of))));
                     moves.push(one);
                 }
                 false => stays.push(one.id),
             }
         }
     }
-    let rules = rules.into_values().map(|(mut rule, of)| {
+    let rules = rules.into_values().map(|(mut rule, looks, of)| {
         rule.ends = of.is_some_and(|of| moves.iter().any(|one| one.id == of));
-        if rule.ends {
+        // Whoever leads looks. Anything else stays with the Bot that it names, also once approved again.
+        if rule.ends && looks {
             rule.bot_id = to;
         }
         rule

@@ -147,6 +147,12 @@ pub(super) fn hinders(db: &Connection, check: &str) -> Result<Option<&'static st
                 "NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=w.project_id AND p.deleted_at IS NULL)",
                 "the project of the check was removed",
             ),
+            // It is not given to that one by the way: what it was allowed, and by whom, is for a person to
+            // look at.
+            (
+                "w.owner_agent_id IS NOT g.owner_agent_id",
+                "this check was made for another Bot than the one that leads its Goal, so nobody looks; cancel it and make it again",
+            ),
             (estop::OF_WORK, "an emergency stop is in force"),
             estop::PAUSED,
             (bots::PAUSED.0, bots::PAUSED.1),
@@ -388,20 +394,8 @@ fn set_aside(tx: &Transaction<'_>, check: &str) -> Result<()> {
     Ok(())
 }
 
-/// Nobody looks in a check of old that was given to another Bot than the one that leads its Goal. It is
-/// not given to that one by the way: what it was allowed, and by whom, is for a person to look at.
-fn of_lead(tx: &Transaction<'_>, check: &str) -> Result<()> {
-    let other = "w.execution_mode='wake_bot' AND w.owner_agent_id IS NOT (SELECT g.owner_agent_id FROM work_items g WHERE g.id=w.goal_id)";
-    let why = "this check was made for another Bot than the one that leads its Goal, so nobody looks; cancel it and make it again";
-    match against(tx, check, &[(other, why)])? {
-        Some(why) => Err(StoreError::CannotRun(why)),
-        None => Ok(()),
-    }
-}
-
 /// Somebody looks now. While they still do, they look once more after that.
 pub(super) fn look(tx: &Transaction<'_>, check: &str, why: &str) -> Result<()> {
-    of_lead(tx, check)?;
     if let Some(why) = hinders(tx, check)? {
         return Err(StoreError::CannotRun(why));
     }
@@ -683,7 +677,6 @@ pub(super) fn allow(
     if let Some(why) = refused {
         return Err(StoreError::CannotRun(why));
     }
-    of_lead(tx, id)?;
     revoke(tx, id, "replaced")?;
     // Whoever answered this once is not asked again.
     let mut kept = sources(tx, id)?;

@@ -119,23 +119,13 @@ fn beyond(
         .prepare_cached("SELECT goal_id FROM work_items WHERE id=?")?
         .query_row([task], |r| r.get(0))?;
     let goal = goal.unwrap_or_default();
-    past_all(db, (task, &goal), project, choice, false)
+    past(db, (task, &goal), project, choice, false)
 }
 
-/// The same of what begins for `goal` and is no Task yet. With `approved` a person approved that by
-/// itself. Then what was said of a Goal has only to leave room for it, also after that ran out, but
-/// not once the user took it back.
+/// The same of `item` for `goal`, which is that Goal itself for what is no Task yet. With `approved` a
+/// person approved that by itself. Then what was said of a Goal has only to leave room for it, also
+/// after that ran out, but not once the user took it back.
 pub(super) fn past(
-    db: &Connection,
-    goal: &str,
-    project: &str,
-    choice: Option<&Choice>,
-    approved: bool,
-) -> Result<Option<String>> {
-    past_all(db, (goal, goal), project, choice, approved)
-}
-
-fn past_all(
     db: &Connection,
     (item, goal): (&str, &str),
     project: &str,
@@ -448,13 +438,15 @@ pub(super) fn granted(
         .optional()?)
 }
 
-/// Where `choice` last sent what it was told, in this project if it ran there.
+/// Where `choice` last sent what it was told, in this project if it ran there. Without a project it is
+/// where a Bot itself did, since work in a project can go by an account of that.
 fn known(db: &Connection, project: &str, choice: &Choice) -> Result<Option<Destination>> {
     let last: Option<String> = db
         .query_row(
             "SELECT p.destination_json FROM physical_sessions p JOIN agents a ON a.id=p.agent_id
              LEFT JOIN workspaces w ON w.id=a.workspace_id
              WHERE p.provider=?1 AND p.destination_json->>'$.endpoint' IS NOT NULL AND p.destination_json->>'$.account' IS NOT NULL
+               AND (?2<>'' OR a.kind='bot')
              ORDER BY w.project_id IS ?2 DESC,?3 IS NULL OR p.model IS ?3 DESC,p.rowid DESC LIMIT 1",
             (&choice.provider, project, &choice.model),
             |r| r.get(0),

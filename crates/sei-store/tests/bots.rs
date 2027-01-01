@@ -21621,6 +21621,8 @@ mod automations {
         ] {
             assert!(why(s.set(key, check, to)).contains("for another Bot"));
         }
+        let shown = view_of(&s, check).held_back.unwrap();
+        assert!(shown.contains("for another Bot"), "{shown}");
         let held = "SELECT count(*) FROM standing_grants WHERE id='grt_old' AND revoked_at IS NULL";
         assert_eq!(
             s.db().query_row(held, [], |r| r.get::<_, u32>(0)).unwrap(),
@@ -21791,6 +21793,13 @@ mod automations {
             assert!(told.contains("channel was removed"), "{told}");
         }
         assert_eq!(read(of_all), "", "the other goes on");
+        // One that is there for all is still of a project, and not every Bot works in that.
+        let unbind = BotChange::Projects {
+            bind: vec![],
+            unbind: vec![s.a],
+        };
+        s.change("out", bot, unbind).unwrap();
+        assert!(read(of_all).contains("does not work in this project"));
     }
 
     #[test]
@@ -21877,6 +21886,72 @@ mod automations {
         assert!(s.no(card.id, 1, &run).contains("was taken back"));
         s.set("once more", goal, allow(&[s.a])).unwrap();
         assert_eq!(s.no(card.id, 1, &run), "");
+    }
+
+    #[test]
+    fn a_bot_is_woken_where_bots_send_what_they_are_told_and_not_where_the_last_task_did() {
+        let s = space();
+        let bot = s.bot("scout");
+        let run = s
+            .run(s.add(&task(&s, "a project with an account")), "run")
+            .unwrap();
+        let of_project = Destination {
+            account: Some("the project".into()),
+            ..usual()
+        };
+        let went = block_on((s.pool).may_go(run.session.physical_session_id, &of_project));
+        assert_eq!(went.unwrap(), None);
+        s.ran(run, Outcome::Succeeded);
+        let card = s.drafts(None, 0, &says(&s, bot, None));
+        s.approves(&card);
+        assert_eq!(s.no(card.id, 1, Deed::Wake(there())), "");
+    }
+
+    #[test]
+    fn a_task_that_a_rule_goes_on_with_takes_no_second_place() {
+        let s = space();
+        let bot = s.coordinator();
+        let goal = s.goal("goal");
+        let task = s.piece(goal, "task");
+        let rule = Says {
+            action: Action::Continue { task_id: task },
+            scope: Scope {
+                runs: [s.a].into(),
+                ..Scope::default()
+            },
+            ..says(&s, bot, Some(goal))
+        };
+        let card = s.drafts(None, 0, &rule);
+        s.approves(&card);
+        let limit = WorkItemChange::Update {
+            budget: Some(at_most(5.0)),
+            uses: vec![],
+            not_uses: vec![],
+            share_results: None,
+            depends_on: vec![],
+            not_depends_on: vec![],
+            goal_id: None,
+            max_open: None,
+            max_drafts: None,
+        };
+        s.set("budget", goal, limit).unwrap();
+        let one = WorkItemChange::AllowIn {
+            days: 9,
+            projects: vec![s.a],
+            on: vec![],
+            max_open: Some(1),
+        };
+        s.set("yes", goal, one).unwrap();
+        let begun = |of: WorkItemId| {
+            let sql = "UPDATE work_items SET granted_by=(SELECT id FROM standing_grants WHERE scope=?1) WHERE id=?2";
+            let of = [goal.to_string(), of.to_string()];
+            assert_eq!(s.db().execute(sql, of).unwrap(), 1);
+        };
+        let run = || s.no(card.id, 1, Deed::Run(s.a, there()));
+        begun(task);
+        assert_eq!(run(), "");
+        begun(s.piece(goal, "another"));
+        assert!(run().contains("open already"));
     }
 
     #[test]
@@ -21986,6 +22061,9 @@ mod automations {
         }
         let told = s.rule(id);
         assert!(told.begins.is_empty());
+        let left = "SELECT count(*) FROM standing_grants WHERE scope=? AND revoked_at IS NULL";
+        let left: u32 = (s.db().query_row(left, [id.to_string()], |r| r.get(0))).unwrap();
+        assert_eq!(left, 0, "nor does a Task go on by that");
         let gone = told.approved.unwrap().approvals[0].on.clone();
         assert_eq!(
             gone.iter().filter(|one| one.revoked_at.is_some()).count(),
@@ -22091,7 +22169,8 @@ mod automations {
         };
         assert_eq!(
             all.map(said),
-            [(next, true), (helper, false), (next, true), (helper, false)]
+            [(lead, true), (helper, false), (lead, true), (helper, false)],
+            "each names its Bot, and keeps it"
         );
         s.hands(goal, next);
         for card in [&of_lead, &of_task] {
