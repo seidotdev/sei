@@ -142,7 +142,7 @@ impl Here {
     /// Whether somebody here agreed with the Space that `known` leads to, and has not taken that back.
     fn agreed(&self, state: &State, known: &Known) -> bool {
         let pairing = known.pairing_id().ok();
-        state.policy == Some(Policy::Auto) && pairing.is_some() && state.pairing == pairing
+        pairing.is_some() && state.pairing == pairing
     }
 
     /// Why nothing comes here from the Space, whichever it names.

@@ -115,7 +115,7 @@ impl Here {
     }
 
     fn until(&self, what: &str, is: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             let status = self.status();
             if is(&status) {

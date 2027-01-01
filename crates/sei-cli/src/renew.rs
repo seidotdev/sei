@@ -45,6 +45,9 @@ pub async fn change(
         .args(by_itself.then_some("--by-itself"))
         .stdin(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its daemon stays, and would keep whoever reads what this command says.
+    #[cfg(windows)]
+    crate::keep_streams_from_children();
     let mut child = command.spawn().map_err(wrong)?;
     let mut stdin = child.stdin.take().expect("piped");
     let sent = serde_json::to_vec(&ambient).expect("text");

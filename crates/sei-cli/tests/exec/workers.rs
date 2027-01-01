@@ -328,6 +328,7 @@ fn a_machine_changes_its_version_once_its_turn_ended_and_gets_work_again() {
     let log = fs::File::create(one.dir.path().join("run.log")).unwrap();
     let run = command(one.dir.path(), "hang", &["worker", "run", "--turns", "2"])
         .env("SEI_TEST_RECOVERER", "1")
+        .env("SEI_TEST_LOOPBACK", "1")
         .envs(looks_at(&maker))
         .stderr(log)
         .spawn();

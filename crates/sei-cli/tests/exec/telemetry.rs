@@ -113,7 +113,10 @@ fn nobody_is_counted_before_they_were_told_and_only_a_person_is_told() {
             .unwrap()
     };
     let mut banned = service("1");
-    wait_for("the service to answer", || !daemon_gone(home));
+    // Whoever asks before it answers starts another one, which could be the next to serve.
+    let socket = home.join("space/daemon.sock");
+    let answers = || std::os::unix::net::UnixStream::connect(&socket).is_ok();
+    wait_for("the service to answer", answers);
     assert_eq!(stopped_by(home, &[]), ["environment", "untold"]);
     assert!(!fs::read_to_string(&log).unwrap().contains(TOLD));
     stop(home);
@@ -122,7 +125,7 @@ fn nobody_is_counted_before_they_were_told_and_only_a_person_is_told() {
     wait_for("the service to say it", || {
         fs::read_to_string(&log).is_ok_and(|said| said.contains(TOLD))
     });
-    wait_for("the service to answer", || !daemon_gone(home));
+    wait_for("the service to answer", answers);
     let (_, said) = with(home, &["agents"], &[]);
     assert!(!said.contains(TOLD), "{said}");
     stop(home);

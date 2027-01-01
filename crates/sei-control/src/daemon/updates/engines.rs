@@ -553,7 +553,8 @@ mod tests {
         ] {
             assert!(unpacks(bad, "p/run").is_err());
         }
-        assert!(unpacks(&[("p/run", Regular)], "../p/run").is_err());
+        // It would be found there, by a way that leads out first.
+        assert!(unpacks(&[("p/run", Regular)], "../node_modules/p/run").is_err());
         assert!(!home.join("out").exists() && !home.join(FOLDER).join("ab").exists());
 
         let copy = unpacks(&[("p/run", Regular), ("p/lib", Regular)], "p/run").unwrap();
