@@ -2755,8 +2755,8 @@ pub struct Standing {
     pub shared: bool,
     /// Each that limits it, its own and those above it.
     pub budgets: std::collections::BTreeMap<String, crate::policy::Budget>,
-    /// The Goals and checks of which the user said that work begins without asking. It is for their
-    /// Bot only, in the projects and on the models that were named.
+    /// The Goals of which the user said that work like this begins without asking, or this check if
+    /// that was said of it. It is for the models that were named.
     pub begins: Vec<String>,
 }
 

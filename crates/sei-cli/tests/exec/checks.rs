@@ -134,6 +134,24 @@ fn a_check_reads_what_strangers_write_without_giving_them_a_say() {
     assert_eq!(asked().len(), 4);
     assert_eq!(of(home, &found)["noticed"]["times"], 2);
 
+    // To have it watch for another Goal says so, though little else would be different.
+    let other = made(home, &[&new[..], &["--kind", "goal", "Other"]].concat());
+    let to = [
+        "tasks",
+        "update",
+        &check,
+        "--goal",
+        &other,
+        "--budget-tokens",
+        "500",
+    ];
+    let shown = done(home, &to);
+    assert!(
+        shown.contains(&format!("part of: {goal} -> {other}")),
+        "{shown}"
+    );
+    assert_eq!(of(home, &check)["goal_id"], goal.as_str());
+
     // Allowed to, it starts what it finds next, but only where a sandbox may be tried.
     done(home, &["tasks", "allow", &check, "--days", "1"]);
     assert!(of(home, &check)["check"]["starts_until"].is_string());

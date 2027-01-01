@@ -304,7 +304,16 @@ pub(super) fn create(
         graph::approve(tx, &own)?;
     }
     if let Some(task) = new.from_task {
-        graph::link(tx, &task.to_string(), &own)?;
+        // Out of something, or into it, is for a person to look at first.
+        let apart = "w.parent_id IS NOT NULL OR w.goal_id IS NOT NULL";
+        let task = task.to_string();
+        if whole.is_some() || against(tx, &task, &[(apart, "")])?.is_some() {
+            return Err(StoreError::CannotRun(
+                "only a Task that stands alone gets a new Goal above it, and only one that stands alone too; make the Goal \
+                 first, and then look at what `sei tasks update <task> --goal <goal>` would bring",
+            ));
+        }
+        graph::link(tx, &task, &own)?;
     }
     if let Some(asked) = &new.budget {
         budget::set(tx, &own, asked)?;

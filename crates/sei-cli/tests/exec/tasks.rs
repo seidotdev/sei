@@ -1111,6 +1111,21 @@ fn a_goal_goes_over_with_the_parts_you_name_and_lets_go_of_what_never_ends() {
     assert_eq!(on_board(&small)["kind"], "task");
     good(&go.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(on_board(&small)["kind"], "goal");
+    let free = create(dir, &project, &["Free"]);
+    let above = [
+        "tasks",
+        "create",
+        "--project",
+        &project,
+        "--kind",
+        "goal",
+        "--from-task",
+        &free,
+        "Above",
+    ];
+    let agent = command(dir, "hang", &above).env("CLAUDECODE", "1").output();
+    assert!(!agent.unwrap().status.success(), "only the user decides");
+    good(&above);
 
     let status = || good(&["bot", "status", "release"]);
     good(&[

@@ -173,7 +173,7 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | `budget` | `{"maxUsdPerTaskEstimated": 5, "maxTokensPerTask": 200000}`, or one of the two |
 | `draft`, `ongoing`, `notify` | Only a draft; a Goal that goes on until you end it; a card when it is done |
 | `review`, `no_review` | An independent review is needed; you need not accept it yourself |
-| `from_task_id` | The Task that it came out of |
+| `from_task_id` | For a new Goal that stands alone: the Task that works towards it from now on, which has to stand alone too |
 | `repositories` | The names of the project's repositories that it works in. Without any, the project's own folder |
 
 ### Look before you move work
@@ -183,11 +183,11 @@ An operation that was refused ends with [an error](quickstart.md#operations-of-s
 | Field | What it is |
 |---|---|
 | `work` | All open work that goes along, each with `id`, `title`, `project_id`, `revision`, and how it stands `now` and `then` |
-| `now`, `then` | `kind`, `parent_id`, `goal_id`, `bot_id`, `shared` (other work in the project may see its results), `budgets` (each limit by the ID of what has it, its own included) and `begins` (the Goals and checks for which you allowed work to begin without asking) |
+| `now`, `then` | `kind`, `parent_id`, `goal_id`, `bot_id`, `shared` (other work in the project may see its results), `budgets` (each limit by the ID of what has it, its own included) and `begins` (the Goals for which you allowed work like it to begin without asking, or the check itself if that was allowed for it) |
 | `bots` | The name of each Bot in there, by its ID |
 | `seen` | The code for all of this |
 
-Show that to a person. To do it, send the same arguments again with that `seen`, and a new idempotency key. If anything of it is different by then, the call fails and nothing is changed: look again. An `update` that does both, such as `goal_id` with a `budget`, is looked at as a whole. To look takes `workspace.read` for the Space as well.
+Show that to a person. To do it, send the same arguments again with that `seen`, and a new idempotency key. If anything of it is different by then, the call fails and nothing is changed: look again. An `update` that does both, such as `goal_id` with a `budget`, is looked at as a whole. To look and to do it both take `workspace.read` for the Space as well.
 
 ## Sessions and messages
 

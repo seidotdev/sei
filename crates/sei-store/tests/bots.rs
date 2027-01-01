@@ -19552,7 +19552,6 @@ mod graph {
         let to = s.paid("G", a);
         s.allows("yes", to, &[s.a], 3).unwrap();
         let from = s.goal("old");
-        s.hands(from, a);
         s.set("closed", from, share(false)).unwrap();
         let whole = s.inner(from, "whole");
         s.set("whole shared", whole, share(true)).unwrap();
@@ -19561,6 +19560,7 @@ mod graph {
             ..task(&s, "part")
         });
         let check = s.check(whole, "Releases", &["svc:repo:/releases"]);
+        s.hands(from, a);
         let look = |id, change| block_on(s.pool.would_bring(id, change));
         let moves = || update(vec![], Some(to), None);
         let agree = |key: &str, seen: &str, change| {
@@ -19607,7 +19607,12 @@ mod graph {
                 "{one:?}"
             );
             assert_eq!(one.then.budgets.keys().collect::<Vec<_>>(), [&goal]);
-            assert_eq!(one.then.begins, std::slice::from_ref(&goal));
+            // What a check finds begins only by what is said of the check.
+            let begins = (one.id != check.to_string()).then_some(&goal);
+            assert_eq!(
+                one.then.begins.iter().collect::<Vec<_>>(),
+                Vec::from_iter(begins)
+            );
             assert!(
                 !one.now.shared && !one.then.shared,
                 "what was kept back stays so"
@@ -19633,6 +19638,13 @@ mod graph {
         s.set("less", to, update(vec![], None, Some(at_most(20.0))))
             .unwrap();
         differs("budget");
+        s.allows("elsewhere only", to, &[s.b], 3).unwrap();
+        differs("another project");
+        let plan = look(whole, moves()).unwrap();
+        assert!(
+            plan.work.iter().all(|one| one.then.begins.is_empty()),
+            "{plan:?}"
+        );
         s.set("no", to, WorkItemChange::Allow { days: None })
             .unwrap();
         differs("permission");
@@ -19667,6 +19679,23 @@ mod graph {
         agree("go", &seen, moves()).unwrap();
         agree("the answer was lost", &seen, moves()).unwrap();
         assert_eq!(view_of(&s, whole).parent_id, Some(to.to_string()));
+
+        // To add a Goal is no way round that, neither out of one nor into one.
+        let above = |key: &str, from, goal_id| {
+            let new = WorkItemDraft {
+                kind: WorkItemKind::Goal,
+                from_task: Some(from),
+                goal_id,
+                ..task(&s, key)
+            };
+            block_on(s.pool.create_work_item(&StoreCaller::Host, &new))
+        };
+        let free = s.add(&task(&s, "free"));
+        for (key, from, into) in [("out of", part, None), ("into", free, Some(to))] {
+            let no = why(above(key, from, into));
+            assert!(no.contains("stands alone"), "{key}: {no}");
+        }
+        above("above", free, None).unwrap();
 
         // What cannot be says so at once, and a Task is shown as the Goal that it would be.
         assert!(why(look(to, moves())).contains("part of itself"));

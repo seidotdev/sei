@@ -174,7 +174,7 @@ pub enum Tasks {
         #[arg(long = "not-use", value_name = "RESULT")]
         not_uses: Vec<String>,
         /// Let the Task, with its parts and Sessions, work towards this Goal, for good.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "auto_pick")]
         goal: Option<String>,
         /// Let a Goal without an end that is a part of another one go on by itself.
         #[arg(long, conflicts_with_all = ["depends_on", "not_depends_on", "uses", "not_uses", "goal", "max_open", "max_drafts", "budget_usd", "budget_tokens", "no_budget", "share_results", "auto_pick"])]
@@ -649,6 +649,9 @@ pub async fn run(home: &Path, action: Tasks) -> Result<(), (u8, String)> {
             verify,
             title,
         } => {
+            if from_task.is_some() {
+                by_a_person().map_err(fail)?;
+            }
             let params = json!({ "project_id": project, "kind": kind, "parent_id": parent,
                 "goal_id": goal, "title": title, "objective": objective, "read": read, "done_when": done_when,
                 "depends_on": depends_on, "uses": uses, "draft": draft, "from_task_id": from_task,
@@ -1467,8 +1470,8 @@ async fn would_bring(home: &Path, method: &str, params: Value) -> Result<(), (u8
                 ("it is a", vec![text(of, "kind").to_owned()]),
                 (
                     "part of",
-                    of["parent_id"]
-                        .as_str()
+                    // A check has only its Goal.
+                    (of["parent_id"].as_str().or(of["goal_id"].as_str()))
                         .map(str::to_owned)
                         .into_iter()
                         .collect(),
@@ -1501,6 +1504,7 @@ async fn would_bring(home: &Path, method: &str, params: Value) -> Result<(), (u8
     let again: String = (std::env::args().skip(1))
         .map(|arg| match !arg.is_empty() && arg.chars().all(plain) {
             true => format!(" {arg}"),
+            false if cfg!(windows) => format!(" \"{arg}\""),
             false => format!(" '{}'", arg.replace('\'', r"'\''")),
         })
         .collect();

@@ -1,6 +1,6 @@
 //! What it would bring to give work another place, or to make a Goal of it, for all that goes along. A
 //! person looks at that first, and agrees to exactly that.
-use super::{Result, StoreError, StorePool, graph, project::NOW};
+use super::{Result, StoreError, StorePool, graph, project::NOW, routes};
 use rusqlite::{Connection, Transaction};
 use sei_types::{
     id::{DeviceId, WorkItemId},
@@ -21,41 +21,44 @@ fn stand(db: &Connection, root: &str) -> Result<Vec<(Moved, Value)>> {
            w.visibility='project_shared' AND NOT {closed},
            ({UP} SELECT json_group_object(id,json(budget_json)) FROM (SELECT p.id,p.budget_json FROM up JOIN work_items p ON p.id=up.id
               WHERE p.budget_json IS NOT NULL ORDER BY p.id)),
-           ({UP} SELECT json_group_object(id,scope) FROM (SELECT g.id,g.scope FROM up JOIN standing_grants g ON g.scope=up.id
+           ({UP} SELECT json_group_array(id) FROM (SELECT g.id FROM up JOIN standing_grants g ON g.scope=up.id
               WHERE g.grant_kind='auto_dispatch' AND g.revoked_at IS NULL AND g.suspended_at IS NULL AND g.expires_at>{NOW} ORDER BY g.id)),
            ({UP} SELECT json_group_array(id||'/'||revision) FROM (SELECT p.id,p.revision FROM up JOIN work_items p ON p.id=up.id
-              WHERE p.id<>w.id ORDER BY p.id))
+              WHERE p.id<>w.id ORDER BY p.id)),
+           w.execution_mode='wake_bot'
          FROM (SELECT id,min(deep) AS deep FROM down GROUP BY id) down JOIN work_items w ON w.id=down.id
          WHERE w.lifecycle IN ('open','completing','parked') AND w.cancel_at IS NULL ORDER BY down.deep,w.id"
     ))?;
     let mut rows = query.query([root])?;
     let mut all = Vec::new();
     while let Some(r) = rows.next()? {
-        let grants: serde_json::Map<String, Value> =
-            serde_json::from_str(&r.get::<_, String>(10)?)?;
-        let mut begins: Vec<String> = (grants.values())
-            .filter_map(|of| of.as_str().map(str::to_owned))
-            .collect();
-        begins.sort();
-        begins.dedup();
+        let (id, project): (String, Option<String>) = (r.get(0)?, r.get(2)?);
+        let lead: Option<String> = r.get(7)?;
+        let begins = match (&lead, &project) {
+            (Some(lead), Some(project)) => routes::begins(db, (&id, r.get(12)?), (lead, project))?,
+            _ => Vec::new(),
+        };
         let stands = Standing {
             kind: r.get(4)?,
             parent_id: r.get(5)?,
             goal_id: r.get(6)?,
-            bot_id: r.get(7)?,
+            bot_id: lead,
             shared: r.get(8)?,
             budgets: serde_json::from_str(&r.get::<_, String>(9)?)?,
             begins,
         };
         let moved = Moved {
-            id: r.get(0)?,
+            id,
             title: r.get(1)?,
-            project_id: r.get(2)?,
+            project_id: project,
             revision: r.get(3)?,
             now: stands.clone(),
             then: stands,
         };
-        all.push((moved, json!([grants, r.get::<_, String>(11)?])));
+        all.push((
+            moved,
+            json!([r.get::<_, String>(10)?, r.get::<_, String>(11)?]),
+        ));
     }
     Ok(all)
 }

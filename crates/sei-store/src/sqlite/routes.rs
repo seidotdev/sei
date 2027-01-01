@@ -152,6 +152,29 @@ enum May {
     Unsaid,
 }
 
+/// Of which Goals, or of which check, the user said that work of this kind begins without asking.
+pub(super) fn begins(
+    db: &Connection,
+    (item, check): (&str, bool),
+    (bot, project): (&str, &str),
+) -> Result<Vec<String>> {
+    let above = said(db, item)?;
+    if above.iter().any(|said| said.on(project).is_empty()) {
+        return Ok(Vec::new());
+    }
+    if check {
+        let own = db
+            .prepare_cached(&format!(
+                "SELECT 1 FROM standing_grants WHERE scope=? AND project_id=? AND bot_id=? AND grant_kind='auto_dispatch'
+                   AND revoked_at IS NULL AND suspended_at IS NULL AND expires_at>{NOW}"
+            ))?
+            .exists([item, project, bot])?;
+        return Ok(own.then(|| item.to_owned()).into_iter().collect());
+    }
+    let its = above.into_iter().filter(|said| said.lets(bot));
+    Ok(its.map(|said| said.goal).collect())
+}
+
 /// What lets `bot` begin `task` on `choice` without asking, since that is for a Goal it leads.
 fn for_goal(
     db: &Connection,

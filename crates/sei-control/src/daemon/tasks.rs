@@ -469,6 +469,9 @@ pub(super) async fn change(
         WorkItemChange::Update { goal_id, .. } => goal_id.is_some(),
         _ => false,
     };
+    if moves {
+        sees_all(shared).await?;
+    }
     let change = match (moves, params["seen"].as_str()) {
         (true, Some(seen)) => WorkItemChange::Confirmed {
             seen: seen.to_owned(),
@@ -476,7 +479,6 @@ pub(super) async fn change(
         },
         // Only to look at. Nothing is changed by that.
         (true, None) => {
-            sees_all(shared).await?;
             let plan = shared.store.would_bring(id, change).await?;
             let mut names = serde_json::Map::new();
             for one in &plan.work {
