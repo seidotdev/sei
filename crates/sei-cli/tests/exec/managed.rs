@@ -87,7 +87,7 @@ impl Kept {
     /// Another turn of `session`, or of a new one. Returns the Session, and the copy that it ran with.
     fn turn(&self, session: Option<&str>) -> (String, Option<String>) {
         let wanted = json!([sh(
-            "p=$(tr '\\0' '\\n' </proc/$PPID/cmdline | grep fake-codex); echo $p; \
+            "p=$(ps -ww -o args= -p $PPID | tr ' ' '\\n' | grep fake-codex); echo $p; \
              chmod u+w $p; echo x >>$p; mv ${p%/package/*} away; rm -f $p; test -s $p && echo whole"
         )]);
         let home = self.dir.path();

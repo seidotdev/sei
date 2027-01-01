@@ -108,6 +108,12 @@ fn make_sidecars(path: &Path) -> Result<bool> {
 pub(super) fn read_only(path: &Path) -> Result<Connection> {
     #[cfg(windows)]
     make_sidecars(path)?;
+    // SQLite refuses a link anywhere on the way. Only the file itself may not be one: on a Mac,
+    // `/tmp` and `/var` are.
+    let path = match (path.parent(), path.file_name()) {
+        (Some(home), Some(file)) => home.canonicalize()?.join(file),
+        _ => path.to_owned(),
+    };
     Ok(Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -960,6 +966,21 @@ mod tests {
         let _ = maker.execute_batch(MARK);
         let _ = maker.execute_batch("PRAGMA user_version=2");
         assert_eq!(number("user_version").unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_may_be_reached_by_a_link_and_the_file_may_not_be_one() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, link) = (dir.path().join("home"), dir.path().join("link"));
+        fs::create_dir(&home).unwrap();
+        let db = Connection::open(home.join("sei.db")).unwrap();
+        db.execute_batch("PRAGMA user_version=7").unwrap();
+        symlink(&home, &link).unwrap();
+        assert_eq!(chosen(&link.join("sei.db")).unwrap(), Some((7, false)));
+        symlink(home.join("sei.db"), home.join("other.db")).unwrap();
+        assert!(chosen(&link.join("other.db")).is_err());
     }
 
     #[test]
